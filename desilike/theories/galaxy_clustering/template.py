@@ -695,11 +695,13 @@ def _cosmo_engine_name(cosmo, default='class'):
 # if using IDE engines, use 'background' growth mode to get the IDE growth rates
 # otherwise use 'ptt_pk' growth mode to get the default growth rates calculated from pdd and ptt
 # auto sets the growth mode to 'background' if using IDE engines otherwise it sets it to 'ptt_pk'
-def _resolve_growth_mode(growth_setting, engine):
+def _resolve_growth_mode(growth_setting, engine, cosmo=None):
     """Resolve template growth prescription from user *growth_setting* and *engine*."""
     growth_setting = str(growth_setting)
     if growth_setting == 'auto':
-        return 'background' if engine in _IDE_ENGINES else 'ptt_pk'
+        # IDE MOD (B-008): a cosmology with the coupling beta is IDE whatever its engine (e.g. ACE emulators, an emulator path)
+        is_ide = engine in _IDE_ENGINES or any(param.basename == 'beta' for param in getattr(cosmo, 'params', ()))
+        return 'background' if is_ide else 'ptt_pk'
     if growth_setting not in ('ptt_pk', 'background'):
         raise ValueError(f"growth setting must be one of {_GROWTH_MODES}; got {growth_setting!r}")
     return growth_setting
@@ -812,7 +814,7 @@ class DirectSpectrum2Template(Spectrum2Template):
         # IDE models use 'background' while default is 'ptt_pk' aka calculated from pdd and ptt
         self._growth_mode = str(growth_mode)
         engine_name = _cosmo_engine_name(cosmo, default=engine)
-        self._growth_mode = _resolve_growth_mode(self._growth_mode, engine_name)
+        self._growth_mode = _resolve_growth_mode(self._growth_mode, engine_name, cosmo=cosmo)
 
     # setting the growth mode in the template
     def __post_init__(self, k=None, z=1., fiducial='DESI', engine='class', with_now=False, only_now=False, cosmo=None,
@@ -1802,7 +1804,7 @@ class ScalingScalars(Calculator):
         if cosmo is None:
             cosmo = CosmoprimoCosmology(engine=engine, fiducial=fiducial)
         self.cosmo = cosmo
-        self._growth_mode = _resolve_growth_mode(growth_mode, _cosmo_engine_name(cosmo, default=engine))
+        self._growth_mode = _resolve_growth_mode(growth_mode, _cosmo_engine_name(cosmo, default=engine), cosmo=cosmo)
         # The analytic core reads these parameter values directly, so share the cosmology's
         # Parameter objects with this node: the compiled graph then threads the current
         # (traced) values here too.  Reading another node's params through .value is stale

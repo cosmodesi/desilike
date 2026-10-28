@@ -572,6 +572,8 @@ _LENS_POTENTIAL_CL_EXTRA_PARAMS = {
 # have room to work with; CLASS's 'delta_l_max' above already provides that margin relative
 # to whatever ellmax_cl already is, so it needs no equivalent floor here.
 _LENS_POTENTIAL_CL_MIN_ELLMAX_CL = {'camb': 4000}
+# IDE MOD (B-030): CAMB forks take CAMB's settings (cosmoprimo maps lens_output_margin to CAMB 1's lens_margin)
+_LENSING_ENGINE_ALIASES = {'isitide': 'camb'}
 
 
 def _build_cosmoprimo(fiducial, params, lensing=False, calc_params=None, extra_params=None):
@@ -862,11 +864,12 @@ class CosmoprimoCosmology(PrimordialCosmology):
         calc_params, extra_params = {}, None
         requested_ellmax = max([0] + [spec['static']['ellmax'] for spec_key, spec in self._requirements.items()
                                       if spec_key[0].startswith('harmonic.') and 'ellmax' in spec['static']])
+        lensing_engine = _LENSING_ENGINE_ALIASES.get(self._engine, self._engine)
         if lensing:
-            calc_params.update(_LENSING_CALC_PARAMS.get(self._engine, {}))
+            calc_params.update(_LENSING_CALC_PARAMS.get(lensing_engine, {}))
         if lens_potential_cl:
-            extra_params = _LENS_POTENTIAL_CL_EXTRA_PARAMS.get(self._engine)
-            requested_ellmax = max(requested_ellmax, _LENS_POTENTIAL_CL_MIN_ELLMAX_CL.get(self._engine, 0))
+            extra_params = _LENS_POTENTIAL_CL_EXTRA_PARAMS.get(lensing_engine)
+            requested_ellmax = max(requested_ellmax, _LENS_POTENTIAL_CL_MIN_ELLMAX_CL.get(lensing_engine, 0))
         if requested_ellmax:
             # Only ever raise ellmax_cl: an explicit (larger) fiducial setting is an accuracy
             # choice that must not be undercut by a smaller likelihood-requested ellmax.
@@ -1299,6 +1302,52 @@ def _parse_linear_constraint(text):
     return names, float(match.group(2))
 
 
+# Requirements a table leaf serves from another of its rows: Omega_b(z) = omega_b (1 + z)^3 / (h E(z))^2 (uncoupled baryons).
+_TABLE_DERIVED = {'background.Omega_b': 'background.efunc'}
+
+
+def _find_custom_metadata(leaf_dir):
+    """Introspect a desilike-style custom emulator directory (one network), from nn_setup.json's emulator_description:
+    'input' (desilike parameter names, 'z' included where it is an input) and 'output' (requirement keys, in desilike
+    units); 'network_input', the parameters behind the rows of inminmax.npy when a preprocessing drops some inputs
+    (default 'input'), which give the training ranges; and 'growth', whether a pk postprocessing takes the growth factor
+    (default True; False spares the w0wa growth ODE). The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one evaluation
+    gives every output on that z grid, flattened row by row) or 'scalar' (one value per output, at each z if 'z' is an input)."""
+    import json
+    with open(leaf_dir / 'nn_setup.json') as file:
+        description = json.load(file).get('emulator_description', {})
+    inputs, outputs = list(description.get('input')), list(description.get('output'))
+    network_inputs = list(description.get('network_input', inputs))
+    ranges = {}
+    if (leaf_dir / 'inminmax.npy').is_file():
+        in_minmax = np.load(leaf_dir / 'inminmax.npy')
+        if len(in_minmax) != len(network_inputs):
+            raise ValueError(f'custom emulator {leaf_dir}: {len(network_inputs)} parameter names for {len(in_minmax)} rows of inminmax.npy; '
+                             "name the rows with 'network_input' in nn_setup.json's emulator_description")
+        ranges = {name: (float(low), float(high)) for name, (low, high) in zip(network_inputs, in_minmax) if name != 'z'}
+    z_grid = np.load(leaf_dir / 'z.npy') if (leaf_dir / 'z.npy').is_file() else None
+    if any(output.startswith('fourier.pk') for output in outputs):
+        leaf = 'pk'
+    else:
+        leaf = 'scalar' if z_grid is None else 'table'
+    return dict(kind=None, leaf=leaf, inputs=inputs, outputs=outputs, ranges=ranges, growth=bool(description.get('growth', True)), z_grid=z_grid)
+
+
+def _table_value(method_key, outputs, z_grid, rows, z, get_param):
+    """*method_key* at *z* from a table leaf's *rows* (one per output, on *z_grid*): cubic in ln(1 + z), or derived from
+    another row (see :data:`_TABLE_DERIVED`). *z* (a requirement coordinate, so concrete) must lie on the grid."""
+    import interpax
+    z = np.asarray(z, dtype='f8')
+    x_grid, x = np.log1p(z_grid), np.log1p(z)
+    if np.any(x < x_grid[0] - 1e-10) or np.any(x > x_grid[-1] + 1e-10):
+        raise ValueError(f'{method_key} requested at z in [{z.min()}, {z.max()}], beyond the emulator grid [{z_grid[0]}, {z_grid[-1]}]')
+    row = rows[outputs.index(_TABLE_DERIVED.get(method_key, method_key))]
+    value = jnp.reshape(interpax.interp1d(np.clip(np.ravel(x), x_grid[0], x_grid[-1]), x_grid, row, method='cubic'), z.shape)
+    if method_key == 'background.Omega_b':
+        value = get_param('omega_b') * (1. + z)**3 / (get_param('h') * value)**2
+    return value
+
+
 def _ace_background(method_key, z, backend='cosmoprimo', cosmoprimo_cosmo=None, jaxace_cosmo=None):
     """Background quantities for the ACE engine, from cosmoprimo or from jaxace.
 
@@ -1583,6 +1632,9 @@ class ACECosmology(PrimordialCosmology):
             if (emulator_dir / 'TT' / 'nn_setup.json').is_file():
                 # Capse-style Cl emulator directory: introspect the networks' training ranges.
                 ranges_per_emulator.append(_find_capse_metadata(emulator_dir)['ranges'])
+            elif emulator_dir.is_dir():
+                # Custom emulator directory: every leaf's training ranges.
+                ranges_per_emulator.extend(_find_custom_metadata(leaf_dir)['ranges'] for leaf_dir in sorted(path for path in emulator_dir.iterdir() if path.is_dir()))
             else:
                 ranges_per_emulator.append(_PACKAGED_EMULATORS.get(engine_name, {}).get('ranges', {}))
         training_ranges = _intersect_ranges(ranges_per_emulator)
@@ -1641,17 +1693,9 @@ class ACECosmology(PrimordialCosmology):
         if isinstance(engine, str):
             engine = dict(_PACKAGED_DEFAULT_ENGINE) if engine == 'ace' else dict.fromkeys(_SECTIONS, engine)
 
-        def _find_inputs_outputs(emulator_dir):
-            import json
-            with open(emulator_dir / "nn_setup.json") as f:
-                nn_dict = json.load(f)
-            description = nn_dict.get('emulator_description', {})
-            inputs = description.get('input')
-            outputs = description.get('output')
-            return list(inputs), list(outputs)
-
         # Per-emulator metadata: {'inputs', 'outputs', 'kind' (None for desilike-style custom
-        # directories), and for packaged / Capse-style emulators 'ranges', 'ellmax', 'spectra'}.
+        # directories), 'ranges', for packaged / Capse-style emulators 'ellmax', 'spectra', and
+        # for custom ones 'leaf', 'growth', 'z_grid' (see _find_custom_metadata)}.
         self._emulator_metadata = {}
         seen_emulator_dirs = set()
         for section in _SECTIONS:
@@ -1669,8 +1713,7 @@ class ACECosmology(PrimordialCosmology):
                 else:
                     # Iterate on all (leaf) emulators in emulator_dir
                     for leaf_dir in sorted(path for path in emulator_dir.iterdir() if path.is_dir()):
-                        inputs, outputs = _find_inputs_outputs(leaf_dir)
-                        self._emulator_metadata[str(leaf_dir)] = dict(kind=None, inputs=inputs, outputs=outputs)
+                        self._emulator_metadata[str(leaf_dir)] = _find_custom_metadata(leaf_dir)
             elif engine_name in _PACKAGED_EMULATORS:
                 self._emulator_metadata[engine_name] = dict(_PACKAGED_EMULATORS[engine_name])
         # Packaged jaxace (ACE) emulator, if any: beyond its own matched requirements, it also
@@ -1736,16 +1779,25 @@ class ACECosmology(PrimordialCosmology):
             emulator = jaxace.load_trained_emulator(emulator_key)
         return emulator
 
+    def _model_params(self):
+        """Varied parameters that only custom emulators know (e.g. an IDE ``beta``): cosmoprimo and jaxace ignore them."""
+        custom_inputs = {name for metadata in self._emulator_metadata.values() if metadata.get('kind', None) is None for name in metadata['inputs']}
+        return [param.basename for param in self.params
+                if not param.fixed and param.basename in custom_inputs and param.basename not in _PACKAGED_COSMO_PARAMS | {'H0'}]
+
     def _warn_uncovered_params(self, emulator_key, method_key):
-        """Warn when a varied cosmological parameter is not an input of a matched packaged / Capse-style emulator."""
+        """Warn when a varied cosmological parameter is not an input of a matched emulator."""
         metadata = self._emulator_metadata[emulator_key]
-        if metadata.get('kind', None) is None:
-            return
         covered = set(metadata['inputs'])
         if 'H0' in covered:
             covered |= {'h', 'theta_MC_100'}
         relevant = set(_PACKAGED_COSMO_PARAMS)
-        if metadata['kind'] != 'jaxcapse':
+        if metadata.get('kind', None) is None:
+            relevant |= set(self._model_params())
+            if metadata['leaf'] != 'pk':
+                relevant -= {'logA', 'n_s'}  # the background and derived quantities do not depend on them
+            relevant.discard('tau_reio')
+        elif metadata['kind'] != 'jaxcapse':
             relevant.discard('tau_reio')  # tau_reio only affects the CMB spectra
         for param in self.params:
             if not param.fixed and param.basename in relevant and param.basename not in covered:
@@ -1784,7 +1836,23 @@ class ACECosmology(PrimordialCosmology):
                             self._warn_uncovered_params(emulator_key, method_key)
                             found = True
                             break
+                if not found and method_key in _TABLE_DERIVED:
+                    for emulator_key, metadata in self._emulator_metadata.items():
+                        if metadata.get('leaf', None) == 'table' and _TABLE_DERIVED[method_key] in metadata['outputs']:
+                            if emulator_key not in self._loaded_emulators:
+                                self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
+                            self._method_emulator_matching[method_key] = emulator_key
+                            self._warn_uncovered_params(emulator_key, method_key)
+                            found = True
+                            break
                 if not found:
+                    name = method_key[len('params.'):]
+                    model_params = self._model_params()
+                    if model_params and (method_key.startswith('background.')
+                                         or (method_key.startswith('params.') and name not in self.params and name not in ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm'))):
+                        # these quantities are fixed by the inputs whatever the model; anything else comes out of cosmoprimo / jaxace
+                        warnings.warn(f'{method_key} is not served by any emulator: it falls back on cosmoprimo / jaxace, '
+                                      f'which ignore the varied parameter(s) {model_params}')
                     if method_key.split('.')[0] not in ('background', 'params', 'primordial'):
                         raise NotImplementedError(f"could not find {method_key} in emulators' products")
                     continue
@@ -1892,6 +1960,7 @@ class ACECosmology(PrimordialCosmology):
         if self._ace_emulator_key is not None and self._ace_emulator_key in self._loaded_emulators:
             ace_growth = lambda z: jnp.reshape(run_ace(z)[:, 5], jnp.shape(z))
 
+        table_rows = {}  # each table leaf is evaluated once per call
         for spec_key, spec in self._requirements.items():
             method_key = spec_key[0]
             if 'of' in spec['static']:
@@ -1901,6 +1970,7 @@ class ACECosmology(PrimordialCosmology):
             emulator = self._loaded_emulators[emulator_key] if emulator_key is not None else None
             input_names = self._emulator_metadata[emulator_key]['inputs'] if emulator_key is not None else None
             kind = self._emulator_metadata[emulator_key].get('kind', None) if emulator_key is not None else None
+            leaf = self._emulator_metadata[emulator_key].get('leaf', None) if emulator_key is not None else None
             if emulator is None:
                 if method_key in ('background.efunc', 'background.comoving_transverse_distance',
                                   'background.luminosity_distance', 'background.growth_factor',
@@ -2027,19 +2097,41 @@ class ACECosmology(PrimordialCosmology):
                     cl = {name: jnp.concatenate([jnp.zeros(2), emulator[name.upper()].get_Cl(emulator_params)[:ellmax - 1] * to_cl])
                           for name in ['tt', 'ee', 'te'] + (['bb'] if 'BB' in emulator else [])}
                     result = {'tt': cl['tt'], 'ee': cl['ee'], 'bb': cl.get('bb', jnp.zeros(ellmax + 1)), 'te': cl['te']}
-            elif method_key.startswith('fourier.pk'):
+            elif leaf == 'pk':
                 emulator_params = jnp.array([get_param(name) for name in input_names if name != 'z'])
                 z = spec['z']
-                result = emulator.get_Pk(emulator_params, z, jaxace_cosmo.D_z(z))
-                # result is (nz, nk_emulator); interpax interpolates along the leading axis,
-                # so transpose to (nk_emulator, nz), interpolate onto spec['k'], then transpose
-                # back to the (nz, nk) convention used elsewhere (e.g. CosmoprimoCosmology.__call__).
-                result = _interp_loglog(spec['k'], emulator.k_grid, result.T).T
+                # a leaf whose postprocessing ignores the growth factor declares 'growth': false, sparing the w0wa ODE
+                growth = jaxace_cosmo.D_z(z) if self._emulator_metadata[emulator_key]['growth'] else None
+                pk = emulator.get_Pk(emulator_params, z, growth)
+                if method_key.startswith(('fourier.sigma8_z', 'fourier.sigma_rz')):
+                    if spec['static']['of'][0].startswith('theta'):
+                        raise NotImplementedError(f'{method_key} is not served by a custom pk emulator, which gives delta only')
+                    # As for the packaged pk, the top-hat integral of the emulated pk (custom leaves: k in h/Mpc, pk in (Mpc/h)^3).
+                    result = _sigma_tophat(emulator.k_grid, pk, 8. if method_key.startswith('fourier.sigma8_z') else jnp.asarray(spec['r']))
+                else:
+                    # pk is (nz, nk_emulator); interpax interpolates along the leading axis,
+                    # so transpose to (nk_emulator, nz), interpolate onto spec['k'], then transpose
+                    # back to the (nz, nk) convention used elsewhere (e.g. CosmoprimoCosmology.__call__).
+                    result = _interp_loglog(spec['k'], emulator.k_grid, pk.T).T
+            elif leaf == 'table':
+                metadata = self._emulator_metadata[emulator_key]
+                if emulator_key not in table_rows:
+                    emulator_params = jnp.array([get_param(name) for name in input_names])
+                    table_rows[emulator_key] = jnp.reshape(emulator.run_emulator(emulator_params), (len(metadata['outputs']), -1))
+                result = _table_value(method_key, metadata['outputs'], metadata['z_grid'], table_rows[emulator_key], spec['z'], get_param)
             else:
-                # e.g. sigma8_z (scalar)
-                shape = jnp.shape(spec['z'])
-                emulator_params = jnp.stack([spec['z'] if name == 'z' else jnp.full(shape, get_param(name)) for name in input_names])
-                result = emulator.run_emulator(emulator_params)
+                # Scalar leaf, e.g. sigma8_z or thermodynamics.rs_drag. One sample per network call (vmapped over z), as a
+                # postprocessing may assume one; then the requested output.
+                output_index = self._emulator_metadata[emulator_key]['outputs'].index(method_key)
+                if 'z' in input_names:
+                    z = jnp.asarray(spec['z'])
+                    flat_z = jnp.ravel(z)
+                    emulator_params = jnp.stack([flat_z if name == 'z' else jnp.full(flat_z.shape, get_param(name)) for name in input_names], axis=-1)
+                    result = jnp.reshape(jax.vmap(emulator.run_emulator)(emulator_params)[:, output_index], z.shape)
+                else:
+                    result = emulator.run_emulator(jnp.array([get_param(name) for name in input_names]))[output_index]
+                    if 'z' in spec:
+                        result = jnp.full(jnp.shape(spec['z']), result)  # z-independent (e.g. rs_drag), as for the packaged ACE
             self._results[spec_key] = result
         # Out-of-range guard: every result was computed from clipped (finite) inputs; the distance
         # outside the training domain -- box ranges in units of their width, plus the excess over

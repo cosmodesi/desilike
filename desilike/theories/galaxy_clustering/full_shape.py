@@ -3893,6 +3893,7 @@ class FKPTJAXIDEPTSpectrum2Poles(FKPTJAXPTSpectrum2Poles):
         self._ide_z = 1. / np.exp(self._ide_N) - 1.
         requirements = {f'background.{name}': [{'z': self._ide_z}] for name in self._IDE_BACKGROUND}
         requirements['params.beta'] = None
+        requirements['params.Omega_m'] = None  # IDE MOD (B-040): the loop tables read it
         cosmo.add_requirements(requirements)
 
     def __call__(self):

@@ -467,6 +467,8 @@ _BB_CORRELATION_BL_POWS = (0, 2)
 
 _BB_POWER_MODES = ('power', 'power3', 'even-power')
 _BB_KERNEL_MODES = ('ngp', 'cic', 'tsc', 'pcs', 'pcs2')
+#: Pk kernel modes symmetrized about k = 0: each kernel mirrored, W(|k/kp - i|) + W(|k/kp + i|), knots i >= 0 only.
+_BB_SPECTRUM_SYM_MODES = ('ngp-sym', 'cic-sym', 'tsc-sym', 'pcs-sym')
 
 
 def _kernel_func(x, kernel='pcs'):
@@ -510,12 +512,14 @@ def _bb_spectrum_auto_params(ells, broadband):
                                              prior=None, ref=dict(dist='norm', loc=0., scale=1.),
                                              fd=dict(eps=0.005), latex=f'a_{{{ell},{pow}}}'))
     else:
+        # symmetrized modes: a negative knot is the mirror of the positive one, so knots i >= 0 only
+        iks = [ik for ik in _BB_SPECTRUM_KERNEL_IKS if ik >= 0] if broadband in _BB_SPECTRUM_SYM_MODES else _BB_SPECTRUM_KERNEL_IKS
         for ell in ells:
             auto_params.extend(Parameter(f'al{ell}_{ik}', value=0.,
                                          prior=dict(dist='norm', loc=0., scale=1e4),
                                          ref=dict(dist='norm', loc=0., scale=1e-2),
                                          fd=dict(eps=0.005), latex=f'a_{{{ell},{ik}}}')
-                               for ik in _BB_SPECTRUM_KERNEL_IKS)
+                               for ik in iks)
     return auto_params
 
 
@@ -556,7 +560,10 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
     - ``'power'``: :math:`\sum_n a_{\ell,n}\,(k/k_p)^n`, :math:`n \in \{-3,\ldots,1\}`.
     - ``'power3'``: same but only :math:`n \in \{-2,-1,0\}` are free (others fixed at 0).
     - ``'ngp'``, ``'cic'``, ``'tsc'``, ``'pcs'``: kernel basis,
-      :math:`\sum_{i} a_{\ell,i}\,W(|k/k_p - i|)\,P_\mathrm{nw}(i\,k_p)`.
+      :math:`\sum_{i} a_{\ell,i}\,W(|k/k_p - i|)\,P_\mathrm{nw}(i\,k_p)`, :math:`i \in \{-2,\ldots,9\}`.
+    - ``'ngp-sym'``, ``'cic-sym'``, ``'tsc-sym'``, ``'pcs-sym'``: the kernel basis symmetrized about :math:`k = 0`,
+      :math:`\sum_{i \geq 0} a_{\ell,i}\,[W(|k/k_p - i|) + W(|k/k_p + i|)]\,P_\mathrm{nw}(i\,k_p)` (the mirror term for :math:`i > 0`):
+      the broadband is even in :math:`k`, the negative knots are absorbed by their mirrors (parameters :math:`i \in \{0,\ldots,9\}`).
 
     Parameters
     ----------
@@ -583,13 +590,13 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
         ells : tuple of int, default=(0, 2)
         broadband : str, default='power'
             Broadband parameterization.  One of ``'power'``, ``'power3'``, ``'ngp'``,
-            ``'cic'``, ``'tsc'``, ``'pcs'``.
+            ``'cic'``, ``'tsc'``, ``'pcs'``, or a symmetrized kernel mode ``'ngp-sym'``, ``'cic-sym'``, ``'tsc-sym'``, ``'pcs-sym'``.
 
         Returns
         -------
         VariableCollection
         """
-        if broadband not in _BB_POWER_MODES + _BB_KERNEL_MODES:
+        if broadband not in _BB_POWER_MODES + _BB_KERNEL_MODES + _BB_SPECTRUM_SYM_MODES:
             raise ValueError(f'Unknown broadband mode {broadband!r}.')
         pt_vc = cls._default_pt_cls.propose_params(tracers=tracers) if cls._default_pt_cls is not None else VariableCollection()
         # a cross spectrum has its own broadband (namespace 'XxY', as stochastic terms); the pt class decides whether a cross is supported
@@ -623,7 +630,7 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
         # Non-node setup: build the broadband basis matrix keyed on each param's basename.
         _ells = tuple(ells)
         kp_val = float(kp) if kp is not None else 2. * np.pi / self.pt.template._rs_drag_fid
-        kernel = None if 'power' in broadband else broadband[:3]  # 'pcs2' -> 'pcs'
+        kernel = None if 'power' in broadband else broadband[:3]  # 'pcs2', 'pcs-sym' -> 'pcs'
         if kernel is not None:
             pk_now_at = lambda ki: float(np.interp(ki, self.pt.template.k, self.pt.template._pknow_dd_fid))
         # Build one matrix row per param, grouped by ell.
@@ -640,6 +647,8 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
                 rows_per_ell[ill].append((self.k / kp_val) ** val)
             else:
                 w = _kernel_func(np.abs(self.k / kp_val - val), kernel=kernel)
+                if broadband in _BB_SPECTRUM_SYM_MODES and val > 0:  # the mirror about k = 0 (knot 0 is its own)
+                    w = w + _kernel_func(np.abs(self.k / kp_val + val), kernel=kernel)
                 rows_per_ell[ill].append(w * pk_now_at(float(np.clip(val * kp_val, self.k[0], self.k[-1]))))
         self._bb_ell_matrices = [np.stack(rows) if rows else np.zeros((0, len(self.k))) for rows in rows_per_ell]
         self._bb_ell_param_indices = param_indices_per_ell

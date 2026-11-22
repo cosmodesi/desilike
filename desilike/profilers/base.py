@@ -253,6 +253,11 @@ class Profiler:
             self.logger.info('Varied parameters: %s', self.varied_params.names())
             if self.output_fn is not None:
                 self.logger.info('Profiles will be written to: %s', self.output_fn)
+            marg_params = [param.name for param in likelihood.params.select(solved=True) if param.derived == 'marg']
+            if marg_params:
+                self.logger.warning("Parameters %s are analytically marginalized (derived='marg'): the profiler maximizes the marginal "
+                                    "posterior, which includes -1/2 log|F| of their Fisher matrix F; the maximum is not the best fit and "
+                                    "-2 logpdf is not the chi2. For the best fit, set derived='best'.", marg_params)
 
         # ── flat parameter layout ─────────────────────────────────────────
         flat_offset = 0

@@ -149,7 +149,7 @@ def test_derived(likelihood, key):
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize('key', SAMPLER_CLS.keys())
-def test_write(likelihood, key, tmp_path):
+def test_save(likelihood, key, tmp_path):
     # Check that the sampler correctly saves results and state, if applicable.
 
     sampler_1 = SAMPLER_CLS[key](

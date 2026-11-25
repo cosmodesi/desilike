@@ -1,5 +1,6 @@
 """Module implementing the samples."""
 
+import json
 from pathlib import Path
 
 try:
@@ -50,16 +51,51 @@ def _sort_into_grid(x, y):
     return x_grid, y
 
 
+def _merge_dictionaries(dict_1, dict_2):
+    """Merge two dictionaries.
+
+    Parameters
+    ----------
+    dict_1 : dict
+        Dictionary.
+    dict_2 : dict
+        Dictionary
+    
+    Returns
+    -------
+    dict_12
+        Combined dictionary.
+    
+    Raises
+    ------
+    ValueError
+        If one or more keys appear in both dictionaries and have different
+        values.
+
+    """
+    for key in dict_1.keys() & dict_2.keys():
+        if dict_1[key] != dict_2[key]:
+            msg = (f"Different values for key '{key}': "
+                   "{dict_1[key]} vs. {dict_2[key]}")
+            raise ValueError(msg)
+    dict_12 = dict_1.copy()
+    dict_12.update(dict_2)
+    return dict_12
+
+
+
 class Samples(BaseClass):
     """Class for storing samples of parameters."""
 
-    def __init__(self, latex=None, **kwargs):
+    def __init__(self, latex=None, meta=None, **kwargs):
         """Initialize a sample of parameters.
 
         Parameters
         ----------
         latex : dict or None, optional
             LaTeX expression for parameters. Default is ``None``.
+        meta : dict or None, optional
+            Optional meta-information.
         **kwargs
             Samples of parameters. Each sample must have the same length.
 
@@ -76,6 +112,10 @@ class Samples(BaseClass):
         if latex is None:
             latex = {}
         self.latex = latex
+        if meta is None:
+            self.meta = {}
+        else:
+            self.meta = meta
 
     @property
     def keys(self):
@@ -84,6 +124,7 @@ class Samples(BaseClass):
 
     @property
     def params(self):
+        """Return the parameters of the sample as a list of strings."""
         return [key for key in self.keys if key not in SPECIAL_KEYS]
 
     def __setitem__(self, key, value):
@@ -158,7 +199,8 @@ class Samples(BaseClass):
             return self.data[key]
         elif isinstance(key, (slice, np.ndarray)):
             return self.__class__(
-                latex=self.latex, **{k: self[k][key] for k in self.keys})
+                latex=self.latex, meta=self.meta,
+                **{k: self[k][key] for k in self.keys})
         elif np.issubdtype(type(key), np.integer):
             return {k: v[key] for k, v in self.data.items()}
         else:
@@ -186,7 +228,6 @@ class Samples(BaseClass):
         if len(self) == 0:
             self.data = samples.data
             self.n_samples = len(samples)
-            self.latex.update(samples.latex)
         else:
             if set(self.keys) != set(samples.keys):
                 raise ValueError("Keys do not match.")
@@ -199,6 +240,9 @@ class Samples(BaseClass):
 
             self.n_samples += len(samples)
 
+        self.latex = _merge_dictionaries(self.latex, samples.latex)
+        self.meta = _merge_dictionaries(self.meta, samples.meta)
+
     def __repr__(self):
         """Get a summary of the samples."""
         return f"<Samples: n={len(self)}, keys=[{', '.join(self.keys)}]>"
@@ -206,9 +250,8 @@ class Samples(BaseClass):
     def save(self, filepath, keys=None):
         """Save samples to a file.
 
-        This function supports ``csv``, ``npz``, and ``hdf5`` file
-        endings. ``csv`` is typically used for sharing results outside of
-        ``desilike``.
+        This function supports ``csv``, and ``hdf5`` file endings. ``csv`` is
+        typically used for sharing results outside of ``desilike``.
 
         Parameters
         ----------
@@ -233,32 +276,23 @@ class Samples(BaseClass):
 
         if suffix == '.csv':
             for key, value in data.items():
-                if not value.ndim == 1:
-                    raise ValueError(
-                        f"Data for key '{key}' is multidimensional.")
+                if value.ndim != 1:
+                    msg = f"Data for key '{key}' is multidimensional."
+                    raise ValueError(msg)
 
         if suffix == '.csv':
             np.savetxt(
                 filepath, np.column_stack(list(data.values())),
                 header=','.join(data.keys()), delimiter=',')
-        elif suffix in ['.npz', '.hdf5', '.h5']:
-            latex_keys = np.asarray(list(self.latex.keys()), dtype='U')
-            latex_values = np.asarray(list(self.latex.values()), dtype='U')
-
-            if suffix == '.npz':
-                np.savez(filepath, allow_pickle=False, latex_keys=latex_keys,
-                         latex_values=latex_values, **data)
-            elif suffix in ['.hdf5', '.h5']:
-                if not H5PY_INSTALLED:
-                    raise ValueError(
-                        "`h5py` is required to save samples to HDF5 files.")
-                with h5py.File(filepath, 'w') as fstream:
-                    fstream['latex_keys'] = latex_keys.astype(
-                        h5py.string_dtype(encoding='utf-8'))
-                    fstream['latex_values'] = latex_values.astype(
-                        h5py.string_dtype(encoding='utf-8'))
-                    for key, value in data.items():
-                        fstream[key] = value
+        elif suffix in ['.hdf5', '.h5']:
+            if not H5PY_INSTALLED:
+                msg = "`h5py` is required to save samples to HDF5 files."
+                raise ValueError(msg)
+            with h5py.File(filepath, 'w') as fstream:
+                fstream.attrs['latex'] = json.dumps(self.latex)
+                fstream.attrs['meta'] = json.dumps(self.meta)
+                for key, value in data.items():
+                    fstream[key] = value
         else:
             raise ValueError(f"File ending '{suffix}' not supported.")
 
@@ -266,7 +300,7 @@ class Samples(BaseClass):
     def load(cls, filepath):
         """Read samples from a file.
 
-        This function supports ``npz``, and ``hdf5`` file endings.
+        This function only supports ``hdf5`` file endings.
 
         Parameters
         ----------
@@ -283,10 +317,7 @@ class Samples(BaseClass):
         filepath = Path(filepath)
         suffix = filepath.suffix.lower()
 
-        if suffix == '.npz':
-            data = np.load(filepath)
-            data = {key: data[key] for key in data}
-        elif suffix in ['.hdf5', '.h5']:
+        if suffix in ['.hdf5', '.h5']:
             if not H5PY_INSTALLED:
                 raise ValueError(
                     "You need `h5py` to read samples to HDF5 files.")
@@ -294,14 +325,11 @@ class Samples(BaseClass):
             with h5py.File(filepath, 'r') as fstream:
                 for key in fstream:
                     data[key] = fstream[key][()]
+                return cls(
+                    latex=json.loads(fstream.attrs['latex']),
+                    meta=json.loads(fstream.attrs['meta']), **data)
         else:
             raise ValueError(f"File ending '{suffix}' not supported.")
-
-        latex_keys = data.pop('latex_keys').astype('U')
-        latex_values = data.pop('latex_values').astype('U')
-        latex = {key: value for key, value in zip(latex_keys, latex_values)}
-
-        return cls(latex=latex, **data)
 
     @property
     def weight(self):
@@ -435,7 +463,8 @@ class Samples(BaseClass):
     def copy(self):
         """Return a copy of the samples object."""
         kwargs = {key: self.data[key].copy() for key in self.keys}
-        samples = self.__class__(latex=self.latex.copy(), **kwargs)
+        samples = self.__class__(latex=self.latex.copy(), meta=self.meta,
+                                 **kwargs)
         return samples
 
     @classmethod
@@ -540,22 +569,19 @@ class Samples(BaseClass):
                 self.latex.get(param, param).replace('$', '') for param in
                 params])
 
-    def profile_interpolator(self, params, posterior=True):
+    def profile_interpolator(self, params):
         """Get a cubic profile interpolator.
 
         Parameters
         ----------
         params : array_like or str
             Parameter(s) for which to compute the interpolator.
-        posterior : bool, optional
-            If ``True``, get a profile for the (log) posterior. If ``False``, a
-            profile for the (log) likelihood is returned. Default is ``True``.
 
         Returns
         -------
         interp : scipy.interpolate.CubicSpline or\
                  scipy.interpolate.RegularGridInterpolator
-            Profile interpolator.
+            Log profile interpolator.
 
         Raises
         ------
@@ -581,7 +607,7 @@ class Samples(BaseClass):
                     pass
 
         x = np.column_stack([self[param][use] for param in params])
-        y = self['log_posterior' if posterior else 'log_likelihood'][use]
+        y = self[self.meta['objective']][use]
 
         # Remove duplicates by only choosing the one with the highest
         # likelihood/posterior. First, sort by decreasing likelihood/posterior.
@@ -601,20 +627,16 @@ class Samples(BaseClass):
 
         return RegularGridInterpolator(x_grid, y, method='cubic')
 
-    def interval(self, param, threshold, posterior=True):
+    def interval(self, param, delta):
         """Get interval where likelihood/posterior is above a threshold.
 
         Parameters
         ----------
         param : str
             Paramater for which to get the interval.
-        threshold : float
+        delta : float
             Threshold such that the likelihood/posterior is at least
-            its maximum plus the threshold. Must be negative.
-        posterior : bool, optional
-            If ``True``, compute the intervals for the (log) posterior. If
-            ``False``, the intervals for the (log) likelihood are returned.
-            Default is ``True``.
+            its maximum minus ``delta``. Must be positive.
 
         Returns
         -------
@@ -627,23 +649,23 @@ class Samples(BaseClass):
         Raises
         ------
         ValueError
-            If ``threshold`` is not negative.
+            If ``delta`` is not positive.
         RuntimeError
             If the likelihood/posterior is identical to the maximum plus the
             threshold over some range instead of specific points.
 
         """
-        if not threshold < 0:
-            msg = "`threshold` must negative."
+        if not delta > 0:
+            msg = "`delta` must negative."
             raise ValueError(msg)
 
-        interp = self.profile_interpolator(param, posterior=posterior)
+        interp = self.profile_interpolator(param)
 
         # Find the maximum by setting the derivative to 0.
         x = interp.derivative().roots()
         y_max = np.amax(interp(x))
 
-        roots = np.sort(interp.solve(y_max + threshold))
+        roots = np.sort(interp.solve(y_max - delta))
         if np.any(np.isnan(roots)):
             msg = ("The likelihood/posterior is identical to the maximum plus "
                    "the threshold over some range.")

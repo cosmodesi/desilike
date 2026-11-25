@@ -63,7 +63,7 @@ class Profiler(BaseClass):
                 pass
 
         if not hasattr(self, 'samples'):
-            self.samples = Samples()
+            self.samples = Samples(meta={'objective': self.neg_cost_key})
 
         if not hasattr(self, 'rng'):
             if isinstance(rng, int) or rng is None:
@@ -73,14 +73,14 @@ class Profiler(BaseClass):
     def _save(self):
         """Save all results to disk."""
         if self.pool.main:
-            self.samples.save(self.directory / 'samples.npz')
+            self.samples.save(self.directory / 'samples.hdf5')
             with open(self.directory / 'rng.json', 'w') as fstream:
                 json.dump(self.rng.bit_generator.state, fstream)
 
     def _load(self):
         """Load internal calculations from disk."""
         if self.pool.main:
-            self.samples = Samples.load(self.directory / 'samples.npz')
+            self.samples = Samples.load(self.directory / 'samples.hdf5')
             with open(self.directory / 'rng.json', 'r') as fstream:
                 self.rng = np.random.default_rng()
                 self.rng.bit_generator.state = json.load(fstream)
@@ -111,7 +111,7 @@ class Profiler(BaseClass):
 
         Parameters
         ----------
-        sample : dict
+        param_dict : dict
             Single parameter combination to profile.
 
         Raises
@@ -251,7 +251,7 @@ class Profiler(BaseClass):
 
         return - self.likelihood(param_dict)
 
-    def _get_start(self, n, warm=False, max_init_attempts=100):
+    def _get_start(self, n, warm_start=False, max_init_attempts=100):
         """Generate starting positions for all samples.
 
         This should only be called by the main process while the others are
@@ -261,7 +261,7 @@ class Profiler(BaseClass):
         ----------
         n : int
             Number of starts per sample.
-        warm : bool, optional
+        warm_start : bool, optional
             If False, starting samples are drawn uniformly from within the
             limits over which the likelihood is defined. If True, they are
             instead drawn uniformly from the range of best-fit values. Default
@@ -289,7 +289,7 @@ class Profiler(BaseClass):
         theta_var = [None] * len(idx)
         cost = np.repeat(np.inf, len(theta_var))
 
-        if not warm:
+        if not warm_start:
             limits = {param: (0, 1) for param in self.params}
         else:
             if np.any(self.samples[self.neg_cost_key] == -np.inf):
@@ -388,7 +388,7 @@ class Profiler(BaseClass):
 
         for _ in range(max_iter):
             idx, theta_var = self._get_start(
-                n_per_iter, warm=warm_start,
+                n_per_iter, warm_start=warm_start,
                 max_init_attempts=max_init_attempts)
             result = self.pool.map(
                 run_optimize, zip(theta_var, idx, self.rng.spawn(len(idx))))

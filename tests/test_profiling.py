@@ -66,10 +66,7 @@ def test_accuracy(likelihood, posterior, key):
     samples = profiler.run(
         optimize=OPTIMIZE[key], optimize_kwargs=OPTIMIZE_KWARGS[key])
 
-    if posterior:
-        key = 'log_posterior'
-    else:
-        key = 'log_likelihood'
+    key = samples.meta['objective']
 
     if posterior:
         # Correct normalization such that the log posterior of the best fit
@@ -93,21 +90,21 @@ def test_accuracy(likelihood, posterior, key):
         samples[key][use], rtol=0, atol=1e-6)
 
     # Check the interpolation works.
-    interp = samples.profile_interpolator('a', posterior=posterior)
+    interp = samples.profile_interpolator('a')
     assert len(interp.x) == 5  # 1 (global) + 1 (single) + 3 (grid)
     a = np.linspace(-1, +1, 100)
     assert np.allclose(-0.5 * ((a - mean['a'])**2 / sd['a']**2), interp(a),
                        rtol=0, atol=1e-6)
 
-    for threshold, sigma in zip([-0.5, -2, -4.5], [1, 2, 3]):
-        bounds = samples.interval('a', threshold, posterior=posterior)
+    for delta, sigma in zip([0.5, 2, 4.5], [1, 2, 3]):
+        bounds = samples.interval('a', delta)
         assert len(bounds) == 1
         assert np.isclose(bounds[0][0], mean['a'] - sigma * sd['a'], rtol=0,
                           atol=1e-6)
         assert np.isclose(bounds[0][1], mean['a'] + sigma * sd['a'], rtol=0,
                           atol=1e-6)
 
-    interp = samples.profile_interpolator(['a', 'b'], posterior=posterior)
+    interp = samples.profile_interpolator(['a', 'b'])
     np.random.seed(42)
     ab = np.column_stack((np.random.uniform(-1, +1, 100),
                           np.random.uniform(-1, +1, 100)))
@@ -152,7 +149,7 @@ def test_remove_duplicates(likelihood):
 
 
 @pytest.mark.mpi_skip
-def test_write(likelihood, tmp_path):
+def test_save(likelihood, tmp_path):
     # Test that the profiler results are written correctly.
 
     optimize_kwargs = dict(maxiter=1, no_local_search=True)

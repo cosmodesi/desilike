@@ -326,12 +326,12 @@ class StaticSampler(BaseSampler):
     def _save(self):
         """Write internal calculations to disk."""
         if self.pool.main:
-            self.samples.save(self.directory / 'samples.npz')
+            self.samples.save(self.directory / 'samples.hdf5')
 
     def _load(self):
         """Read internal calculations from disk."""
         if self.pool.main:
-            self.samples = Samples.load(self.directory / 'samples.npz')
+            self.samples = Samples.load(self.directory / 'samples.hdf5')
 
 
 class PopulationSampler(BaseSampler):
@@ -702,13 +702,13 @@ class MarkovChainSampler(BaseSampler):
         super()._save()
         if self.mpicomm.rank == 0:
             for i, chain in enumerate(self.chains):
-                chain.save(self.directory / f'chain_{i + 1}.npz')
+                chain.save(self.directory / f'chain_{i + 1}.hdf5')
             np.save(self.directory / 'checks.npy', self.checks)
 
     def _load(self):
         """Read internal calculations from disk."""
         super()._load()
         if self.mpicomm.rank == 0:
-            self.chains = [Samples.load(self.directory / f'chain_{i + 1}.npz')
+            self.chains = [Samples.load(self.directory / f'chain_{i + 1}.hdf5')
                            for i in range(self.n_chains)]
             self.checks = list(np.load(self.directory / 'checks.npy'))

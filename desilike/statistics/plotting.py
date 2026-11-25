@@ -35,7 +35,8 @@ def plotter(f):
     def wrapper(*args, filepath=None, show=False, save_options=None, **kwargs):
 
         if not MATPLOTLIB_INSTALLED:
-            raise ImportError("'matplotlib' is required for plotting.")
+            msg = "'matplotlib' is required for plotting."
+            raise ImportError(msg)
 
         fig = f(*args, **kwargs)
         if show:
@@ -333,8 +334,8 @@ def triangle_posterior(samples, params=None, **kwargs):
 
 
 def one_dimensional_profile(
-        samples, param, posterior=True, interpolate=True, plot_kwargs=None,
-        scatter=True, scatter_kwargs=None, ax=None):
+        samples, param, interpolate=True, plot_kwargs=None, scatter=True,
+        scatter_kwargs=None, ax=None):
     r"""
     Add 1D profile to axes.
 
@@ -344,9 +345,6 @@ def one_dimensional_profile(
         :class:`desilike.Samples` instance returned from a profiler.
     param : str
         Parameter to plot profile for.
-    posterior : bool, optional
-        If ``True``, profile the posterior. Otherwise, profile the
-        likelihood. Default is ``True``.
     interpolate : bool, optional
         Whether to plot the interpolated profile. Default is ``True``.
     plot_kwargs : dict or None, optional
@@ -376,7 +374,7 @@ def one_dimensional_profile(
             use = use & samples['optimized'][param_other]
 
     if interpolate:
-        interp = samples.profile_interpolator(param, posterior=posterior)
+        interp = samples.profile_interpolator(param)
         x = np.linspace(np.amin(samples[param][use]),
                         np.amax(samples[param][use]), 1000)
         kwargs = {} if plot_kwargs is None else plot_kwargs
@@ -385,8 +383,7 @@ def one_dimensional_profile(
     if scatter:
         kwargs = {} if scatter_kwargs is None else scatter_kwargs
         ax.scatter(samples[param][use], np.exp(samples[
-            'log_posterior' if posterior else 'log_likelihood'][use]),
-            **kwargs)
+            samples.meta['objective']][use]), **kwargs)
 
     ax.set_xlabel(samples.latex.get(param, param))
     ax.set_yticks([])
@@ -394,8 +391,8 @@ def one_dimensional_profile(
 
 
 def two_dimensional_profile(
-        samples, params, posterior=True, levels=None, contour_kwargs=None,
-        scatter=True, scatter_kwargs=None, ax=None):
+        samples, params, levels=None, contour_kwargs=None, scatter=True,
+        scatter_kwargs=None, ax=None):
     r"""
     Add 2D profile to axes.
 
@@ -405,9 +402,6 @@ def two_dimensional_profile(
         :class:`desilike.Samples` instance returned from a profiler.
     params : tuple of str
         Parameters to plot profile for.
-    posterior : bool, optional
-        If ``True``, profile the posterior. Otherwise, profile the
-        likelihood. Default is ``True``.
     levels : list or None, optional
         Confidence levels to plot, i.e., the values :math:`z` where
         :math:`\log \mathcal{P} = \max \log \mathcal{P} + z`. If ``None``,
@@ -447,7 +441,7 @@ def two_dimensional_profile(
             use = use & samples['flag_optimized'][param]
 
     if len(levels) > 0:
-        interp = samples.profile_interpolator(params, posterior=posterior)
+        interp = samples.profile_interpolator(params)
         x = np.linspace(np.amin(samples[params[0]][use]),
                         np.amax(samples[params[0]][use]), 1000)
         y = np.linspace(np.amin(samples[params[1]][use]),
@@ -469,9 +463,9 @@ def two_dimensional_profile(
 
 @plotter
 def triangle_profile(
-        samples, params=None, posterior=True, interpolate=True,
-        plot_kwargs=None, levels=None, contour_kwargs=None, scatter=True,
-        scatter_kwargs=None, threshold=-5, fig=None):
+        samples, params=None, interpolate=True, plot_kwargs=None, levels=None,
+        contour_kwargs=None, scatter=True, scatter_kwargs=None, delta=5,
+        fig=None):
     r"""Create a triangle profile plot.
 
     Parameters
@@ -481,9 +475,6 @@ def triangle_profile(
     params : list or None, optional
         Parameters to plot profile for. If ``None``, plot all parameters.
         Default is ``None``.
-    posterior : bool, optional
-        If ``True``, profile the posterior. Otherwise, profile the
-        likelihood. Default is ``True``.
     interpolate : bool, optional
         Whether to interpolate and plot the one-dimensional profiles. Default
         is ``True``.
@@ -504,9 +495,9 @@ def triangle_profile(
     scatter_kwargs : dict or None, optional
         Optional arguments for :meth:`matplotlib.axes.Axes.scatter`. Default is
         ``None``.
-    threshold : float, optional
+    delta : float, optional
         Limit the ranges for each parameter to the corresponding intervals for
-        this threshold. Default is -5.
+        this threshold. Default is 5.
     fig : matplotlib.figure.Figure or None, optional
         Figure to plot on. If ``None``, create a new one. Default is ``None``.
 
@@ -530,15 +521,14 @@ def triangle_profile(
 
     for i, param in enumerate(params):
         one_dimensional_profile(
-            samples, param, posterior=posterior, interpolate=interpolate,
-            plot_kwargs=plot_kwargs, scatter=scatter,
-            scatter_kwargs=scatter_kwargs, ax=axs[i, i])
+            samples, param, interpolate=interpolate, plot_kwargs=plot_kwargs,
+            scatter=scatter, scatter_kwargs=scatter_kwargs, ax=axs[i, i])
 
     for i in range(len(params)):
         for k in range(i):
             two_dimensional_profile(
-                samples, (params[k], params[i]), posterior=posterior,
-                levels=levels, contour_kwargs=contour_kwargs, scatter=scatter,
+                samples, (params[k], params[i]), levels=levels,
+                contour_kwargs=contour_kwargs, scatter=scatter,
                 scatter_kwargs=scatter_kwargs, ax=axs[i, k])
 
     for i in range(len(params)):
@@ -547,12 +537,12 @@ def triangle_profile(
 
     # Set x-ranges.
     for i, param in enumerate(params):
-        bounds = samples.interval(param, threshold, posterior=posterior)
+        bounds = samples.interval(param, delta)
         x_min = bounds[0][0]
         x_max = bounds[-1][1]
         # Sometimes, the grid is too small to encompas the proper bounds.
         if np.isnan(x_min) or np.isnan(x_max):
-            x = samples.profile_interpolator(param, posterior=posterior).x
+            x = samples.profile_interpolator(param).x
             x_min = np.amin(x) if np.isnan(x_min) else x_min
             x_max = np.amax(x) if np.isnan(x_max) else x_max
         axs[i, i].set_xlim(x_min, x_max)

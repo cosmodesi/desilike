@@ -309,6 +309,9 @@ def _velocileptors_physical_to_standard(b1, b2, bs, b3, alpha0, alpha2, alpha4, 
     r"""Convert physical-basis parameters to the standard velocileptors bias vector ``[b1, b2, bs, b3, alpha0, alpha2,
     alpha4, alpha6, sn0, sn2, sn4]``.
 
+    The sampled ``b2`` is the Eulerian :math:`b_2^E A^2 A_\mathrm{AP}^{1/2}`, as FOLPS' physical bases,
+    :math:`b_2^L = b_2^E - 8/21\,b_1^L`, so that a tracer's LPT, REPT and FOLPS spectra share it.
+
     The first four are Lagrangian bias for LPT; for REPT (``rept=True``) they are converted to
     the Eulerian basis (:math:`b_1 = 1 + b_1^L,\ b_2 = 8/21\,b_1^L + b_2^L,\ b_s = b_s^L`), and ``b3`` is FOLPS' physical one: the
     offset of :math:`b_\mathrm{td}` from its co-evolution value :math:`23/42\,b_1^L`, the cubic bias following the tidal one,
@@ -317,8 +320,7 @@ def _velocileptors_physical_to_standard(b1, b2, bs, b3, alpha0, alpha2, alpha4, 
     """
     b1E = b1 / (A * A_AP**0.5)
     b1L = b1E - 1.
-    # b2E shifted by + 8. / 21. * b1L to center the prior on 0 (coevolution)
-    b2E = b2 / (A**2 * A_AP**0.5) + 8. / 21. * b1L
+    b2E = b2 / (A**2 * A_AP**0.5)
     bK2 = bs / (A**2 * A_AP**0.5)
     # It looks like REPT also used bsL, whose prior is already centered on 0 (coevolution)
     bsL = bK2
@@ -4582,7 +4584,7 @@ class JAXEffortTracerSpectrum2Poles(Calculator):
     model : str, default='velocileptors_rept_mnuw0wacdm'
         JAXEffort trained-emulator key.
     prior_basis : str, default='standard'
-        ``'physical'``: sigma8-normalized Lagrangian bias (same as :class:`REPTVelocileptorsTracerSpectrum2Poles`);
+        ``'physical'``: sigma8-normalized bias, Lagrangian but ``b2`` Eulerian (same as :class:`REPTVelocileptorsTracerSpectrum2Poles`);
         parameters ``b1, b2, bs, ...`` with physical priors, normalized by the amplitude ratio
         ``A = sigma8_z / sigma8_z_fid`` from the PT.
         ``'standard'``: standard velocileptors REPT basis.

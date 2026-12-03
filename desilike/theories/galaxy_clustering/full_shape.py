@@ -4607,26 +4607,26 @@ class FKPTJAXIDEPTSpectrum2Poles(FKPTJAXPTSpectrum2Poles):
         self._P, self._xstop = None, None  # MG bispectrum feed: unused for IDE
 
     def combine_bias_terms_spectrum2_poles(self, pars, bias_scheme, damping, damping_method=None, use_GTNS=None,
-                                           redshift_smearing=None, sn1=None):
+                                           redshift_smearing=None, sn1=None, sn4=None):
         """As :meth:`FKPTJAXPTSpectrum2Poles.combine_bias_terms_spectrum2_poles`, plus the parametric
-        redshift-smearing damping (QSO 'pdf+gauss' / 'pdf+lor') and the isotropic stochastic term ``sn1``,
-        both of which the base (MG) fkptjax pt refuses.
+        redshift-smearing damping (QSO 'pdf+gauss' / 'pdf+lor') and the stochastic terms ``sn1`` (isotropic
+        :math:`k^2`) and ``sn4`` (:math:`k^4 \\mu^4`), all of which the base (MG) fkptjax pt refuses.
 
-        With either, the multipoles are assembled as the base's own path does (``poles_from_tables``
+        With any of them, the multipoles are assembled as the base's own path does (``poles_from_tables``
         with ``to_poles``: ``to_poles(jac * tables_to_pkmu(..., ide=...))``), with the additions of
-        :meth:`FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum2_poles`: ``jac * sn1 * kap**2`` added to
-        :math:`P(k, \\mu)` at the AP-distorted :math:`k` (``sn1`` as normalised by :class:`FOLPSTracerSpectrum2Poles`,
-        sn1 Rvir^2 / nbar), then :math:`P(k, \\mu)` multiplied by :math:`D^2(k\\mu)` at the observed (pre-AP)
-        :math:`k, \\mu` before the projection -- the FOLPS convention, and the one the MG pt
-        (``tools_MG.MGPTSpectrum2Poles``) uses.
+        :meth:`FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum2_poles`: ``jac * sn1 * kap**2`` and
+        ``jac * sn4 * (kap * muap)**4`` added to :math:`P(k, \\mu)` at the AP-distorted :math:`k, \\mu` (``sn1``, ``sn4`` as
+        normalised by :class:`FOLPSTracerSpectrum2Poles`: sn1 Rvir^2 / nbar, sn4 fsat sigv^4 / nbar), then :math:`P(k, \\mu)`
+        multiplied by :math:`D^2(k\\mu)` at the observed (pre-AP) :math:`k, \\mu` before the projection -- the FOLPS
+        convention, and the one the MG pt (``tools_MG.MGPTSpectrum2Poles``) uses.
         """
         if not self._loops:
             raise ValueError(f'{type(self).__name__} was built with loops=False (bispectrum only); '
                              'the power spectrum needs loops=True')
-        if redshift_smearing is None and sn1 is None:
+        if redshift_smearing is None and sn1 is None and sn4 is None:
             return super().combine_bias_terms_spectrum2_poles(pars, bias_scheme, damping, damping_method=damping_method,
                                                               use_GTNS=use_GTNS)
-        # the base's checks (fkpt's FOLPSD convention), then its assembly with sn1 and the damping inserted
+        # the base's checks (fkpt's FOLPSD convention), then its assembly with sn1, sn4 and the damping inserted
         if damping_method not in (None, 'loop+ctr'):
             raise NotImplementedError(f"damping_method={damping_method!r} is not supported by the fkptjax pipeline")
         if use_GTNS not in (None, True):
@@ -4637,6 +4637,8 @@ class FKPTJAXIDEPTSpectrum2Poles(FKPTJAXPTSpectrum2Poles):
                                          bias_scheme=bias_scheme, IR_resummation=True, damping=damping, ide=state.ide)
         if sn1 is not None:
             pkmu = pkmu + self.jac * sn1 * self.kap**2
+        if sn4 is not None:
+            pkmu = pkmu + self.jac * sn4 * (self.kap * self.muap)**4
         if redshift_smearing is not None:
             pkmu = pkmu * redshift_smearing(jnp.asarray(self.k)[:, None] * self._to_poles.mu)**2
         return self._to_poles(pkmu)
@@ -7741,6 +7743,11 @@ class _GridScalarsMixin:
     def transform(self, values, params):
         out = super().transform(values, params)
         out.update({f'scalar.{name}': values[name] for name in self._GRID_SCALARS if name in values})
+        # the h-preconditioning anchors, added per node by `_ScaledEmulator.compute` (under ANCHOR) since they left the pt's
+        # children (2026-11-16); kept on the grid under their old names, which `inverse_transform` reads
+        for name, anchor in (('h_anchor', f'{ANCHOR}h'), ('sigma_mpc_anchor', f'{ANCHOR}sigma_mpc')):
+            if anchor in values:
+                out[f'scalar.{name}'] = values[anchor]
         # the frozen amplitude is held at the space centre at every node: the reference of the ratio
         node = float(params[self._amplitude_param])
         if self._amplitude_node is None:
@@ -7791,6 +7798,16 @@ class IDEFOLPSDEmulator(_GridScalarsMixin, FOLPSDEmulator):
     r"""The FOLPS (EdS-kernel) power-spectrum pt for IDE / DS: :class:`FOLPSDEmulator` with only the amplitude
     routed, and the scalars read off the grid (see :class:`_GridScalarsMixin`). ``w0_fld`` / ``wa_fld``, the
     IDE coupling and DS parameters stay on the grid: they move the growth, not only the background."""
+
+
+class IDEFOLPSD3PolesEmulator(_GridScalarsMixin, FOLPSD3PolesEmulator):
+    r"""The FOLPS (EdS-kernel) bispectrum pt for IDE / DS: :class:`FOLPSD3PolesEmulator` with only the amplitude routed,
+    and the scalars read off the grid (see :class:`_GridScalarsMixin`), as :class:`IDEFOLPSDEmulator` for the power spectrum.
+
+    The amplitude is exact: the two linear-pk rows carry it as :math:`A_s` and the damping integrals are computed per
+    call from those rows; the ``f_k`` row and ``f0`` are divided by the node's own f (the IDE f_Q of the template's
+    'background' growth mode), read back off the grid. ``w0_fld`` / ``wa_fld``, the IDE coupling and DS parameters stay
+    on the grid: they move the growth, not only the background."""
 
 
 class IDEFKPTEmulator(_GridScalarsMixin, FKPTEmulator):

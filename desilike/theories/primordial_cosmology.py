@@ -442,7 +442,8 @@ class PrimordialCosmology(Calculator):
 
 
 # Engines that produce JAX-traceable outputs through cosmoprimo.Cosmology.clone.
-_JAX_ENGINES = frozenset({'eisenstein_hu'})
+# cosmoprimo engines that trace under jax: run in the graph, not behind a pure_callback
+_JAX_ENGINES = frozenset({'eisenstein_hu', 'ace'})
 
 
 def _is_emulated_engine(engine):

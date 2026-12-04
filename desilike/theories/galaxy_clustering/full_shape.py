@@ -4720,8 +4720,9 @@ def _comet_range_violation(md, params, xp=jnp):
     Each comet-space parameter with a declared range (``PTEmu.params_ranges``) contributes its
     distance beyond it, in units of the range width; the derived GP inputs (``s12``, ``f``) add 1
     when comet flags them out of range, since it records only in or out for those
-    (``PTEmu._range_nan_factor``: NaN when out, ``None`` on the numpy path).  PTEmu clips its GP
-    inputs either way, so the outputs stay finite."""
+    (``PTEmu._range_nan_factor``: NaN when out, ``None`` on the numpy path).  By default PTEmu clips
+    its GP inputs, so the outputs stay finite (the prediction at the nearest edge); with the COMET
+    calculators' ``clip=False`` it extrapolates instead, the constraint reporting the same distance."""
     violation = xp.zeros(())
     for name, (low, high) in md.params_ranges.items():
         if name in params:
@@ -4824,16 +4825,18 @@ _CONVERSION_COMET = {'wc': 'omega_cdm', 'wb': 'omega_b', 'h': 'h', 'ns': 'n_s', 
                      'w0': 'w0_fld', 'wa': 'wa_fld', 'Ok': 'Omega_k'}
 
 
-def _load_comet_model(model, use_mpc=False):
+def _load_comet_model(model, use_mpc=False, clip=True):
     """Return a fresh PTEmu instance for *model*.
 
     Each call creates a new instance with independent mutable state (params,
     Pk_lin, Pk_ratios, …) so that separate PT nodes never share state.
     The expensive read-only data (FITS training tables and pickle GP objects)
     is cached at the comet-emu file level and shared across instances.
+    *clip*: PTEmu clips its inputs to the training ranges (default), or extrapolates
+    (``clip=False``); passed only when False, so a comet without the option still loads.
     """
     from comet.PTEmu import PTEmu
-    return PTEmu(model=model, use_Mpc=use_mpc)
+    return PTEmu(model=model, use_Mpc=use_mpc, **({} if clip else {'clip': False}))
 
 
 def _comet_ap_params(cosmo_base, cosmo_fid, z, use_mpc=False, xp=None):
@@ -4919,7 +4922,7 @@ def _comet_params_to_cosmology(params, z, de_model, backend='jax'):
     return cosmo
 
 
-def _comet_setup_fiducial(cosmo, z, model, fiducial, use_mpc=False, backend='jax'):
+def _comet_setup_fiducial(cosmo, z, model, fiducial, use_mpc=False, backend='jax', clip=True):
     """Shared cosmology-only __post_init__ setup (de_model detection, comet model
     loading, fiducial Cosmology), used by COMETPTSpectrum2Poles/3Poles and by
     direct-mode (pt=False) COMETTracerSpectrum2Poles/3Poles.
@@ -4930,7 +4933,7 @@ def _comet_setup_fiducial(cosmo, z, model, fiducial, use_mpc=False, backend='jax
     if (w0_fixed, wa_fixed) == (True, True): de_model = 'lambda'
     elif (w0_fixed, wa_fixed) == (False, True): de_model = 'w0'
     else: de_model = 'w0wa'
-    md = _load_comet_model(model, use_mpc=use_mpc)
+    md = _load_comet_model(model, use_mpc=use_mpc, clip=clip)
     fid_comet = _cosmo_to_comet(fiducial) | dict(z=float(z))
     cosmo_fid = _comet_params_to_cosmology(fid_comet, z, de_model, backend=backend)
     return de_model, md, fid_comet, cosmo_fid
@@ -5018,7 +5021,7 @@ class COMETPTSpectrum2Poles(Calculator):
         return _comet_truncate_priors(params, model=model)
 
     def __init__(self, z=1.0, k=None, ells=(0, 2, 4), tracers=None, cosmo=None, fiducial='DESI', model='VDG_infty', params=None, backend='jax',
-                 redshift_smearing=None, s_ratio='sigma8', **kwargs):
+                 redshift_smearing=None, s_ratio='sigma8', clip=True, **kwargs):
         vc = self.propose_params(tracers=tracers, model=model)
         if params is not None:
             vc = vc + VariableCollection(params)
@@ -5037,13 +5040,13 @@ class COMETPTSpectrum2Poles(Calculator):
         self.redshift_smearing = _comet_redshift_smearing(redshift_smearing, tracers=tracers, backend=backend)
 
     def __post_init__(self, z=1.0, k=None, ells=None, tracers=None, fiducial='DESI', model='VDG_infty', params=None,
-                      redshift_smearing=None, s_ratio='sigma8', **kwargs):
+                      redshift_smearing=None, s_ratio='sigma8', clip=True, **kwargs):
         _comet_register_cosmo_requirements(self.cosmo)
         self._use_mpc = False
         self._model = model
         self._s_ratio = s_ratio   # checked by _comet_s_ratio_radius, below
         self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
-            self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend)
+            self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
         _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
         # Reference amplitude for the physical-basis rescaling S = sigma_R(z)/sigma_R_ref(z),
         # taken from comet's own emulated linear P(k) so that S carries the full
@@ -5089,7 +5092,7 @@ class COMETPTSpectrum2Poles(Calculator):
         # 0.0004%.
         self.A = _comet_amplitude(md, self._s_ratio, self.cosmo['h'], self._use_mpc, self._sigma_ref_fid)
         self.h = self.cosmo['h']
-        # PTEmu clipped its GP inputs, so the outputs are finite outside the training domain; the
+        # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
         # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
         # The numpy (external) path still masks to NaN.
         self.training_range.value = violation = _comet_range_violation(md, params, xp=xp)
@@ -5349,7 +5352,7 @@ class COMETTracerSpectrum2Poles(Calculator):
         return _comet_truncate_priors(params, model=model)
 
     def __init__(self, z=None, k=None, ells=None, tracers=None, pt=None, cosmo=None, fiducial='DESI', model='VDG_infty', prior_basis='EggScoSmi+Comet', nbar=1e-4, params=None, fsat=None, sigv=None, rvir=None, backend='jax',
-                 redshift_smearing=None, conventions=None):
+                 redshift_smearing=None, conventions=None, clip=True):
         vc = type(self).propose_params(tracers=tracers, prior_basis=prior_basis, model=model,
                                        conventions=conventions)
         if params is not None:
@@ -5377,7 +5380,7 @@ class COMETTracerSpectrum2Poles(Calculator):
             self.redshift_smearing = _comet_redshift_smearing(redshift_smearing, tracers=tracers, backend=backend)
         else:
             if pt is None:
-                pt = COMETPTSpectrum2Poles(tracers=tracers, model=model, params=avir_vc if len(avir_vc) else None, backend=backend)
+                pt = COMETPTSpectrum2Poles(tracers=tracers, model=model, params=avir_vc if len(avir_vc) else None, backend=backend, clip=clip)
             self.pt = pt
             # The damping rides comet's own mu quadrature, inside PX_ell(), so the PT is what
             # applies it -- but the node is held here too, so that logvsmear sits at the same
@@ -5388,7 +5391,7 @@ class COMETTracerSpectrum2Poles(Calculator):
             self.pt.update(**pt_kwargs, k=k, ells=ells, tracers=tracers, fiducial=fiducial, model=model)
 
     def __post_init__(self, z=None, k=None, ells=None, tracers=None, pt=None, cosmo=None, fiducial='DESI', model='VDG_infty', prior_basis='EggScoSmi+Comet', nbar=1e-4, fsat=None, sigv=None, rvir=None, params=None,
-                      redshift_smearing=None, conventions=None, **kwargs):
+                      redshift_smearing=None, conventions=None, clip=True, **kwargs):
         if self._direct:
             _comet_register_cosmo_requirements(self.cosmo)
         self._comet_conventions = _comet_conventions(conventions)
@@ -5405,7 +5408,7 @@ class COMETTracerSpectrum2Poles(Calculator):
             self.ells = tuple((0, 2, 4) if ells is None else ells)
             self._use_mpc = False
             self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
-                self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend)
+                self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
             _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
             # Reference sigma8 for the physical-basis rescaling S = sigma8(z)/sigma8_ref(z), taken
             # from comet's own emulated linear P(k) so that S carries the full transfer-function
@@ -5468,7 +5471,7 @@ class COMETTracerSpectrum2Poles(Calculator):
                         **_comet_extra_damping_kwargs(_comet_spectrum2_extra_damping(self.redshift_smearing)))
         # Pell returns {'ell0': ndarray(nk,), 'ell2': ..., ...}; assemble (nell, nk).
         self.poles = xp.stack([xp.asarray(poles[f'ell{m}']) for m in self.ells], axis=0)
-        # PTEmu clipped its GP inputs, so the outputs are finite outside the training domain; the
+        # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
         # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
         # The numpy (external) path still masks to NaN.
         self.training_range.value = violation = _comet_range_violation(md, cosmo_params, xp=xp)
@@ -5692,7 +5695,7 @@ class COMETPTSpectrum3Poles(Calculator):
         return _comet_truncate_priors(params, model=model)
 
     def __init__(self, z=1.0, k=None, ells=None, tracers=None, cosmo=None, fiducial='DESI', model='VDG_infty', params=None, quad_deg=(7, 20, 5), mu12_transform='k3', backend='jax',
-                 redshift_smearing=None, s_ratio='sigma8'):
+                 redshift_smearing=None, s_ratio='sigma8', clip=True):
         vc = self.propose_params(tracers=tracers, model=model)
         if params is not None:
             vc = vc + VariableCollection(params)
@@ -5713,13 +5716,13 @@ class COMETPTSpectrum3Poles(Calculator):
         self.redshift_smearing = _comet_redshift_smearing(redshift_smearing, tracers=tracers, backend=backend)
 
     def __post_init__(self, z=1.0, k=None, ells=None, tracers=None, fiducial='DESI', model='VDG_infty', params=None, quad_deg=(7, 20, 5), mu12_transform='k3',
-                      redshift_smearing=None, s_ratio='sigma8', **kwargs):
+                      redshift_smearing=None, s_ratio='sigma8', clip=True, **kwargs):
         _comet_register_cosmo_requirements(self.cosmo)
         self._use_mpc = False
         self._model = model
         self._s_ratio = s_ratio   # checked by _comet_s_ratio_radius, below
         self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
-            self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend)
+            self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
         _comet_bispectrum_setup(self._md)
         # The table's diagrams and their coefficients, read by COMETTracerSpectrum3Poles.
         self._diagrams, self._diagram_terms = _comet_bispectrum_diagrams(self._md)
@@ -5765,7 +5768,7 @@ class COMETPTSpectrum3Poles(Calculator):
         # only at fixed transfer function: that misses the shape response and is off by 6.6% at
         # 1 sigma in omega_cdm.
         self.A = _comet_amplitude(md, self._s_ratio, self.cosmo['h'], self._use_mpc, self._sigma_ref_fid)
-        # PTEmu clipped its GP inputs, so the outputs are finite outside the training domain; the
+        # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
         # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
         # The numpy (external) path still masks to NaN.
         self.training_range.value = violation = _comet_range_violation(md, params, xp=xp)
@@ -5855,7 +5858,7 @@ class COMETTracerSpectrum3Poles(Calculator):
         return _comet_truncate_priors(params, model=model)
 
     def __init__(self, z=None, k=None, pt=None, cosmo=None, fiducial='DESI', ells=None, tracers=None, model='VDG_infty', prior_basis='EggScoSmi+Comet', fsat=None, sigv=None, rvir=None, nbar=1e-4, params=None, quad_deg=(7, 20, 5), mu12_transform='k3', backend='jax',
-                 redshift_smearing=None, conventions=None):
+                 redshift_smearing=None, conventions=None, clip=True):
         vc = type(self).propose_params(tracers=tracers, prior_basis=prior_basis, model=model,
                                        conventions=conventions)
         if params is not None:
@@ -5884,7 +5887,7 @@ class COMETTracerSpectrum3Poles(Calculator):
             self.redshift_smearing = _comet_redshift_smearing(redshift_smearing, tracers=tracers, backend=backend)
         else:
             if pt is None:
-                pt = COMETPTSpectrum3Poles(tracers=tracers, model=model, params=avir_vc if len(avir_vc) else None, backend=backend)
+                pt = COMETPTSpectrum3Poles(tracers=tracers, model=model, params=avir_vc if len(avir_vc) else None, backend=backend, clip=clip)
             self.pt = pt
             # The damping rides comet's own angular quadrature, inside BX_ell_Sugi(), so the PT
             # is what applies it -- but the node is held here too, so that logvsmear sits at
@@ -5894,7 +5897,7 @@ class COMETTracerSpectrum3Poles(Calculator):
             self.pt.update(**pt_kwargs, k=k, ells=ells, tracers=tracers, fiducial=fiducial, model=model, quad_deg=quad_deg, mu12_transform=mu12_transform)
 
     def __post_init__(self, z=None, k=None, pt=None, cosmo=None, fiducial='DESI', ells=None, tracers=None, model='VDG_infty', prior_basis='EggScoSmi+Comet', fsat=None, sigv=None, rvir=None, nbar=1e-4, params=None, quad_deg=(7, 20, 5), mu12_transform='k3',
-                      redshift_smearing=None, conventions=None, **kwargs):
+                      redshift_smearing=None, conventions=None, clip=True, **kwargs):
         if self._direct:
             _comet_register_cosmo_requirements(self.cosmo)
         self._comet_conventions = _comet_conventions(conventions)
@@ -5911,7 +5914,7 @@ class COMETTracerSpectrum3Poles(Calculator):
             self.ells = tuple(tuple(int(e) for e in ell) for ell in (((0, 0, 0), (2, 0, 2)) if ells is None else ells))
             self._use_mpc = False
             self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
-                self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend)
+                self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
             _comet_bispectrum_setup(self._md)
             _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
             # Reference sigma8 for the physical-basis rescaling S = sigma8(z)/sigma8_ref(z), taken
@@ -5974,7 +5977,7 @@ class COMETTracerSpectrum3Poles(Calculator):
         # JAX path returns {ll: jnp(npair,)} (squeezed); numpy path returns {ll: ndarray(npair,1)};
         # xp.squeeze handles both shapes uniformly.
         self.poles = xp.stack([xp.squeeze(xp.asarray(parts[ll])) for ll in self.ells], axis=0)
-        # PTEmu clipped its GP inputs, so the outputs are finite outside the training domain; the
+        # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
         # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
         # The numpy (external) path still masks to NaN.
         self.training_range.value = violation = _comet_range_violation(md, cosmo_params, xp=xp)

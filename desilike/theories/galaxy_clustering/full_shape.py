@@ -3469,8 +3469,8 @@ class FOLPSTracerSpectrum3Poles(Calculator):
                 Parameter('b2', value=0., prior=dict(dist='norm', loc=0., scale=20.), ref=dict(dist='norm', loc=0., scale=1.), latex='b_2'),
                 Parameter('bs', value=0., prior=dict(dist='norm', loc=0., scale=20.),
                           ref=dict(dist='norm', loc=0., scale=1.), latex='b_s'),
-                # Z1 counterterm k^2 mu^2 / k_NL^2: the P one alpha2 (c1 = -k_NL^2 f alpha2 / 2), N(0, 1) ~ alpha2 ~ N(0, 25^2)
-                Parameter('c1', value=0., prior=dict(dist='norm', loc=0., scale=1.), ref=dict(dist='norm', loc=0., scale=1.), latex='c_1'),
+                # Z1 counterterm k^2 mu^2 / k_NL^2: the P one alpha2 (c1 = -k_NL^2 f alpha2 / 2), N(0, 2^2) ~ alpha2 ~ N(0, 50^2)
+                Parameter('c1', value=0., prior=dict(dist='norm', loc=0., scale=2.), ref=dict(dist='norm', loc=0., scale=1.), latex='c_1'),
                 Parameter('c2', value=0., fixed=True, prior=dict(dist='norm', loc=0., scale=20.), ref=dict(dist='norm', loc=0., scale=1.), latex='c_2'),
                 # P_shot: the power spectrum's sn0, declared as there so that a joint P + B fit unifies them by name
                 Parameter('sn0', value=0., prior=dict(dist='norm', loc=0., scale=2.), ref=dict(dist='norm', loc=0., scale=1.), latex='s_{n,0}'),
@@ -5830,7 +5830,7 @@ class COMETTracerSpectrum3Poles(Calculator):
             if 'physical' in prior_basis:
                 # FOLPSD's c1 / c2, with its priors and normalization (c2 fixed, as there).
                 extra += [
-                    Parameter('c1', value=0.0, prior=dict(dist='norm', loc=0.0, scale=1.), ref=dict(dist='norm', loc=0.0, scale=1.), latex=R'c_1'),
+                    Parameter('c1', value=0.0, prior=dict(dist='norm', loc=0.0, scale=2.), ref=dict(dist='norm', loc=0.0, scale=1.), latex=R'c_1'),
                     Parameter('c2', value=0.0, fixed=True, prior=dict(dist='norm', loc=0.0, scale=20.), ref=dict(dist='norm', loc=0.0, scale=1.), latex=R'c_2'),
                 ]
             else:

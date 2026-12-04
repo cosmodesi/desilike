@@ -2491,7 +2491,7 @@ class FOLPSPTSpectrum2Poles(Calculator):
     def combine_bias_terms_spectrum2_poles(self, pars, bias_scheme, damping, damping_method=None, use_GTNS=None,
                                            redshift_smearing=None, sn1=None, sn4=None, *, pars_b=None, cross_nuisance=None,
                                            cross_damping_mode='single', bA=None):
-        """Evaluate power-spectrum multipoles for *pars*.
+        r"""Evaluate power-spectrum multipoles for *pars*.
 
         Reads only from attributes set by ``__call__`` (or ``tree_unflatten`` when
         emulated) — no access to ``self.template``.
@@ -6340,8 +6340,11 @@ class _ScaledEmulator(CalculatorEmulator):
             # The full space: which of it the provider actually expands is the provider's
             # own business (`ScalingScalarsEmulator.select_params` leaves w0/wa to its
             # analytic core), not something the caller should reach in and decide.
+            # The communicator of the main training, so the provider's nodes are split across
+            # the ranks as the main grid's are. Without it every rank evaluated all of them.
             emulator = _build(provider, self.space,
-                              cls=self._emulator_cls_scalars).train(budget=scalars_budget)
+                              cls=self._emulator_cls_scalars).train(budget=scalars_budget,
+                                                                    mpicomm=kwargs.get('mpicomm', None))
             # The fitted provider is what travels in the state; the graph runs over the
             # calculator it gives back, so predictions cost no Boltzmann call.
             self._state_scalars = emulator.__getstate__()

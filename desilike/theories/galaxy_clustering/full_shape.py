@@ -3591,6 +3591,8 @@ class FOLPSTracerSpectrum3Poles(Calculator):
                 # which a build refuses when the two declarations disagree (they differed
                 # in `ref`, since an unset prior leaves it unbounded)
                 Parameter('X_FoG', value=0., fixed=True, prior=dict(dist='uniform', limits=[0, 10]), latex=r'X_{\mathrm{FoG}}'),
+                # anisotropic linear bias (selection effects), off (fixed at 0) by default; the power spectrum's bA, shared by name
+                Parameter('bA', value=0., fixed=True, prior=dict(dist='norm', loc=0., scale=2.), ref=dict(dist='norm', loc=0., scale=0.1), latex='b_A'),
             ]
         else:
             auto_params = [
@@ -3607,6 +3609,7 @@ class FOLPSTracerSpectrum3Poles(Calculator):
                 # which a build refuses when the two declarations disagree (they differed
                 # in `ref`, since an unset prior leaves it unbounded)
                 Parameter('X_FoG', value=0., fixed=True, prior=dict(dist='uniform', limits=[0, 10]), latex=r'X_{\mathrm{FoG}}'),
+                Parameter('bA', value=0., fixed=True, prior=None, ref=dict(dist='norm', loc=0., scale=0.1), latex='b_A'),
             ]
         return propose_params_multitracer(auto_params, tracers)  # no cross (bispectra not implemented)
 
@@ -3701,6 +3704,13 @@ class FOLPSTracerSpectrum3Poles(Calculator):
                     self.snb0.value / self._nbar, self.sn0.value / self._nbar,
                     self.sn0b.value / self._nbar**2, self.X_FoG.value]
 
+        # bA off (fixed): not passed, bit-identical baseline; decided on the static `fixed` flag, as the power spectrum's.
+        # Tree level with the nonlinear selection coordinates at 0 (see folps.split_bispectrum_bA).
+        if not (self.bA.fixed and not isinstance(self.bA.derived, str)):
+            if self._prior_basis in ('physical', 'physical_aap'): norm = A * A_AP**0.5  # A_AP = 1 for 'physical' (set above)
+            elif self._prior_basis == 'standard': norm = 1.
+            else: norm = A  # 'tcm_chudaykin_aap', as the power spectrum's norm_order(1)
+            pars = list(pars) + [self.bA.value / norm]
         if self._basis == 'scoccimarro':
             multipoles = tuple(f'B{ell:d}' for ell in self.ells)
         else:

@@ -184,6 +184,32 @@ class TestCosmoprimoCosmology:
         _, deriveds_jit = jax.jit(pipe_rd)(bad_jit)
         assert np.isnan(float(deriveds_jit['Omega_m']))
 
+    def test_external_engine_nan_fallback_keeps_non_linear_settings(self):
+        """The traced-NaN fallback of an external engine computes its placeholder shapes on the
+        fiducial; with a non-linear 'fourier.pk' requirement (and no lensing) the placeholder must
+        carry the non-linear model too, or CLASS raises "did not require any non-linear P(k, z)"
+        from inside the fallback and the jitted pipeline crashes instead of returning NaN."""
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        k = np.linspace(0.01, 0.5, 5)
+        requirements = {'fourier.pk': [{'of': 'delta_m', 'z': 0.5, 'k': k, 'non_linear': True}]}
+        cosmo0 = CosmoprimoCosmology(engine='class', fiducial='DESI', requirements=requirements)
+        vc = get_params(cosmo0)
+        vc.set(Parameter('Omega_m', value=0.0, derived=True))
+        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', params=vc, requirements=requirements)
+        pipe = build(cosmo)
+        defaults = {p.name: float(p._value) for p in get_params(cosmo)}
+        _, deriveds = pipe(defaults, return_derived=True)
+        assert np.isfinite(float(deriveds['Omega_m']))
+        bad_jit = {**defaults, 'omega_cdm': -0.06}
+        _, deriveds_jit = jax.jit(lambda p: pipe(p, return_derived=True))(bad_jit)
+        assert np.isnan(float(deriveds_jit['Omega_m']))
+        # a second failure reuses the placeholder rather than building another
+        _, deriveds_jit = jax.jit(lambda p: pipe(p, return_derived=True))({**defaults, 'omega_cdm': -0.07})
+        assert np.isnan(float(deriveds_jit['Omega_m']))
+
     def test_native_engine_invalid_input_raises_eager_nans_under_jit(self):
         """JAX-native engines (eisenstein_hu) need no special handling: tracers survive
         end-to-end (no pure_callback boundary), so cosmoprimo's own exception_or_nan already
@@ -333,7 +359,7 @@ class TestACECosmology:
         scale = ells * (ells + 1) * (fiducial['T_cmb'] * 1e6)**2 / (2 * np.pi)
         np.testing.assert_allclose(np.asarray(cl['te'])[30:] * scale[30:], cl_ref['te'][30:] * scale[30:],
                                    atol=2e-3 * np.max(np.abs(cl_ref['te'][30:] * scale[30:])))
-        np.testing.assert_allclose(np.asarray(cl['bb']), 0.)
+        assert 'bb' not in cl  # camb_lcdm has no BB network: no BB served, rather than zeros
         np.testing.assert_allclose(np.asarray(clpp['pp'])[30:1000], clpp_ref['pp'][30:1000], rtol=2e-2)
 
         # requesting more than the emulator's training range must raise
@@ -365,7 +391,8 @@ class TestACECosmology:
             build(cosmo)()
             results[label] = (cosmo.get_harmonic().lensed_cl(ellmax=ellmax), cosmo.get_harmonic().lens_potential_cl(ellmax=ellmax), cosmo)
 
-        for name in ['tt', 'ee', 'bb', 'te']:
+        assert set(results['local'][0]) == set(results['packaged'][0]) == {'tt', 'ee', 'te'}  # no BB network, no BB
+        for name in ['tt', 'ee', 'te']:
             np.testing.assert_array_equal(np.asarray(results['local'][0][name]), np.asarray(results['packaged'][0][name]))
         np.testing.assert_array_equal(np.asarray(results['local'][1]['pp']), np.asarray(results['packaged'][1]['pp']))
 
@@ -488,7 +515,7 @@ class TestACECosmology:
         excess over -0.5 outside, while every per-parameter range is satisfied."""
         from desilike.base import build, get_params
         from desilike.theories.primordial_cosmology import ACECosmology
-        # desi-clustering's DEFAULT_ACE_ENGINE
+        # the w0waCDM, mnu engine set with the 20k Capse Cl networks
         engine = {'background': 'ACE_mnuw0wacdm_ln10As_basis', 'fourier': 'mnuw0wacdm_class',
                   'harmonic': 'capse_mnuw0wacdm_20k_hybrid_ee_20260831'}
         try:
@@ -500,6 +527,9 @@ class TestACECosmology:
         defaults = {param.name: param._value for param in get_params(cosmo)}
         pipe({**defaults, 'w0_fld': -1., 'wa_fld': 0.3})        # w0 + wa = -0.7: inside
         assert float(np.asarray(cosmo.training_range.value)) == 0.
+        # the set has a BB network: the lensing B modes are served, positive
+        lensed = cosmo.get_harmonic().lensed_cl(ellmax=100)
+        assert set(lensed) == {'tt', 'ee', 'bb', 'te'} and np.all(np.asarray(lensed['bb'])[10:] > 0.)
         pipe({**defaults, 'w0_fld': -0.6, 'wa_fld': 0.})        # w0 + wa = -0.6: inside
         assert float(np.asarray(cosmo.training_range.value)) == 0.
         pipe({**defaults, 'w0_fld': -0.4, 'wa_fld': 0.})        # w0 + wa = -0.4: 0.1 over the cut
@@ -1100,3 +1130,145 @@ class TestEmulatedEngine:
         with pytest.raises(CoverageError, match='n_s'):
             self._run(self._cosmology(emulator_path, fiducial=DESI(n_s=0.94)),
                       h=0.673, omega_cdm=0.1201)
+
+
+# ── CMB-lensing inputs: non-linear matter power, radial distance, last scattering ─────────────
+#
+# HMCode2020 (dark-matter only) on every engine: CAMB's 'mead2020', CLASS's HMcode with version 2020,
+# and jaxmapse's JAX HMCode2020 on the ACE linear networks. Tolerances are measured at the DESI fiducial.
+
+Z_NL = np.array([0., 0.5, 1., 2., 4.])
+K_NL = np.geomspace(1e-3, 5., 60)
+Z_CHI = np.array([0.5, 1., 3., 10., 100., 1000., 1100.])
+
+
+def _lensing_requirements(z=Z_NL):
+    return {'fourier.pk': [{'of': 'delta_m', 'z': z, 'k': K_NL, 'non_linear': True}, {'of': 'delta_m', 'z': z, 'k': K_NL}],
+            'background.comoving_radial_distance': [{'z': Z_CHI}],
+            'thermodynamics.z_star': None}
+
+
+def _lensing_results(cosmo):
+    from desilike.base import build
+
+    build(cosmo)()
+    z = np.asarray(cosmo._requirements[('fourier.pk', (('non_linear', True), ('of', ('delta_m', 'delta_m'))))]['z'])
+    # `get` selects one z at a time
+    return dict(pk_nl=np.array([cosmo.get('fourier.pk', of='delta_m', z=zz, k=K_NL, non_linear=True) for zz in z]),
+                pk=np.array([cosmo.get('fourier.pk', of='delta_m', z=zz, k=K_NL) for zz in z]),
+                chi=np.asarray(cosmo.get('background.comoving_radial_distance', z=Z_CHI)),
+                z_star=float(cosmo.get('thermodynamics.z_star')))
+
+
+@pytest.fixture(scope='module')
+def camb_lensing():
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    return _lensing_results(CosmoprimoCosmology(engine='camb', fiducial='DESI', requirements=_lensing_requirements()))
+
+
+class TestLensingRequirements:
+
+    def test_non_linear_false_is_the_linear_requirement(self):
+        """non_linear=False names the linear spectrum; non_linear=True is a requirement of its own."""
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={
+            'fourier.pk': [{'of': 'delta_m', 'z': 1., 'k': K_NL}, {'of': 'delta_m', 'z': 1., 'k': K_NL, 'non_linear': False},
+                           {'of': 'delta_m', 'z': 1., 'k': K_NL, 'non_linear': True}]})
+        assert sorted(dict(spec_key[1]).get('non_linear', False) for spec_key in cosmo._requirements) == [False, True]
+
+    def test_non_linear_is_refused_where_not_served(self, jaxace):
+        """No HMCode on eisenstein_hu; on ACE, total matter only (the HMCode inputs are P_mm and P_cb)."""
+        from desilike.base import build
+        from desilike.theories.primordial_cosmology import ACECosmology, CosmoprimoCosmology
+
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={
+            'fourier.pk': [{'of': 'delta_m', 'z': 1., 'k': K_NL, 'non_linear': True}]})
+        with pytest.raises(NotImplementedError, match='HMCode2020'):
+            build(cosmo)()
+        with pytest.raises(NotImplementedError, match='HMCode2020'):
+            build(ACECosmology(engine='ace', fiducial='DESI', requirements={
+                'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': K_NL, 'non_linear': True}]}))
+
+    def test_z_star_is_the_engines(self, camb_lensing, jaxace):
+        """The engine's own z_star: CAMB's (optical depth), CLASS's; on ACE (no recombination) the Hu & Sugiyama (1996) fit of the
+        Eisenstein-Hu engine, differentiable, 0.6% above CAMB's at the DESI fiducial (chi_star ~1e-4)."""
+        import cosmoprimo
+        from desilike.base import build
+        from desilike.theories.primordial_cosmology import ACECosmology, CosmoprimoCosmology
+
+        camb = cosmoprimo.fiducial.DESI(engine='camb')
+        assert np.isclose(camb_lensing['z_star'], camb.get_thermodynamics().z_star, rtol=1e-10)
+        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', requirements={'thermodynamics.z_star': None})
+        build(cosmo)()
+        assert np.isclose(float(cosmo.get('thermodynamics.z_star')), cosmoprimo.fiducial.DESI(engine='class').get_thermodynamics().z_star, rtol=1e-10)
+        cosmo = ACECosmology(engine='ace', fiducial='DESI', requirements={'thermodynamics.z_star': None})
+        pipe = build(cosmo)
+        pipe({})
+        fit = cosmoprimo.fiducial.DESI(engine='eisenstein_hu').get_thermodynamics().z_star
+        assert np.isclose(float(cosmo.get('thermodynamics.z_star')), fit, rtol=1e-12)
+        assert abs(fit / camb_lensing['z_star'] - 1.) < 1e-2
+        assert np.isfinite(float(jax.grad(lambda omega_b: cosmoprimo.fiducial.DESI(engine='eisenstein_hu').clone(omega_b=omega_b).get_thermodynamics().z_star)(0.0224)))
+
+    def test_class(self, camb_lensing):
+        """CLASS through pyclass, any CLASS version: the non-linear spectrum is cosmoprimo's HMcode2020 (cosmoprimo.hmcode) on CLASS's
+        linear spectra, the same model cosmoprimo serves on CAMB's, so the boost agrees with CAMB's to the linear spectra's difference."""
+        import warnings
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', requirements=_lensing_requirements())
+        with warnings.catch_warnings():  # on CLASS < 3.3, the lensed C_ell's own HMcode is 2016 (warned): not what is tested here
+            warnings.filterwarnings('ignore', message='lensing with engine')
+            results = _lensing_results(cosmo)
+        np.testing.assert_allclose(results['pk'], camb_lensing['pk'], rtol=2e-3)
+        np.testing.assert_allclose(results['pk_nl'], camb_lensing['pk_nl'], rtol=3e-3)
+        np.testing.assert_allclose(results['pk_nl'] / results['pk'], camb_lensing['pk_nl'] / camb_lensing['pk'], rtol=1e-3)
+        np.testing.assert_allclose(results['chi'], camb_lensing['chi'], rtol=1e-5)
+
+    def test_class_lensing_preset(self):
+        """The CMB-lensing preset is HMCode2020 on CLASS too: on CLASS < 3.3 (which ignores `hmcode_version`) cosmoprimo's warning; on CLASS >= 3.3,
+        C_L^pp against CAMB's, measured -0.13% to -0.01% for L 100-763 (-0.38% to -0.16% with HMcode2016 on CLASS)."""
+        from desilike.base import build
+        from cosmoprimo.classy import get_class_version
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        def lens_potential(engine):
+            cosmo = CosmoprimoCosmology(engine=engine, fiducial='DESI', requirements={'harmonic.lens_potential_cl': [{'ellmax': 800}]})
+            build(cosmo)()
+            return np.asarray(cosmo.get_harmonic().lens_potential_cl(ellmax=800)['pp'])
+
+        if get_class_version() < (3, 3):
+            with pytest.warns(UserWarning, match='HMcode2016, not HMcode2020'):
+                lens_potential('class')
+            return
+        np.testing.assert_allclose(lens_potential('class')[100:764], lens_potential('camb')[100:764], rtol=2e-3)
+
+    def test_ace_hmcode2020(self, jaxace, camb_lensing):
+        """jaxmapse's HMCode2020 on the ACE networks against CAMB's mead2020 (at kmax_pk = 200 h/Mpc): measured 1.8e-3 through z = 2
+        up to k = 5 h/Mpc (the linear networks' own level), 3.1e-3 at z = 4 (2.2e-2 with CAMB at its default kmax_pk = 10); and under jit."""
+        from desilike.base import build
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        cosmo = ACECosmology(engine='ace', fiducial='DESI', requirements=_lensing_requirements())
+        pipe = build(cosmo)
+        jax.jit(pipe)({})
+        results = _lensing_results(cosmo)
+        np.testing.assert_allclose(results['pk_nl'][:-1], camb_lensing['pk_nl'][:-1], rtol=3e-3)
+        np.testing.assert_allclose(results['pk_nl'][-1], camb_lensing['pk_nl'][-1], rtol=5e-3)
+        np.testing.assert_allclose(results['pk'], camb_lensing['pk'], rtol=3e-3)
+        np.testing.assert_allclose(results['chi'], camb_lensing['chi'], rtol=1e-5)
+        assert abs(results['z_star'] / camb_lensing['z_star'] - 1.) < 1e-2  # ACE: the Hu & Sugiyama fit; CAMB: its own
+
+    def test_a_non_linear_leaf_is_not_routed(self):
+        """Emulating a cosmology: no analytic scaling survives HMCode, so the non-linear spectrum keeps every
+        parameter on the grid, and the linear one beside it is routed as before."""
+        from desilike.emulators import Emulator
+
+        cosmo = _fourier_cosmology(engine='camb', extra={'fourier.pk': [{'of': 'delta_cb', 'z': Z, 'k': K}, {'of': 'theta_cb', 'z': Z, 'k': K},
+                                                                         {'of': 'delta_m', 'z': Z, 'k': K, 'non_linear': True}]})
+        emulator = Emulator(cosmo, _space(*BOUNDS))
+        info = emulator._leaf_info()
+        assert info['fourier.pk|non_linear=True|of=delta_m,delta_m']['kind'] == 'pk_nl'
+        assert info['fourier.pk|of=delta_cb,delta_cb']['kind'] == 'pk'
+        assert set(emulator.params) == set(BOUNDS)

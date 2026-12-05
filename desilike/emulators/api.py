@@ -20,7 +20,7 @@ import numpy as np
 from cosmoprimo.emulators.tools import Emulator as _Emulator, Space as BaseSpace
 
 from desilike.base import copy, get_params, _bind_variables
-from desilike.parameter import Variable, Constraint, VariableCollection
+from desilike.parameter import Constraint, VariableCollection
 
 
 def _import(path):
@@ -56,9 +56,8 @@ class Space(BaseSpace):
         intersected with finite ``prior`` limits, so the emulator is never asked for a point the
         prior forbids.
 
-        A step size is not a range.  ``desi-clustering``'s ``propose_emulator_space_limits``
-        synthesised a box from ``fd.eps`` where neither was declared, and that box was measured
-        2-5x wider than the posterior it had to cover.  A parameter with nothing declared raises
+        A step size is not a range: a box synthesised from ``fd.eps`` where neither was declared
+        was measured 2-5x wider than the posterior it had to cover.  A parameter with nothing declared raises
         here, naming itself, rather than being given a box nobody chose.
 
         Parameters
@@ -548,12 +547,7 @@ class CalculatorEmulator(_Emulator):
         # `tree_unflatten` above restores whatever the aux carried, which can include same-named
         # Parameter objects alongside the ones this emulator holds.  `_trace_graph` would then
         # unify the duplicates first-seen-wins.
-        from desilike.base import replace
-
-        for param in self.graph_params:
-            replace(deployed, lambda node, _param=param: (isinstance(node, Variable)
-                                                          and node.name == _param.name
-                                                          and node is not _param), param)
+        _bind_variables(deployed, self.graph_params)
         if center is not None and center is not False:
             # On the deployed object, not on the emulator's own nodes: `build` resolves a
             # parameter from the calculator it evaluates, so moving anything else is a no-op that

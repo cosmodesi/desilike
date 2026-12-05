@@ -80,7 +80,7 @@ class _SyntheticLikelihood(CobayaBaseLikelihood):
 
 
 def _make_cosmo():
-    return CosmoprimoCosmology(engine='class', fiducial=('DESI', dict(lensing=True, ellmax_cl=_ELLMAX, non_linear='mead')))
+    return CosmoprimoCosmology(engine='class', fiducial=('DESI', dict(lensing=True, ellmax_cl=_ELLMAX, non_linear='mead2020')))
 
 
 def test_nuisance_parameter_translated():
@@ -117,7 +117,7 @@ def test_evaluate_and_cross_check_against_cosmoprimo():
 
     # Independent reference: build the same fiducial cosmology directly via cosmoprimo.
     from cosmoprimo.fiducial import DESI
-    ref = DESI(engine='class', lensing=True, ellmax_cl=_ELLMAX, non_linear='mead')
+    ref = DESI(engine='class', lensing=True, ellmax_cl=_ELLMAX, non_linear='mead2020')
     h = ref['h']
     bg, fo = ref.get_background(), ref.get_fourier()
 
@@ -178,7 +178,7 @@ def test_extended_requirements_cross_check():
     last = like._cobaya_like.last
 
     from cosmoprimo.fiducial import DESI
-    ref = DESI(engine='class', lensing=True, ellmax_cl=_ELLMAX, non_linear='mead')
+    ref = DESI(engine='class', lensing=True, ellmax_cl=_ELLMAX, non_linear='mead2020')
     h = ref['h']
     bg, fo = ref.get_background(), ref.get_fourier()
 
@@ -340,7 +340,7 @@ def test_matches_full_native_cobaya_pipeline(tmp_path):
 
     planck_Camspec_NPIPE_lite, _fits_path, packages_path, info_yaml = _setup_camspec_lite(tmp_path)
 
-    fiducial = ('DESI', dict(lensing=True, ellmax_cl=_CAMSPEC_ELLMAX_CL, non_linear='mead'))
+    fiducial = ('DESI', dict(lensing=True, ellmax_cl=_CAMSPEC_ELLMAX_CL, non_linear='mead2020'))
     like_wrapped = wrap_cobaya_likelihood(planck_Camspec_NPIPE_lite, info=info_yaml, packages_path=str(packages_path),
                                            cosmo=CosmoprimoCosmology(engine='camb', fiducial=fiducial))
     pipe_wrapped = build(like_wrapped)
@@ -363,7 +363,7 @@ def test_matches_full_native_cobaya_pipeline(tmp_path):
     }
     info = {
         'params': point,
-        'theory': {'camb': {'extra_args': {'lmax': _CAMSPEC_ELLMAX_CL, 'halofit_version': 'mead', 'lens_potential_accuracy': 1}}},
+        'theory': {'camb': {'extra_args': {'lmax': _CAMSPEC_ELLMAX_CL, 'halofit_version': 'mead2020', 'lens_potential_accuracy': 1}}},
         'likelihood': {'camspec_test': {'external': planck_Camspec_NPIPE_lite, 'input_file': 'CamSpec_NPIPE_cmb_sacc.fits'}},
     }
     model = get_model(info, packages_path=str(packages_path))

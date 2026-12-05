@@ -37,6 +37,7 @@ Pipeline:
 
 import difflib
 import functools
+import inspect
 import os
 import weakref
 import logging
@@ -693,11 +694,12 @@ class Posterior(Calculator):
             non_gaussian_comps = []
             for ng in non_gaussians:
                 # A view over the one context rather than a fresh build, which would reconfigure
-                # `ng`'s nodes under `self._likelihood`. A view's `.params` span the whole context,
-                # so the dependence check reads `ng`'s own transitive parameters instead.
+                # `ng`'s nodes under `self._likelihood`. The view runs `ng` and what it depends on
+                # (its `.params` are theirs); the dependence check reads `ng`'s own transitive
+                # parameters.
                 #
-                # `output` is what makes it `ng`'s value and not the context root's. A view spans
-                # the context in its RETURN VALUE too, so without this each non-Gaussian component
+                # `output` is what makes it `ng`'s value and not the context root's. A view used to
+                # span the context in its RETURN VALUE too, so without this each non-Gaussian component
                 # contributed the whole likelihood: with n of them `_marg_loglik` returned
                 # n * logL + (the Gaussian parts, correctly), i.e. exactly n+1 times the CMB
                 # information. Measured on LRG1 P+B x CMB-SPA, whose three non-Gaussian arms
@@ -1777,7 +1779,19 @@ class CompiledGraph:
         self.root = root
         self.output = output
         self.input = input
+        # A view rooted at a node of the context (a component of a likelihood: Posterior's components without solved parameters, its
+        # non-Gaussian arms) runs that node and what it depends on, not the whole context: it re-traced every other component's theory
+        # (measured, each of the 28 emulators of a C_ell x CMB-lensing posterior traced once more for its BBN component). The context's own
+        # root (the last node, the order being post-order) keeps them all, in the same order.
         self.nodes = ctx.node_order
+        if self.nodes and root is not self.nodes[-1] and any(node is root for node in self.nodes):
+            reachable, stack = {id(root)}, [root]
+            while stack:
+                for dep in ctx.node_deps.get(id(stack.pop()), []):
+                    if isinstance(dep, Calculator) and id(dep) not in reachable:
+                        reachable.add(id(dep))
+                        stack.append(dep)
+            self.nodes = [node for node in self.nodes if id(node) in reachable]
         # One concept for "is this graph still the current one for its nodes": it owns them until
         # something else claims them or they are reconfigured, and then carries the reason.
         self._context_id = id(ctx)
@@ -2077,14 +2091,17 @@ def replace(node, old, new, level: int | None=None):
     old : Node or callable
         Either a :class:`~desilike.parameter.Node` (matched by identity) or a predicate
         ``callable(Node) -> bool`` returning ``True`` for nodes that should be replaced.
-    new : Node
-        Replacement node.
+    new : Node or callable
+        Replacement node, or a callable ``callable(Node) -> Node`` giving the replacement of each matched node.
     level : int or None
         Maximal dependency depth to descend into (see :func:`_iter_nodes`);
         ``None`` (default) is unlimited.
 
     Walks both the stored constructor arguments (``_init``) and the public attributes
-    (``__dict__``), rebuilding nested containers.  Intended at construction time, before
+    (``__dict__``), rebuilding nested containers.  A replaced Calculator survives a rebuild
+    (:func:`build`, ``update()``): it is recorded in its parent's constructor arguments, and in
+    those of every ancestor that created the branch holding it itself, where that constructor
+    takes the branch as a keyword of the attribute's name.  Intended at construction time, before
     :func:`build` — e.g. to share a parameter across calculators::
 
         replace(bispectrum, bispectrum.b1, power_spectrum.b1)
@@ -2100,7 +2117,9 @@ def replace(node, old, new, level: int | None=None):
         match = old
     # Never descend into (or substitute inside) the freshly-inserted replacement.
     exclude = {id(new)} if isinstance(new, Node) else None
+    visited, holders = [], set()  # holders: ids of the calculators a Calculator was replaced in, directly or below a dependency
     for calc in _iter_nodes(node, level=level, exclude=exclude):
+        visited.append(calc)
         # Constructor args (so a later __post_init__ that reads _init stays consistent).
         args, kwargs = calc._init
         new_args = tuple(_replace_node(arg, match, new) for arg in args)
@@ -2122,7 +2141,30 @@ def replace(node, old, new, level: int | None=None):
                 # duplicate positional args already stored in _init.
                 if isinstance(val, Calculator) and (key not in new_kwargs or new_kwargs[key] is not new_val):
                     extra_init_kwargs[key] = new_val
+                if isinstance(val, Calculator):
+                    holders.add(id(calc))
         calc._init = (new_args, {**new_kwargs, **extra_init_kwargs})
+    # A calculator a constructor creates itself (an attribute, absent from its arguments) is created anew by a rebuild, and everything
+    # below it with it: a Calculator replaced in there would be lost, and the original silently restored. So each ancestor that created
+    # a holder of the replacement records that holder in its arguments, under the attribute's name, where its constructor takes it
+    # (e.g. a theory's ``basis=``); a rebuild then hands it the holder rather than create a fresh one. A constructor without such a
+    # keyword is left as it is. Up to the root, as a fixed point: a calculator holding a holder, by argument or attribute, is one.
+    grown = True
+    while grown:
+        grown = False
+        for calc in visited:
+            held = {key: val for key, val in calc.__dict__.items() if not key.startswith('_') and isinstance(val, Calculator) and id(val) in holders}
+            if not held:
+                continue
+            if id(calc) not in holders:
+                holders.add(id(calc))
+                grown = True
+            args, kwargs = calc._init
+            given = {id(dep) for value in list(args) + list(kwargs.values()) for dep in _iter_node(value)}
+            accepted = inspect.signature(type(calc).__init__).parameters
+            pins = {key: val for key, val in held.items() if id(val) not in given and key in accepted}
+            if pins:
+                calc._init = (args, {**kwargs, **pins})
     return node
 
 
@@ -2139,14 +2181,14 @@ def copy(node, level=None):
     by name to clones of the original's, so every prior, ``derived``, ``fixed`` or ``ref`` set on
     the original after construction carries over -- re-running ``__init__`` alone would reset them
     to the class defaults -- while ``get_params(copy)['b1'] is not get_params(original)['b1']``.
-    Updating one afterwards leaves the other alone: ``desi-clustering`` sets the solved
-    parameters of its profiler's copy to ``derived='best'``, and with shared Variables the
-    sampler's copy, made later from the same likelihood, sampled the profile likelihood instead
+    Updating one afterwards leaves the other alone: a pipeline that sets the solved parameters of
+    a profiler's copy to ``derived='best'`` would otherwise, with shared Variables, have the
+    sampler's copy, made later from the same likelihood, sample the profile likelihood instead
     of the marginalised one.  A derived parameter's ``depends`` are rewired to the clones too.
     To have two calculators read one Parameter object, use :func:`share_params`.
 
     The default is the whole tree because that is what every caller means by ``copy``.
-    ``desi-clustering`` copies a likelihood to get a profiler's, a sampler's and an emulated
+    A pipeline copies a likelihood to get a profiler's, a sampler's and an emulated
     one; with the old default of ``level=1`` those shared every theory, template and
     cosmology below the root and each build reconfigured the others' -- it only worked
     because the graphs were used one after another.  Pass *level* for a deliberately shallow
@@ -2398,9 +2440,9 @@ def _trace_graph(root: Calculator) -> _CompileContext:
 
 
 def _bind_variables(root, variables):
-    """Rewire every Variable in *root*'s tree to the same-named one in *variables*."""
-    for variable in variables:
-        replace(root, lambda node, _v=variable: isinstance(node, Variable) and node.name == _v.name and node is not _v, variable)
+    """Rewire every Variable in *root*'s tree to the same-named one in *variables*, in a single walk of the tree."""
+    by_name = {variable.name: variable for variable in variables}
+    replace(root, lambda node: isinstance(node, Variable) and by_name.get(node.name, node) is not node, lambda node: by_name[node.name])
 
 
 def _variable_filter(filter):
@@ -2423,7 +2465,9 @@ def get_params(node_or_graph, level=None, filter=None) -> VariableCollection:
 
     For a :class:`CompiledGraph`, returns the already-collected params (*level* is ignored).
     For a :class:`Calculator`, traverses the constructed graph (no ``__call__``) and collects
-    Variable deps up to depth *level* (``None`` = unlimited, ``1`` = root + direct deps only).
+    Variable deps up to depth *level* (``None`` = unlimited, ``1`` = root + direct deps only),
+    with, transitively, the depends of their derived expressions -- inputs of the graph as well,
+    whose priors a :class:`Posterior` must include.
 
     Parameters
     ----------
@@ -2456,8 +2500,8 @@ def get_params(node_or_graph, level=None, filter=None) -> VariableCollection:
     for node in ctx.node_order:
         if id(node) not in nodes_in_scope:
             continue
-        for dep in ctx.node_deps.get(id(node), []):
-            if isinstance(dep, Variable) and id(dep) not in seen_ids:
+        for dep in _with_depends([dep for dep in ctx.node_deps.get(id(node), []) if isinstance(dep, Variable)]):
+            if id(dep) not in seen_ids:
                 if dep.name in result:
                     raise ValueError(f'Variable {dep.name!r} appears as distinct objects in multiple nodes; pass the same instance')
                 seen_ids.add(id(dep))

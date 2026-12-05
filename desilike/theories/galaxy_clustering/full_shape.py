@@ -38,6 +38,7 @@ from ..primordial_cosmology import (CosmoprimoCosmology, ACECosmology, _get_fidu
 from .bao import ProjectToPoles, SpectrumToCorrelation
 from .template import DirectSpectrum2Template, _ap_k_mu
 from ...emulators.api import CalculatorEmulator, DERIVED
+from ..angular.limber import cubic_spline
 
 #: Prefix of the per-node quantities `_ScaledEmulator.compute` adds for the h preconditioning (the node's h and sigma_mpc):
 #: training outputs that the transforms consume and never emit, so they are neither emulated nor pytree children of the pt.
@@ -309,6 +310,9 @@ def _velocileptors_physical_to_standard(b1, b2, bs, b3, alpha0, alpha2, alpha4, 
     r"""Convert physical-basis parameters to the standard velocileptors bias vector ``[b1, b2, bs, b3, alpha0, alpha2,
     alpha4, alpha6, sn0, sn2, sn4]``.
 
+    The sampled ``b2`` is the Eulerian :math:`b_2^E A^2 A_\mathrm{AP}^{1/2}`, as FOLPS' physical bases,
+    :math:`b_2^L = b_2^E - 8/21\,b_1^L`, so that a tracer's LPT, REPT and FOLPS spectra share it.
+
     The first four are Lagrangian bias for LPT; for REPT (``rept=True``) they are converted to
     the Eulerian basis (:math:`b_1 = 1 + b_1^L,\ b_2 = 8/21\,b_1^L + b_2^L,\ b_s = b_s^L`), and ``b3`` is FOLPS' physical one: the
     offset of :math:`b_\mathrm{td}` from its co-evolution value :math:`23/42\,b_1^L`, the cubic bias following the tidal one,
@@ -317,8 +321,7 @@ def _velocileptors_physical_to_standard(b1, b2, bs, b3, alpha0, alpha2, alpha4, 
     """
     b1E = b1 / (A * A_AP**0.5)
     b1L = b1E - 1.
-    # b2E shifted by + 8. / 21. * b1L to center the prior on 0 (coevolution)
-    b2E = b2 / (A**2 * A_AP**0.5) + 8. / 21. * b1L
+    b2E = b2 / (A**2 * A_AP**0.5)
     bK2 = bs / (A**2 * A_AP**0.5)
     # It looks like REPT also used bsL, whose prior is already centered on 0 (coevolution)
     bsL = bK2
@@ -981,6 +984,18 @@ class TNSTracerCorrelation2Poles(Calculator):
         return obj
 
 
+@functools.lru_cache(maxsize=16)
+def _velocileptors_pt(name, options):
+    """velocileptors' JAX ``LPT_RSD`` (``name='LPT_RSD'``) or real-space ``CLEFT`` (``name='CLEFT'``), with its FFTLog kernels on the q grid of
+    ``options`` (a sorted tuple of items), built once per options."""
+    options = dict(options)
+    if name == 'LPT_RSD':
+        from velocileptors.LPT.lpt_rsd_jax import LPT_RSD
+        return LPT_RSD(**options)
+    from velocileptors.LPT.cleft_jax import CLEFT
+    return CLEFT(**{key: options[key] for key in ['cutoff', 'jn', 'N', 'extrap_min', 'extrap_max']})
+
+
 class LPTVelocileptorsPTSpectrum2Poles(Calculator):
     r"""
     Velocileptors LPT matter power spectrum multipoles, in two stages (velocileptors' refactor-jax ``velocileptors.LPT.lpt_rsd_jax``):
@@ -1002,7 +1017,7 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
     """
 
     _is_external = True
-    # what the state is, for emulator caches keyed on options (desi-clustering full_shape.tools)
+    # what the state is, for emulator caches keyed on options
     _emulator_cache_tag = 'lpt-qfuncs-v3'
     # N = 800 over 1e-2 < q < 1e4 Mpc/h (was 4000 over 1e-3 - 1e5): stage 2 x5 faster (FFTs of 2048), P0, P2 within 5e-4 of N = 4000,
     # the floor being the k interpolation of :meth:`bias_table`
@@ -1011,13 +1026,6 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
     @classmethod
     def install(cls, installer):
         installer.pip('git+https://github.com/sfschen/velocileptors')
-
-    @staticmethod
-    @functools.lru_cache(maxsize=8)
-    def _lpt_rsd(options):
-        """velocileptors' JAX ``LPT_RSD`` (its FFTLog kernels on the q grid), cached per ``options`` (a sorted tuple of items)."""
-        from velocileptors.LPT.lpt_rsd_jax import LPT_RSD
-        return LPT_RSD(**dict(options))
 
     def __init__(self, k=None, template=None, ells=(0, 2, 4), mu=4, **kwargs):
         # Nodes (Calculator deps) and their update() live in __init__.
@@ -1036,7 +1044,7 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         self._options = tuple(sorted((name, kwargs.get(name, value)) for name, value in self._lpt_defaults.items()))
 
     def __call__(self):
-        self.table = self._lpt_rsd(self._options).qfuncs(np.asarray(self.template.k), np.asarray(self.template.pk_dd))
+        self.table = _velocileptors_pt('LPT_RSD', self._options).qfuncs(np.asarray(self.template.k), np.asarray(self.template.pk_dd))
         self.f = float(self.template.f)
         self.qpar = float(self.template.qpar)
         self.qper = float(self.template.qper)
@@ -1051,9 +1059,17 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         k = self.k if k is None else np.asarray(k)
         step = 0.0075
         kgrid = np.concatenate([np.geomspace(min(5e-4, k[0]), 0.02, 8, endpoint=False), np.arange(0.02, max(0.25, k[-1]) + 1.5 * step, step)])
-        poles = self._lpt_rsd(self._options).make_pltable(self.table, self.f, kgrid, apar=self.qpar, aperp=self.qper, ngauss=self.nmu)  # (3, nk, 19)
+        poles = _velocileptors_pt('LPT_RSD', self._options).make_pltable(self.table, self.f, kgrid, apar=self.qpar, aperp=self.qper, ngauss=self.nmu)  # (3, nk, 19)
         poles = jnp.stack([poles[(0, 2, 4).index(ell)] for ell in self.ells])
         return interpax.interp1d(jnp.asarray(k), jnp.asarray(kgrid), jnp.moveaxis(poles, 1, 0), method='cubic', extrap=True).swapaxes(0, 1)
+
+    def real_space_table(self, k):
+        r"""The ``(len(k), 13)`` real-space spectra at ``k`` [h/Mpc]: velocileptors' one-loop CLEFT (``velocileptors.LPT.cleft_jax``, equal
+        to ``cleft_fftw.CLEFT.make_ptable`` to 4e-12), on the same (possibly emulated) q-functions as the multipoles -- CLEFT reads the
+        q-functions of ``lpt_rsd_jax`` (its full linear displacement being their sum, whatever ``kIR``). Columns 0 to 11 are the Lagrangian
+        bias basis :math:`(1, b_1, b_1^2, b_2, b_1 b_2, b_2^2, b_s, b_1 b_s, b_2 b_s, b_s^2, b_3, b_1 b_3)`, 12 the Zel'dovich spectrum.
+        Cost linear in the number of ``k``."""
+        return _velocileptors_pt('CLEFT', self._options).make_ptable(self.table, jnp.asarray(k))[:, 1:]
 
     def get_emulator_cls(self):
         """:class:`LPTEmulator`: the q-functions emulated, (w0_fld, wa_fld, logA), f and AP routed exactly, h preconditioned."""
@@ -1073,6 +1089,148 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         return obj
 
 
+
+class LPTVelocileptorsRealSpaceSpectrum(Calculator):
+    r"""
+    The real-space LPT table of a :class:`LPTVelocileptorsPTSpectrum2Poles` at wavenumbers ``k``: velocileptors' one-loop CLEFT on the pt's
+    q-functions (:meth:`LPTVelocileptorsPTSpectrum2Poles.real_space_table`), the 12 Lagrangian bias columns
+    :math:`(1, b_1, b_1^2, b_2, b_1 b_2, b_2^2, b_s, b_1 b_s, b_2 b_s, b_s^2, b_3, b_1 b_3)` and the Zel'dovich spectrum. What the angular
+    spectra read; emulated by :class:`LPTRealSpaceEmulator`.
+
+    Parameters
+    ----------
+    pt : LPTVelocileptorsPTSpectrum2Poles, default=None
+        The pt; ``None`` builds one with ``ells=(0,)``.
+    k : array, default=None
+        Wavenumbers [h/Mpc], kept up to the pt's ``cutoff``. Defaults to 80 points from 5e-4 to 10 h/Mpc.
+
+    Attributes set by ``__call__``
+    ------------------------------
+    table : array (nk, 13)
+        The table at ``k``.
+    sigma8, sigma8_fid : float
+        The pt's, normalizing the amplitude.
+    """
+
+    # what the state is, for emulator caches keyed on options (v3: the linear power cubic in the template's grid, emulated in log over a
+    # power-law baseline)
+    _emulator_cache_tag = 'lpt-real-space-v3'
+
+    def __init__(self, pt=None, k=None):
+        if pt is None:
+            pt = LPTVelocileptorsPTSpectrum2Poles(ells=(0,))
+        self.pt = pt
+        # the template, for the emulator's run-time scalars (sigma8) and fiducial
+        self.template = pt.template
+
+    def __post_init__(self, pt=None, k=None):
+        k = np.geomspace(5e-4, 10., 80) if k is None else np.asarray(k, dtype='f8')
+        # the pt's velocileptors options, kept for the emulated class (which has no pt)
+        self._options = self.pt._options
+        # beyond the pt's linear-power cutoff, the table is meaningless (and turns NaN)
+        self.k = k[k <= float(dict(self._options)['cutoff'])]
+
+    def __call__(self):
+        self.table = self.pt.real_space_table(self.k)
+        self.sigma8, self.sigma8_fid = self.pt.sigma8, self.pt.sigma8_fid
+
+    def get_emulator_cls(self):
+        """:class:`LPTRealSpaceEmulator`."""
+        return LPTRealSpaceEmulator
+
+    def tree_flatten(self):
+        return {'table': self.table, 'sigma8': self.sigma8, 'sigma8_fid': self.sigma8_fid}, {'k': self.k, 'options': self._options}
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        for name, value in children.items():
+            setattr(obj, name, value)
+        obj.k, obj._options = aux['k'], aux['options']
+        return obj
+
+
+class LPTVelocileptorsRSDTablePTSpectrum2Poles(LPTVelocileptorsPTSpectrum2Poles):
+    r"""
+    :class:`LPTVelocileptorsPTSpectrum2Poles` with stage 2 tabulated before AP: ``table`` holds velocileptors' 13 ``p_integrals`` terms at
+    the true :math:`(k, \nu)`, on Chebyshev-Lobatto nodes in :math:`\nu^2` over [0, 1] (``nu_nodes`` of them) and a fixed k grid (to twice
+    the largest output k); :meth:`bias_table` applies AP per observed Gauss-Legendre :math:`\nu` (Lagrange in the true :math:`\nu^2`,
+    not-a-knot cubic spline in the true k), adds the counterterm and stochastic columns and takes the multipoles, as ``make_pltable``.
+    The table is read at :math:`k s` and divided by :math:`s^3`, ``dilation`` :math:`s` being one here and the reference-frame dilation
+    of the emulated table. Serves :meth:`bias_table` only. Emulated by :class:`LPTRSDTableEmulator`.
+
+    Parameters
+    ----------
+    nu_nodes : int, default=9
+        Number of Chebyshev-Lobatto nodes in :math:`\nu^2`.
+
+    Other parameters are those of :class:`LPTVelocileptorsPTSpectrum2Poles`.
+    """
+    # what the state is, for emulator caches keyed on options
+    _emulator_cache_tag = 'lpt-rsd-table-v3'  # v3: the linear power cubic in the template's grid, emulated in log over a power-law baseline
+
+    def __init__(self, k=None, template=None, ells=(0, 2, 4), mu=4, nu_nodes=9, **kwargs):
+        super().__init__(k=k, template=template, ells=ells, mu=mu, **kwargs)
+
+    def __post_init__(self, k=None, template=None, ells=(0, 2, 4), mu=4, nu_nodes=9, **kwargs):
+        super().__post_init__(k=k, template=template, ells=ells, mu=mu, **kwargs)
+        self._nu2_nodes = tuple((0.5 * (1. - np.cos(np.pi * np.arange(nu_nodes) / (nu_nodes - 1)))).tolist())
+        # 8 log-spaced to 0.02, then a step of 0.0075 to 0.6125 for outputs up to 0.5 (covering k' s for the AP and dilation of the box), the
+        # upper end scaling with the largest output k beyond 0.5
+        step = 0.0075
+        self._k_table = tuple(np.concatenate([np.geomspace(5e-4, 0.02, 8, endpoint=False), np.arange(0.02, 1.24 * max(0.5, self.k[-1]), step)]).tolist())
+
+    def __call__(self):
+        super().__call__()
+        qfuncs, lpt = self.table, _velocileptors_pt('LPT_RSD', self._options)
+        self.table = jnp.stack([lpt._map_k(qfuncs, lpt._rsd_facs(qfuncs, self.f, nu), jnp.asarray(self._k_table)) for nu in np.sqrt(self._nu2_nodes)])
+        self.dilation = 1.
+
+    def bias_table(self, k=None):
+        """The ``(len(ells), len(k), 19)`` multipoles of the 19 bias-term columns at ``k`` (default: ``self.k``), from the table, with AP: as
+        ``make_pltable`` (ngauss = ``nmu``)."""
+        k = jnp.asarray(self.k if k is None else k)
+        # not interpax.CubicSpline: its per-column tridiagonal solves are one cuSPARSE launch each on GPU (see cubic_spline)
+        k_table, table = np.array(self._k_table), jnp.moveaxis(self.table, 1, 0)
+        spline = lambda k_eval: jnp.moveaxis(cubic_spline(k_eval, k_table, table), 0, 1)  # (nnu, nk, 13)
+        nodes, weights = np.polynomial.legendre.leggauss(2 * self.nmu)
+        nodes, weights = nodes[:self.nmu], weights[:self.nmu]  # P is even in nu: the negative half, weights doubled below
+        pknu = []
+        for nu in nodes:
+            # the true (k, nu) of the observed ones
+            factor = jnp.sqrt(1. + nu**2 * ((self.qper / self.qpar)**2 - 1.))
+            k_true = factor / self.qper * k
+            nu_true = nu * self.qper / self.qpar / factor
+            terms = jnp.tensordot(lagrange_weights(np.array(self._nu2_nodes), nu_true**2), spline(k_true * self.dilation), axes=1) / self.dilation**3  # (nk, 13)
+            columns = [terms[:, :-1]] + [(k_true**2 * nu_true**(2 * power) * terms[:, -1])[:, None] for power in range(4)]
+            columns += [jnp.ones_like(k_true)[:, None], (k_true**2 * nu_true**2)[:, None], (k_true**4 * nu_true**4)[:, None]]
+            pknu.append(jnp.concatenate(columns, axis=1))
+        pknu = jnp.stack(pknu)  # (nmu, nk, 19)
+        poles = [(2 * ell + 1) * jnp.sum((weights * np.polynomial.legendre.Legendre.basis(ell)(nodes))[:, None, None] * pknu, axis=0) for ell in self.ells]
+        return jnp.stack(poles) / (self.qpar * self.qper**2)
+
+    def real_space_table(self, k):
+        raise NotImplementedError('LPTVelocileptorsRSDTablePTSpectrum2Poles serves the RSD multipoles (bias_table) only')
+
+    def get_emulator_cls(self):
+        """:class:`LPTRSDTableEmulator`."""
+        return LPTRSDTableEmulator
+
+    def tree_flatten(self):
+        return ({'table': self.table, 'dilation': self.dilation, 'f': self.f, 'qpar': self.qpar, 'qper': self.qper, 'sigma8': self.sigma8,
+                 'fsigma8': self.fsigma8, 'sigma8_fid': self.sigma8_fid},
+                {'k': self.k, 'ells': self.ells, 'nmu': self.nmu, 'options': self._options, 'nu2_nodes': self._nu2_nodes, 'k_table': self._k_table})
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        for name, value in children.items():
+            setattr(obj, name, value)
+        obj.k, obj.ells, obj.nmu, obj._options = aux['k'], aux['ells'], aux['nmu'], aux['options']
+        obj._nu2_nodes, obj._k_table = aux['nu2_nodes'], aux['k_table']
+        return obj
+
+
 class LPTVelocileptorsTracerSpectrum2Poles(Calculator):
     r"""
     Velocileptors LPT tracer power spectrum multipoles.
@@ -1085,7 +1243,9 @@ class LPTVelocileptorsTracerSpectrum2Poles(Calculator):
     ells : tuple of int, default=(0, 2, 4)
     template : template calculator, default=None
     prior_basis : str, default='physical'
-        ``'physical'``: sigma8-normalised Lagrangian bias; parameters ``b1, b2, bs, b3, alpha0, ..., sn0, sn2, sn4`` with physical priors.
+        ``'physical'``: sigma8-normalised bias, Lagrangian but ``b2`` Eulerian, as FOLPS' physical bases (see
+        :func:`_velocileptors_physical_to_standard`); parameters ``b1, b2, bs, b3, alpha0, ..., sn0, sn2, sn4`` with physical priors.
+        ``'physical_aap'``: the same with the AP rescaling.
         Otherwise: same parameter names, standard velocileptors priors.
     fsat : float, default=None
         Satellite fraction for the physical stochastic terms.  Defaults to
@@ -1242,7 +1402,7 @@ class REPTVelocileptorsPTSpectrum2Poles(Calculator):
     """
 
     _is_external = True
-    # what the state is, for emulator caches keyed on options (desi-clustering full_shape.tools): bumped with any change of the state layout
+    # what the state is, for emulator caches keyed on options: bumped with any change of the state layout
     _emulator_cache_tag = 'rept-stage1-v2'
     _rept_defaults = dict(rbao=110, sbao=None, beyond_gauss=True, one_loop=True, shear=True, cutoff=20, jn=5, N=4000, extrap_min=-4, extrap_max=3, import_wisdom=False)
     # velocileptors' stage-1 tables kept: short name -> (REPT attribute, number of columns after k)
@@ -2359,7 +2519,7 @@ class FOLPSPTSpectrum2Poles(Calculator):
         worst loop column, deg-3 residual in ``h`` over [0.500, 0.900]: 3.3e-02 at 128,
         3.9e-03 at 256, 4.0e-03 at 512.
     """
-    # what the pytree state means, for emulator caches keyed on it (desi-clustering tools.py): the h-preconditioning anchors left
+    # what the pytree state means, for emulator caches keyed on it: the h-preconditioning anchors left
     # the children on 2026-11-16 (now `_ScaledEmulator.compute` outputs)
     _emulator_cache_tag = 'folps-noanchor-v1'
 
@@ -4579,7 +4739,7 @@ class JAXEffortTracerSpectrum2Poles(Calculator):
     model : str, default='velocileptors_rept_mnuw0wacdm'
         JAXEffort trained-emulator key.
     prior_basis : str, default='standard'
-        ``'physical'``: sigma8-normalized Lagrangian bias (same as :class:`REPTVelocileptorsTracerSpectrum2Poles`);
+        ``'physical'``: sigma8-normalized bias, Lagrangian but ``b2`` Eulerian (same as :class:`REPTVelocileptorsTracerSpectrum2Poles`);
         parameters ``b1, b2, bs, ...`` with physical priors, normalized by the amplitude ratio
         ``A = sigma8_z / sigma8_z_fid`` from the PT.
         ``'standard'``: standard velocileptors REPT basis.
@@ -6335,8 +6495,11 @@ class _ScaledEmulator(CalculatorEmulator):
             # The full space: which of it the provider actually expands is the provider's
             # own business (`ScalingScalarsEmulator.select_params` leaves w0/wa to its
             # analytic core), not something the caller should reach in and decide.
+            # As the tables' training: over the same MPI ranks (else each rank repeats every node), resumable next to their checkpoint
+            checkpoint = kwargs.get('checkpoint', None)
             emulator = _build(provider, self.space,
-                              cls=self._emulator_cls_scalars).train(budget=scalars_budget)
+                              cls=self._emulator_cls_scalars).train(budget=scalars_budget, mpicomm=kwargs.get('mpicomm', None),
+                                                                    checkpoint=None if checkpoint is None else f'{checkpoint}.scalars.npz')
             # The fitted provider is what travels in the state; the graph runs over the
             # calculator it gives back, so predictions cost no Boltzmann call.
             self._state_scalars = emulator.__getstate__()
@@ -6816,6 +6979,393 @@ class LPTEmulator(_ScaledEmulator):
                    sigma8_fid=self._sigma8_fid)
         out.update({name: value for name, value in scalars.items() if name.startswith(DERIVED)})
         return out
+
+
+class _LPTTableEmulator(_ScaledEmulator):
+    r"""
+    Base of the emulators of velocileptors' stage-2 tables (:class:`LPTRealSpaceEmulator`, :class:`LPTRSDTableEmulator`): the q-functions
+    are exactly homogeneous in
+    :math:`A^2 = (\sigma_8 / \sigma_{8,\mathrm{fid}})^2` (``lpt_rsd_jax.QFUNC_DEGREES``), so at each training node the table is computed at
+    fixed Chebyshev-Gauss nodes in :math:`A^2` (``amplitude_nodes`` over ``amplitude_range``, by default
+    :math:`\ln A \in [-1.2, 0.4]`) and interpolated (Lagrange) at the run-time :math:`A^2` of the scalar provider: ``logA`` (and
+    ``w0_fld, wa_fld``) is frozen off the grid. The tables are emulated in a reference frame dilated by :math:`s = r_d / r_{d,\mathrm{fid}}`
+    (closed form, :meth:`_drag_radius`), the BAO then fixed in k. Outside the amplitude range the table is NaN.
+
+    Parameters
+    ----------
+    calculator : Calculator
+        With a ``template`` (its fiducial sets :math:`r_{d,\mathrm{fid}}`, :math:`m_\nu`).
+    space : Space
+    amplitude_nodes : int
+        Number of Chebyshev-Gauss nodes in :math:`A^2`.
+    amplitude_range : tuple
+        :math:`A^2` range covered.
+
+    Other arguments are those of :class:`_ScaledEmulator`.
+    """
+    precondition = ()
+    _scalars_budget = 3  # as LPTEmulator
+    #: Default A^2 range: ln A in [-1.2, 0.4]
+    _amplitude_range = (float(np.exp(-2.4)), float(np.exp(0.8)))
+
+    def __init__(self, calculator, space, amplitude_nodes=21, amplitude_range=None, **options):
+        low, high = self.amplitude_range = tuple(float(value) for value in (amplitude_range or self._amplitude_range))
+        self.amplitude_nodes = 0.5 * (low + high) + 0.5 * (high - low) * np.cos(np.pi * (np.arange(amplitude_nodes) + 0.5) / amplitude_nodes)
+        # the template's fiducial from its arguments: the template sets its _fiducial at build, which the base class does on a copy
+        fiducial = _get_fiducial(calculator.template._init[1].get('fiducial', 'DESI'))
+        self._m_ncdm, self._n_s_fid = float(fiducial['m_ncdm_tot']), float(fiducial['n_s'])
+        self._r_drag_fid = float(self._drag_radius(fiducial['omega_b'], fiducial['omega_cdm'], fiducial['h'], m_ncdm=self._m_ncdm))
+        self._graph_inputs = None
+        _ScaledEmulator.__init__(self, calculator, space, **options)
+        # the dilation's and the linear baseline's inputs when not varied: their graph values, else the fiducial's
+        self._shape_defaults = {name: float(self.graph_params[name].value) if name in self.graph_params else float(fiducial[name])
+                                for name in ['omega_b', 'omega_cdm', 'h', 'n_s']}
+
+    def _shape(self, params, name):
+        """Parameter ``name`` at ``params``, else its default (:attr:`_shape_defaults`)."""
+        return params.get(name, self._shape_defaults[name])
+
+    @staticmethod
+    def _drag_radius(omega_b, omega_cdm, h, m_ncdm=0.06):
+        """r_d [Mpc/h], Aubourg et al. (2015) eq. 16 (N_eff 3.04), in closed form."""
+        omega_nu = m_ncdm / 93.14
+        return 55.154 * jnp.exp(-72.3 * (omega_nu + 0.0006)**2) / ((omega_b + omega_cdm)**0.25351 * omega_b**0.12807) * h
+
+    def _dilation(self, params):
+        """s = r_d / r_d,fid (closed form) at ``params``."""
+        omega_b, omega_cdm, h = (self._shape(params, name) for name in ['omega_b', 'omega_cdm', 'h'])
+        return self._drag_radius(omega_b, omega_cdm, h, m_ncdm=self._m_ncdm) / self._r_drag_fid
+
+    @staticmethod
+    def _template_power(k_template, pk_template, k):
+        """The template's linear power at ``k``: a not-a-knot cubic spline in log-log, held at the template's ends. Linear (``np.interp``)
+        errs by up to 1.4e-3 across the BAO on the default template grid, and non-smoothly in the dilation (the k's sliding between the
+        knots), an error floor no emulator fit removes; cubic, 1e-5."""
+        from scipy.interpolate import CubicSpline
+        log_k_template = np.log(k_template)
+        return np.exp(CubicSpline(log_k_template, np.log(pk_template))(np.clip(np.log(k), log_k_template[0], log_k_template[-1])))
+
+    def _linear_baseline(self, params, k_true, jacobian):
+        r"""The power-law dependence of the A = 1 linear power on h and :math:`n_s`, divided out before it is emulated (in log):
+        ``jacobian`` (the frame's :math:`s^3`, or one) times :math:`(h / h_\mathrm{fid})^3` (the :math:`(\mathrm{Mpc}/h)^3` units, the
+        rest of the frame being in :math:`k\,r_d`) times :math:`(k / 0.05)^{n_s - n_{s,\mathrm{fid}}}` at the true ``k_true`` [h/Mpc].
+        Fitted as is, the linear power misses its tilt at low k (held-out 1e-2, to 1.8 at k = 5e-4); so conditioned, 2.7e-4 (7.5e-4 at most,
+        at k ~ 0.2, whatever the degree: a linear interpolation of the template, see :meth:`_template_power`; cubic, 3e-5, 1e-4 at most)."""
+        h, n_s = self._shape(params, 'h'), self._shape(params, 'n_s')
+        return jacobian * (h / self._h_fid)**3 * (k_true / 0.05)**(n_s - self._n_s_fid)
+
+    def _training_inputs(self, params):
+        """At a training node: the pt's q-functions, the template's linear power (k, P), sigma8, sigma8_fid, the dilation, the
+        calculator's derived parameters, and whether a constraint is violated."""
+        from desilike.base import build, copy
+
+        if self._graph_inputs is None:
+            # on a copy: building self.calculator again would supersede the emulator's own graph
+            calculator = copy(self.calculator)
+            pt = getattr(calculator, 'pt', None)  # LPTVelocileptorsRealSpaceSpectrum's
+            if pt is None:  # the calculator is a pt not exposing its q-functions: a plain one, with its arguments, on its template
+                options = {name: value for name, value in calculator._init[1].items() if name != 'nu_nodes'}
+                pt = LPTVelocileptorsPTSpectrum2Poles(**(options | {'template': calculator.template}))
+
+            def output(pt=pt):
+                template = pt.template
+                return pt.table, jnp.asarray(template.k), jnp.asarray(template.pk_dd), pt.sigma8, pt.sigma8_fid
+
+            self._graph_inputs = build(pt, output=output)
+        (qfuncs, k_template, pk_template, sigma8, sigma8_fid), derived = self._graph_inputs(dict(params), return_derived=True)
+        violated = any(np.any(np.asarray(derived[name]) > 0.) for name in derived if name in self._constraint_names)
+        # the dilation from the node's parameters (their graph values when fixed), as at prediction
+        dilation = float(self._dilation(params))
+        return qfuncs, np.asarray(k_template), np.asarray(pk_template), np.asarray(sigma8), np.asarray(sigma8_fid), dilation, derived, violated
+
+    def _amplitude_and_dilation(self, params):
+        """At prediction: :math:`A^2` from the provider's sigma8, the dilation from ``params`` (else the graph values), the scalars."""
+        scalars = self.compute_scalars(params)
+        amplitude = (scalars['sigma8'] / self._sigma8_fid)**2
+        return amplitude, self._dilation(params), scalars
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.update(amplitude_nodes=self.amplitude_nodes, amplitude_range=self.amplitude_range, m_ncdm=self._m_ncdm, n_s_fid=self._n_s_fid,
+                     r_drag_fid=self._r_drag_fid, shape_defaults=self._shape_defaults)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self.amplitude_nodes, self.amplitude_range = np.asarray(state['amplitude_nodes']), tuple(state['amplitude_range'])
+        self._m_ncdm, self._n_s_fid, self._r_drag_fid = state['m_ncdm'], state['n_s_fid'], state['r_drag_fid']
+        self._shape_defaults = dict(state['shape_defaults'])
+        self._graph_inputs = None
+
+
+class LPTRealSpaceEmulator(_LPTTableEmulator):
+    r"""
+    The real-space LPT table (:class:`LPTVelocileptorsRealSpaceSpectrum`), emulated over the shape parameters with the amplitude routed
+    (:class:`_LPTTableEmulator`). The table is not homogeneous in the amplitude (the resummation), but the q-functions are: it is computed
+    at the :math:`A^2` nodes from the rescaled q-functions. Up to ``k_switch`` the table is emulated in the reference frame dilated by
+    :math:`s` (:math:`s^3 T(k / s)`), on the grid ``k_reference``, read at :math:`k s` by a not-a-knot cubic spline in log k; above, in the
+    true k up to ``k_max`` and held constant beyond (stage 2 turns non-finite at high amplitude from k ~ 2.9 h/Mpc; the angular bases hold
+    the exact table likewise). The columns 1, :math:`b_1`, :math:`b_1^2` and Zel'dovich are divided by :math:`A^2 P_\mathrm{lin}` (in each
+    part's frame), the linear power being emulated with them (in log over :meth:`_LPTTableEmulator._linear_baseline`).
+
+    Parameters
+    ----------
+    calculator : LPTVelocileptorsRealSpaceSpectrum
+    space : Space
+    amplitude_nodes : int, default=21
+        Number of Chebyshev-Gauss nodes in :math:`A^2` (the real-space resummation needs them).
+    amplitude_range : tuple, default=None
+        :math:`A^2` range covered; by default :math:`\ln A \in [-1.2, 0.4]`.
+    k_switch : float, default=0.6
+        Wavenumber [h/Mpc] up to which the table is emulated in the dilated frame.
+    k_reference : array, default=None
+        The dilated frame's grid [h/Mpc]; by default 36 log-spaced from 3e-4 to 0.02, then a step of 0.0075 to 0.95,
+        which covers :math:`k \le` ``k_switch`` read at :math:`k s` for :math:`s` up to ~1.5.
+    k_max : float, default=2.7
+        Wavenumber [h/Mpc] up to which the true-k part is emulated, held constant beyond.
+
+    Other arguments are those of :class:`_ScaledEmulator`.
+    """
+    #: Columns divided by A^2 P_lin: 1, b1, b1^2 and the Zel'dovich spectrum.
+    _linear_columns = (0, 1, 2, 12)
+
+    def __init__(self, calculator, space, amplitude_nodes=21, amplitude_range=None, k_switch=0.6, k_reference=None, k_max=2.7, **options):
+        self.k_switch, self.k_max = float(k_switch), float(k_max)
+        if k_reference is None:
+            k_reference = np.concatenate([np.geomspace(3e-4, 0.02, 36, endpoint=False), np.arange(0.02, 0.95 + 1e-9, 0.0075)])
+        self.k_reference = np.asarray(k_reference, dtype='f8')
+        self._stage2 = None
+        _LPTTableEmulator.__init__(self, calculator, space, amplitude_nodes=amplitude_nodes, amplitude_range=amplitude_range, **options)
+
+    def compute(self, params):
+        """At a training node: the table at each amplitude node, on ``k_reference`` in the dilated frame and on the true k in
+        (``k_switch``, ``k_max``], and the linear power there (amplitude divided out), from the pt's q-functions and the template's linear
+        power; the calculator's derived parameters."""
+        from velocileptors.LPT.lpt_rsd_jax import QFUNC_DEGREES
+
+        qfuncs, k_template, pk_template, sigma8, sigma8_fid, dilation, derived, violated = self._training_inputs(params)
+        amplitude = (sigma8 / sigma8_fid)**2
+        k = np.asarray(self.aux['k'])
+        k_high = k[(k > self.k_switch) & (k <= self.k_max)]
+        if self._stage2 is None:
+            cleft = _velocileptors_pt('CLEFT', self.aux['options'])
+
+            # one compilation, as LPTRSDTableEmulator's: per amplitude node (lax.map), the table on the dilated frame's k and on the true k
+            @jax.jit
+            def stage2(qfuncs, amplitude_ratios, k_low, k_high):
+                def at_node(amplitude_ratio):
+                    # the q-functions are homogeneous in A^2, of degree QFUNC_DEGREES
+                    scaled = {name: value * amplitude_ratio**QFUNC_DEGREES[name] if name in QFUNC_DEGREES else value for name, value in qfuncs.items()}
+                    return cleft.make_ptable(scaled, k_low)[:, 1:], cleft.make_ptable(scaled, k_high)[:, 1:]
+                return jax.lax.map(at_node, amplitude_ratios)
+
+            self._stage2 = stage2
+        tables_low, tables_high = self._stage2({name: jnp.asarray(value) for name, value in qfuncs.items()}, jnp.asarray(self.amplitude_nodes / amplitude),
+                                               jnp.asarray(self.k_reference / dilation), jnp.asarray(k_high))
+        values = {'nodes.low': dilation**3 * np.asarray(tables_low), 'nodes.high': np.asarray(tables_high), 'sigma8': sigma8, 'sigma8_fid': sigma8_fid}
+        values.update(self._linear_power(k_template, pk_template, amplitude, dilation))
+        values.update({f'{DERIVED}{name}': np.asarray(derived[name]) for name in self.derived_names})
+        # outside a dependency's training box (a violated constraint): non-finite, so that the training refuses the node
+        if violated:
+            values = {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in values.items()}
+        return values
+
+    def _plin_baselines(self, params, dilation):
+        """:meth:`_linear_baseline` of each part: the dilated frame's (true k = ``k_reference`` / s, Jacobian s^3) and the true-k one's."""
+        k = np.asarray(self.aux['k'])
+        return {'low': self._linear_baseline(params, self.k_reference / dilation, dilation**3),
+                'high': self._linear_baseline(params, k[(k > self.k_switch) & (k <= self.k_max)], 1.)}
+
+    def _linear_power(self, k_template, pk_template, amplitude, dilation):
+        """The node outputs ``plin.low``, ``plin.high``: the template's linear power at A = 1, in the dilated frame on ``k_reference``
+        and in the true k in (``k_switch``, ``k_max``]."""
+        k = np.asarray(self.aux['k'])
+        return {'plin.low': dilation**3 * self._template_power(k_template, pk_template, self.k_reference / dilation) / amplitude,
+                'plin.high': self._template_power(k_template, pk_template, k[(k > self.k_switch) & (k <= self.k_max)]) / amplitude}
+
+    def transform(self, values, params):
+        """Divide the linear columns by A^2 P_lin at each amplitude node; the linear power itself is emulated, in log over
+        :meth:`_linear_baseline`; drop the scalars."""
+        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        baselines = self._plin_baselines(params, float(self._dilation(params)))
+        for part in ['low', 'high']:
+            plin, tables = np.asarray(values[f'plin.{part}']), np.array(values[f'nodes.{part}'])
+            tables[..., self._linear_columns] /= (self.amplitude_nodes[:, None] * plin[None, :])[..., None]
+            out[f'nodes.{part}'], out[f'plin.{part}'] = tables, np.log(plin / baselines[part])
+        return out
+
+    def inverse_transform(self, values, params):
+        """The table at the run-time amplitude and dilation: the linear power and the linear columns multiplied back, Lagrange in A^2,
+        the dilated part read at k s (cubic in log k); the scalars from the provider."""
+        amplitude, dilation, scalars = self._amplitude_and_dilation(params)
+        weights = lagrange_weights(self.amplitude_nodes, amplitude)
+        baselines = self._plin_baselines(params, dilation)
+        parts = {}
+        for part in ['low', 'high']:
+            factor = jnp.ones(values[f'nodes.{part}'].shape[-1]).at[jnp.array(self._linear_columns)].set(0.)
+            plin = (self.amplitude_nodes[:, None] * (jnp.exp(values[f'plin.{part}']) * baselines[part])[None, :])[..., None]
+            tables = values[f'nodes.{part}'] * (factor + (1. - factor) * plin)
+            parts[part] = jnp.tensordot(weights, tables, axes=1)  # (nk, 13)
+        k = np.asarray(self.aux['k'])
+        k_low = k[k <= self.k_switch]
+        # not interpax.CubicSpline: its per-column tridiagonal solves are one cuSPARSE launch each on GPU (see cubic_spline)
+        low = cubic_spline(jnp.log(k_low * dilation), np.log(self.k_reference), parts['low']) / dilation**3
+        table = jnp.concatenate([low, parts['high']], axis=0)  # up to k_max
+        table = jnp.concatenate([table, jnp.repeat(table[-1:], k.size - table.shape[0], axis=0)], axis=0)  # held beyond
+        inside = (amplitude >= self.amplitude_range[0]) & (amplitude <= self.amplitude_range[1])
+        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        out.update(table=jnp.where(inside, table, jnp.nan), sigma8=scalars['sigma8'], sigma8_fid=self._sigma8_fid)
+        out.update({name: value for name, value in scalars.items() if name.startswith(DERIVED)})
+        return out
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.update(k_switch=self.k_switch, k_max=self.k_max, k_reference=self.k_reference)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self.k_switch, self.k_max, self.k_reference = state['k_switch'], state['k_max'], np.asarray(state['k_reference'])
+        self._stage2 = None
+
+
+class LPTRSDTableEmulator(_LPTTableEmulator):
+    r"""
+    The RSD stage-2 table of :class:`LPTVelocileptorsRSDTablePTSpectrum2Poles` (velocileptors' 13 ``p_integrals`` terms at the true
+    :math:`(k, \nu)`, on fixed :math:`\nu^2` nodes, before AP), emulated over the shape parameters and the growth rate f, the amplitude
+    routed. :math:`A^2` as in :class:`_LPTTableEmulator`. f enters stage 2 only (the RSD factors, not polynomially), not the q-functions:
+    it is an expansion coordinate of its own (:meth:`training_space`, over ``growth_range`` at Chebyshev level ``growth_level``), a
+    training node's table computed at the node's f whatever the cosmology, and at prediction f is the run-time scalar provider's
+    (:meth:`to_training`). The whole table is emulated in the reference frame dilated by :math:`s` (:math:`s^3 T(k / s)`),
+    :meth:`~LPTVelocileptorsRSDTablePTSpectrum2Poles.bias_table` reading it at :math:`k s` (``dilation``). The linear-dominated columns
+    1, :math:`b_1`, :math:`b_1^2` and Zel'dovich are divided by their linear forms :math:`A^2 (1 + f \nu^2)^p P_\mathrm{lin}` (p = 2, 1,
+    0, 0), the linear power being emulated with them (in log over :meth:`_LPTTableEmulator._linear_baseline`). w0, wa then enter only
+    through :math:`A`, f and AP. Outside the amplitude range the
+    table is NaN; outside the growth range, the trained box's constraint applies.
+
+    Parameters
+    ----------
+    calculator : LPTVelocileptorsRSDTablePTSpectrum2Poles
+    space : Space
+    amplitude_nodes : int, default=7
+        Number of Chebyshev-Gauss nodes in :math:`A^2`.
+    amplitude_range : tuple, default=None
+        :math:`A^2` range covered; by default :math:`\ln A \in [-1.2, 0.4]`.
+    growth_range : tuple, default=(0.3, 1.0)
+        f range covered.
+    growth_level : int, default=3
+        Chebyshev level of f (:math:`2^l + 1` nodes on its axis).
+
+    Other arguments are those of :class:`_ScaledEmulator`.
+    """
+    #: Columns divided by A^2 (1 + f nu^2)^p P_lin, and their power p: 1, b1, b1^2, Zel'dovich.
+    _linear_columns = {0: 2, 1: 1, 2: 0, 12: 0}
+
+    def __init__(self, calculator, space, amplitude_nodes=7, amplitude_range=None, growth_range=(0.3, 1.0), growth_level=3, **options):
+        # read by training_space, which the base constructor calls
+        self._growth_range, self._growth_level = tuple(float(value) for value in growth_range), int(growth_level)
+        self._stage2 = None
+        _LPTTableEmulator.__init__(self, calculator, space, amplitude_nodes=amplitude_nodes, amplitude_range=amplitude_range, **options)
+
+    # ── f, an expansion coordinate that is not a calculator input ─────────────
+    def training_space(self):
+        """The space's box (frozen parameters included: the provider reads them at prediction), plus f over ``growth_range``."""
+        from cosmoprimo.emulators.tools import Space
+        return Space(bounds={name: tuple(self.space.limits[name]) for name in self.space.params} | {'f': self._growth_range},
+                     levels=dict(self.space.levels) | {'f': self._growth_level})
+
+    def to_training(self, params):
+        """The parameters, plus the run-time f of the scalar provider."""
+        return dict(params) | {'f': self.compute_scalars(params)['f']}
+
+    def from_training(self, params):
+        """A training node as is: :meth:`compute` reads its f, and runs the calculator on the rest."""
+        return dict(params)
+
+    def _linear_forms(self, plin, growth):
+        """(namplitude, nnu, nk, 13) factors A^2 (1 + f nu^2)^p P_lin of the linear columns at the amplitude nodes, one elsewhere."""
+        kaiser = 1. + growth * np.asarray(self.aux['nu2_nodes'])  # (nnu,)
+        linear = self.amplitude_nodes[:, None, None] * plin[None, None, :]  # (namplitude, 1, nk)
+        factors = jnp.ones(self.amplitude_nodes.shape + kaiser.shape + plin.shape + (13,))
+        for column, power in self._linear_columns.items():
+            factors = factors.at[..., column].set(linear * kaiser[None, :, None]**power)
+        return factors
+
+    def compute(self, params):
+        """At a training node: the reference-frame table at each amplitude node and the node's f, from the pt's rescaled q-functions,
+        and the linear power there (amplitude divided out); the calculator's derived parameters."""
+        from velocileptors.LPT.lpt_rsd_jax import QFUNC_DEGREES
+
+        params = dict(params)
+        growth = params.pop('f')
+        qfuncs, k_template, pk_template, sigma8, sigma8_fid, dilation, derived, violated = self._training_inputs(params)
+        amplitude = (sigma8 / sigma8_fid)**2
+        k_table, nus = np.asarray(self.aux['k_table']), np.sqrt(np.asarray(self.aux['nu2_nodes']))
+        if self._stage2 is None:
+            lpt = _velocileptors_pt('LPT_RSD', self.aux['options'])
+
+            # one compilation: per amplitude node (lax.map), the table at the nu nodes (vmap) and true k. On CPU, run with a fixed
+            # MALLOC_MMAP_THRESHOLD_ (e.g. 131072): with glibc's dynamic one, XLA's large temporaries fragment the heap, a process growing
+            # from 1 to 7-9 GB over a few nodes (a 512 GB node OOM-killed at 64 ranks); fixed, it stays at 1.1 GB
+            @jax.jit
+            def stage2(qfuncs, amplitude_ratios, growth, k_true):
+                def at_node(amplitude_ratio):
+                    scaled = {name: value * amplitude_ratio**QFUNC_DEGREES[name] if name in QFUNC_DEGREES else value for name, value in qfuncs.items()}
+                    return jax.vmap(lambda nu: lpt._map_k(scaled, lpt._rsd_facs(scaled, growth, nu), k_true))(jnp.asarray(nus))
+                return jax.lax.map(at_node, amplitude_ratios)
+
+            self._stage2 = stage2
+        tables = np.asarray(self._stage2({name: jnp.asarray(value) for name, value in qfuncs.items()}, jnp.asarray(self.amplitude_nodes / amplitude),
+                                         jnp.asarray(growth), jnp.asarray(k_table / dilation))) * dilation**3  # (namplitude, nnu, nk, 13)
+        # not 'nodes': the training checkpoint stores its own 'nodes' next to the outputs
+        values = {'tables': tables, 'sigma8': sigma8, 'sigma8_fid': sigma8_fid} | self._linear_power(k_template, pk_template, amplitude, dilation)
+        values.update({f'{DERIVED}{name}': np.asarray(derived[name]) for name in self.derived_names})
+        # outside a dependency's training box (a violated constraint): non-finite, so that the training refuses the node
+        if violated:
+            values = {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in values.items()}
+        return values
+
+    def _linear_power(self, k_template, pk_template, amplitude, dilation):
+        """The node output ``plin``: the template's linear power at A = 1, in the reference frame (on ``k_table`` / s, times s^3)."""
+        return {'plin': dilation**3 * self._template_power(k_template, pk_template, np.asarray(self.aux['k_table']) / dilation) / amplitude}
+
+    def _plin_baseline(self, params, dilation):
+        """:meth:`_linear_baseline` on the reference frame's grid (true k = ``k_table`` / s, Jacobian s^3)."""
+        return self._linear_baseline(params, np.asarray(self.aux['k_table']) / dilation, dilation**3)
+
+    def transform(self, values, params):
+        """Divide the linear columns by their linear forms at each amplitude node and the node's f; the linear power itself is
+        emulated, in log over :meth:`_linear_baseline`; drop the scalars."""
+        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        plin = np.asarray(values['plin'])
+        out['tables'] = np.asarray(values['tables']) / np.asarray(self._linear_forms(plin, params['f']))
+        out['plin'] = np.log(plin / self._plin_baseline(params, float(self._dilation(params))))
+        return out
+
+    def inverse_transform(self, values, params):
+        """The reference-frame table at the run-time amplitude and f: the linear power and the linear forms multiplied back, Lagrange
+        in A^2; the dilation and the scalars from the provider."""
+        amplitude, dilation, scalars = self._amplitude_and_dilation(params)
+        growth = params['f']
+        plin = jnp.exp(values['plin']) * self._plin_baseline(params, dilation)
+        tables = values['tables'] * self._linear_forms(plin, growth)
+        table = jnp.tensordot(lagrange_weights(self.amplitude_nodes, amplitude), tables, axes=1)  # (nnu, nk, 13)
+        inside = (amplitude >= self.amplitude_range[0]) & (amplitude <= self.amplitude_range[1])
+        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        out.update(table=jnp.where(inside, table, jnp.nan), dilation=dilation, f=growth, qpar=scalars['qpar'], qper=scalars['qper'],
+                   sigma8=scalars['sigma8'], fsigma8=scalars['fsigma8'], sigma8_fid=self._sigma8_fid)
+        out.update({name: value for name, value in scalars.items() if name.startswith(DERIVED)})
+        return out
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.update(growth_range=self._growth_range, growth_level=self._growth_level)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._growth_range, self._growth_level = tuple(state['growth_range']), int(state['growth_level'])
+        self._stage2 = None
 
 
 class FOLPSD3PolesEmulator(_ScaledEmulator):

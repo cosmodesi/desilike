@@ -1934,9 +1934,9 @@ class ScalingScalarsEmulator(CalculatorEmulator):
                          'fiducial': root._fiducial.__getstate__(),
                          'sigma8_fid': float(root._sigma8_fid),
                          'f_fid': float(root._f_fid), 'logA_fid': float(root._logA_fid),
-                         'defaults': {name: float(np.sum(np.atleast_1d(
-                             root.cosmo.params[name].value)))
-                             for name in root.cosmo.params.names()}}
+                         # by basename, what cosmoprimo takes: the pipeline's names may carry a namespace
+                         'defaults': {param.basename: float(np.sum(np.atleast_1d(param.value)))
+                                      for param in root.cosmo.params}}
         self.set_ref_fiducial()
 
     def set_ref_fiducial(self):
@@ -1973,8 +1973,11 @@ class ScalingScalarsEmulator(CalculatorEmulator):
         # The analytic core wants CANONICAL values, and a pipeline may vary `H0` or `A_s`.
         # Reading them by name cannot work -- H0 is 100 h -- so the cosmology converts: clone the
         # fiducial with whatever this pipeline calls its parameters, then read the canonical
-        # names off it.  Traceable, so a jitted prediction is fine.
-        supplied = {name: params.get(name, value) for name, value in anchors['defaults'].items()}
+        # names off it.  Traceable, so a jitted prediction is fine.  `params` are converted to
+        # basenames once, as the routed section emulators do.
+        given = {self.graph_params[name].basename if name in self.graph_params else name: value
+                 for name, value in params.items()}
+        supplied = {name: given.get(name, value) for name, value in anchors['defaults'].items()}
         # The eager-raise / traced-NaN contract, the same one `CosmoprimoCosmology` honours.
         # This call is not a desilike node -- it goes to cosmoprimo directly -- so it gets the
         # enclosing graph's trace status from `_is_tracing`, set on every node by `base.py` and

@@ -7,7 +7,8 @@ from .bao import (DampedBAOWigglesPTSpectrum2Poles, ResummedBAOWigglesPTSpectrum
                   DampedBAOWigglesTracerCorrelation2Poles, ResummedBAOWigglesTracerCorrelation2Poles)
 from .full_shape import (KaiserPTSpectrum2Poles, KaiserTracerSpectrum2Poles, KaiserTracerCorrelation2Poles,
                          TNSPTSpectrum2Poles, TNSTracerSpectrum2Poles, TNSTracerCorrelation2Poles,
-                         LPTVelocileptorsPTSpectrum2Poles, LPTVelocileptorsTracerSpectrum2Poles, LPTVelocileptorsTracerCorrelation2Poles,
+                         LPTVelocileptorsPTSpectrum2Poles, LPTVelocileptorsRealSpaceSpectrum, LPTVelocileptorsRSDTablePTSpectrum2Poles,
+                         LPTVelocileptorsTracerSpectrum2Poles, LPTVelocileptorsTracerCorrelation2Poles,
                          REPTVelocileptorsPTSpectrum2Poles, REPTVelocileptorsTracerSpectrum2Poles, REPTVelocileptorsTracerCorrelation2Poles,
                          PyBirdPTSpectrum2Poles, PyBirdTracerSpectrum2Poles,
                          PyBirdPTCorrelation2Poles, PyBirdTracerCorrelation2Poles,

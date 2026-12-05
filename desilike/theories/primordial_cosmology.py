@@ -50,10 +50,20 @@ _COORDS = ['z', 'k', 'r']
 
 
 def _normalize_static(static):
-    """Return static with 'of' canonicalized to a 2-tuple, matching add_requirements's spec_key."""
-    if 'of' in static:
+    """Return static with 'of' canonicalized to a 2-tuple, matching add_requirements's spec_key.
+
+    ``non_linear=False`` is the default of ``'fourier.pk'`` and is dropped, so that it names the same
+    requirement as the linear spectrum registered without it.
+    """
+    if 'of' in static or 'non_linear' in static:
         static = dict(static)
+    if 'of' in static:
         static['of'] = (static['of'],) * 2 if isinstance(static['of'], str) else tuple(static['of'])
+    if 'non_linear' in static:
+        if static['non_linear']:
+            static['non_linear'] = True
+        else:
+            static.pop('non_linear')
     return static
 
 
@@ -560,8 +570,28 @@ def _get_fiducial(fiducial, calculator=None):
 # cosmological parameter); the rest are raw engine precision knobs forwarded via
 # cosmoprimo's ``extra_params``.
 _LENSING_CALC_PARAMS = {
-    'camb': dict(non_linear='mead2016'),
-    'class': dict(non_linear='hmcode'),
+    # HMCode2020 on both, as the non-linear 'fourier.pk' below: one model whether or not a C_ell^kg/kk sits alongside.
+    # Against HMcode2016, at the DESI fiducial (CAMB): C_L^pp +0.1% at L < 100, +0.25-0.38% at L 400-763, lensed TT/EE < 3e-4 to ell 2500.
+    # CLASS: pyclass must wrap CLASS >= 3.3, otherwise 'mead2020' is HMcode2016 (cosmoprimo's class engine warns).
+    'camb': dict(non_linear='mead2020'),
+    'class': dict(non_linear='mead2020'),
+}
+# Non-linear matter power ('fourier.pk' with non_linear=True): HMCode2020, dark-matter only -- CAMB's
+# 'mead2020', and on ACECosmology jaxmapse's JAX HMCode2020 on the emulated linear spectra (the two
+# agree to 0.2%). Applied whenever such a requirement is registered, over the lensing setting above
+# (an engine runs one non-linear model).
+# kmax_pk: at cosmoprimo's default 10 h/Mpc CAMB's mead2020 is biased low above k ~ 1 h/Mpc by 0.8%,
+# 2.4%, 4.2% at z = 3, 4, 5 against kmax_pk = 200 (0.05% at z <= 2); only ever raised.
+# cosmoprimo serves 'mead2020' with its own HMcode2020 (cosmoprimo.hmcode, CAMB's model, within 4e-4 of CAMB's mead2020) on the
+# engine's linear spectra, at any redshift -- CLASS's own HMcode stops where nothing has collapsed at its smallest mass (z ~ 1.6 at
+# low amplitude), and pyclass on CLASS 3.2 has HMcode2016 only. The engines' own HMcode runs only for the lensed C_ell (lensing on):
+# there CLASS >= 3.3 is needed for HMcode2020 (cosmoprimo's class engine warns), and hmcode_min_k_max (1/Mpc) = 80 takes it to z = 5.06.
+_NON_LINEAR_CALC_PARAMS = {
+    'camb': dict(non_linear='mead2020', kmax_pk=200.),
+    'class': dict(non_linear='mead2020'),
+}
+_NON_LINEAR_EXTRA_PARAMS = {
+    'class': dict(hmcode_min_k_max=80.),
 }
 _LENS_POTENTIAL_CL_EXTRA_PARAMS = {
     'camb': dict(lens_output_margin=1250, lens_potential_accuracy=4,
@@ -646,17 +676,22 @@ class CosmoprimoCosmology(PrimordialCosmology):
 
     Recognised method keys for :meth:`~PrimordialCosmology.add_requirements`:
 
-    * ``'fourier.pk'``                              — kwargs: ``of``, ``z``, ``k``
+    * ``'fourier.pk'``                              — kwargs: ``of``, ``z``, ``k``, ``non_linear``
+      (default ``False``; ``True`` is HMCode2020 dark-matter only, for ``engine='camb'``, or ``'class'`` with pyclass on CLASS >= 3.3)
     * ``'fourier.pk_now'``                          — kwargs: ``of``, ``engine``, ``z``, ``k``
     * ``'fourier.sigma8_z'``                        — kwargs: ``of``, ``z``
     * ``'background.efunc'``                        — kwargs: ``z``
     * ``'background.comoving_transverse_distance'`` — kwargs: ``z``
+    * ``'background.comoving_radial_distance'``     — kwargs: ``z``; in :math:`\mathrm{Mpc}/h`
+    * ``'thermodynamics.z_star'``                   — redshift of last scattering, the engine's (CLASS, CAMB: from its
+      recombination; 'eisenstein_hu': the Hu & Sugiyama (1996) fit)
     * ``'background.luminosity_distance'``          — kwargs: ``z``
     * ``'background.growth_factor'``                — kwargs: ``z``
     * ``'primordial.pk'``                           — kwargs: ``k``;
       the primordial scalar power spectrum :math:`P_R(k)` on the registered k grid.
     * ``'harmonic.lensed_cl'``                       — kwargs: ``ellmax``; returns a dict
-      keyed by ``'tt', 'ee', 'bb', 'te'`` of raw (dimensionless) :math:`C_\ell`.
+      keyed by ``'tt', 'ee', 'bb', 'te'`` of raw (dimensionless) :math:`C_\ell` (on an emulated
+      cosmology, ``'bb'`` only when its Cl set models BB).
     * ``'harmonic.unlensed_cl'``                     — kwargs: ``ellmax``; same as
       ``'harmonic.lensed_cl'`` but for the unlensed spectra.
     * ``'harmonic.lens_potential_cl'``               — kwargs: ``ellmax``; returns a dict
@@ -854,6 +889,16 @@ class CosmoprimoCosmology(PrimordialCosmology):
             # Only ever raise ellmax_cl: an explicit (larger) fiducial setting is an accuracy
             # choice that must not be undercut by a smaller likelihood-requested ellmax.
             calc_params['ellmax_cl'] = max(requested_ellmax, self._fiducial['ellmax_cl'])
+        if any(spec_key[0] == 'fourier.pk' and spec['static'].get('non_linear', False) for spec_key, spec in self._requirements.items()):
+            if self._engine not in _NON_LINEAR_CALC_PARAMS:
+                raise NotImplementedError(f"non-linear 'fourier.pk' (HMCode2020) is served by engines {sorted(_NON_LINEAR_CALC_PARAMS)} "
+                                          f"(and by ACECosmology), not {self._engine!r}")
+            non_linear_params = dict(_NON_LINEAR_CALC_PARAMS[self._engine])
+            if 'kmax_pk' in non_linear_params:
+                non_linear_params['kmax_pk'] = max(non_linear_params['kmax_pk'], self._fiducial['kmax_pk'], calc_params.get('kmax_pk', 0.))
+            calc_params.update(non_linear_params)
+            if self._engine in _NON_LINEAR_EXTRA_PARAMS:
+                extra_params = dict(extra_params or {}) | _NON_LINEAR_EXTRA_PARAMS[self._engine]
         # Caller-supplied accuracy overrides win over the derived defaults, except that
         # 'ellmax_cl' still only ever goes up (same rule as just above).
         if self._precision['calc_params']:
@@ -883,12 +928,21 @@ class CosmoprimoCosmology(PrimordialCosmology):
                 # since that is the only place able to observe the outer trace status).
                 if not getattr(self, '_is_tracing', False):
                     raise
-                # valid; used only for correctly-shaped placeholders below, so must still
-                # support 'lensing'/accuracy overrides or _run_requirements' lensed_cl/
-                # lens_potential_cl call raises instead of the NaN fallback taking effect.
-                self._cosmo = (_build_cosmoprimo(self._fiducial, {}, lensing=lensing,
-                                                 calc_params=calc_params, extra_params=extra_params)
-                               if lensing else self._fiducial)
+                # valid; used only for correctly-shaped placeholders below, so it must carry the same
+                # engine settings as the failed point -- lensing, the non-linear model, the accuracy
+                # overrides, `precision` -- or _run_requirements raises on the placeholder instead of
+                # the NaN fallback taking effect: the bare fiducial has no non-linear model, and a
+                # non-linear 'fourier.pk' requirement then raised "the input parameters sent to CLASS
+                # did not require any non-linear P(k, z)" (measured: a w0waCDM C_ell emulator training
+                # on CLASS lost a node to this, after CLASS's perturbation integrator failed there).
+                # One placeholder per settings, built on the first failure and reused.
+                placeholder_key = repr((lensing, sorted(calc_params.items()), sorted((extra_params or {}).items())))
+                placeholders = self.__dict__.setdefault('_placeholder_cosmos', {})
+                if placeholder_key not in placeholders:
+                    placeholders[placeholder_key] = (_build_cosmoprimo(self._fiducial, {}, lensing=lensing, calc_params=calc_params,
+                                                                       extra_params=extra_params)
+                                                     if (lensing or calc_params or extra_params) else self._fiducial)
+                self._cosmo = placeholders[placeholder_key]
                 self._run_requirements(params)
                 for spec_key in self._requirements:
                     self._results[spec_key] = jax.tree_util.tree_map(
@@ -918,7 +972,15 @@ class CosmoprimoCosmology(PrimordialCosmology):
             _kw_coords = {coord: spec[coord] for coord in _COORDS if coord in spec}
             if method_key == 'fourier.pk':
                 fo = cosmo.get_fourier()
-                result = fo.pk_interpolator(of=static['of'], **_kw_pk)(**_kw_coords).T
+                # passed only when asked for: the jax-native and emulated engines take no `non_linear` at all
+                non_linear = {'non_linear': True} if static.get('non_linear', False) else {}
+                pk_interpolator = fo.pk_interpolator(of=static['of'], **non_linear, **_kw_pk)
+                if non_linear and np.max(spec['z']) > np.max(pk_interpolator.z):
+                    # an engine that stops its non-linear spectrum short (CLASS does where the non-linear scale outgrows
+                    # its k_max) would have the interpolator answer NaN beyond, at every point of a chain
+                    raise ValueError(f"engine {self._engine!r} serves the non-linear 'fourier.pk' up to z = {np.max(pk_interpolator.z):.3f}, "
+                                     f'not z = {np.max(spec["z"]):.3f}')
+                result = pk_interpolator(**_kw_coords).T
             elif method_key == 'fourier.pk_now':
                 fourier = cosmo.get_fourier()
                 if hasattr(fourier, 'pk_now_interpolator'):
@@ -949,10 +1011,14 @@ class CosmoprimoCosmology(PrimordialCosmology):
                 result = cosmo.get_background().efunc(**_kw_coords)
             elif method_key == 'background.comoving_transverse_distance':
                 result = cosmo.get_background().comoving_transverse_distance(**_kw_coords)
+            elif method_key == 'background.comoving_radial_distance':
+                result = cosmo.get_background().comoving_radial_distance(**_kw_coords)
             elif method_key == 'background.luminosity_distance':
                 result = cosmo.get_background().luminosity_distance(**_kw_coords)
             elif method_key == 'background.growth_factor':
                 result = cosmo.get_background().growth_factor(**_kw_coords)
+            elif method_key == 'thermodynamics.z_star':
+                result = cosmo.get_thermodynamics().z_star
             elif method_key == 'primordial.pk':
                 result = cosmo.get_primordial(mode='scalar').pk_interpolator()(_kw_coords['k'])
             elif method_key == 'background.growth_rate':
@@ -1322,6 +1388,8 @@ def _ace_background(method_key, z, backend='cosmoprimo', cosmoprimo_cosmo=None, 
             return jaxace_cosmo.E_z(z)
         if method_key == 'background.comoving_transverse_distance':
             return jaxace_cosmo.dM_z(z) * jaxace_cosmo.h
+        if method_key == 'background.comoving_radial_distance':
+            return jaxace_cosmo.r_z(z) * jaxace_cosmo.h
         if method_key == 'background.luminosity_distance':
             return jaxace_cosmo.dL_z(z) * jaxace_cosmo.h
         if method_key == 'background.growth_factor':
@@ -1336,6 +1404,8 @@ def _ace_background(method_key, z, backend='cosmoprimo', cosmoprimo_cosmo=None, 
         return ba.efunc(z)
     if method_key == 'background.comoving_transverse_distance':
         return ba.comoving_transverse_distance(z)
+    if method_key == 'background.comoving_radial_distance':
+        return ba.comoving_radial_distance(z)
     if method_key == 'background.luminosity_distance':
         return ba.luminosity_distance(z)
     if method_key == 'background.growth_factor':
@@ -1422,8 +1492,10 @@ class ACECosmology(PrimordialCosmology):
     in :meth:`propose_params` when *engine* has a packaged jaxace emulator).  Notes: the ACE
     ``sigma8_z`` is
     total-matter (served for ``of='delta_cb'`` as an approximation, 0.5% low at the DESI
-    fiducial); ``bb`` is returned as zeros; the packaged ``camb_lcdm`` Cl emulator is
-    LCDM-only (a warning is emitted when a varied parameter is not an emulator input).
+    fiducial); ``bb`` is served only by a Cl set with a BB network (e.g.
+    ``'capse_mnuw0wacdm_20k_hybrid_ee_20260831'``), absent otherwise; the packaged ``camb_lcdm`` Cl
+    emulator has none and is LCDM-only (a warning is emitted when a varied parameter is not an
+    emulator input).
 
     background_engine : {'cosmoprimo', 'jaxace'}, default='cosmoprimo'
         Which library provides the background sector -- ``background.efunc``, the distances,
@@ -1744,6 +1816,16 @@ class ACECosmology(PrimordialCosmology):
                         self._warn_uncovered_params(emulator_key, method_key)
                         found = True
                         break
+                if method_key == 'fourier.pk.phi_plus_psi.phi_plus_psi':
+                    # the Weyl potential's spectrum, from the matter one through the (GR) Poisson equation (see __call__)
+                    for emulator_key, metadata in self._emulator_metadata.items():
+                        if 'fourier.pk.delta_m.delta_m' in metadata['outputs']:
+                            if emulator_key not in self._loaded_emulators:
+                                self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
+                            self._method_emulator_matching[method_key] = emulator_key
+                            self._warn_uncovered_params(emulator_key, method_key)
+                            found = True
+                            break
                 for prefix in ('fourier.sigma_rz.', 'fourier.sigma8_z.'):
                     # Derived products of the linear pk: sigma_rz is its top-hat integral, and
                     # sigma8_z is that integral at R = 8 Mpc/h.  Any emulator providing the
@@ -1762,13 +1844,18 @@ class ACECosmology(PrimordialCosmology):
                             found = True
                             break
                 if not found:
-                    if method_key.split('.')[0] not in ('background', 'params', 'primordial'):
+                    # computed analytically in __call__, no emulator
+                    if method_key.split('.')[0] not in ('background', 'params', 'primordial') and method_key != 'thermodynamics.z_star':
                         raise NotImplementedError(f"could not find {method_key} in emulators' products")
                     continue
             # Per-spec validation for packaged / Capse-style emulators (runs also when the method
             # was already matched, since e.g. a new spec may request a larger ellmax for the same method).
             emulator_key = self._method_emulator_matching[method_key]
             metadata = self._emulator_metadata[emulator_key]
+            if spec['static'].get('non_linear', False) and (metadata.get('kind', None) != 'jaxmapse'
+                                                             or method_key not in ('fourier.pk.delta_m.delta_m', 'fourier.pk.phi_plus_psi.phi_plus_psi')):
+                raise NotImplementedError(f"non-linear 'fourier.pk' (HMCode2020) is served for of='delta_m' (and 'phi_plus_psi') by a packaged "
+                                          f'jaxmapse emulator only, not {method_key} by {emulator_key!r}')
             if metadata.get('kind', None) is None:
                 continue
             if metadata['kind'] == 'jaxcapse' and spec['static'].get('ellmax', 0) > metadata['ellmax']:
@@ -1879,12 +1966,17 @@ class ACECosmology(PrimordialCosmology):
             input_names = self._emulator_metadata[emulator_key]['inputs'] if emulator_key is not None else None
             kind = self._emulator_metadata[emulator_key].get('kind', None) if emulator_key is not None else None
             if emulator is None:
-                if method_key in ('background.efunc', 'background.comoving_transverse_distance',
+                if method_key in ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
                                   'background.luminosity_distance', 'background.growth_factor',
                                   'background.growth_rate'):
                     result = _ace_background(method_key, _kw_coords['z'], self._background_engine,
                                              cosmoprimo_cosmo=cosmoprimo_cosmo,
                                              jaxace_cosmo=jaxace_cosmo)
+                elif method_key == 'thermodynamics.z_star':
+                    if self._conversion != 'cosmoprimo':
+                        raise NotImplementedError("thermodynamics.z_star requires conversion='cosmoprimo'")
+                    # no recombination here: the Hu & Sugiyama (1996) fit of the Eisenstein-Hu engine, at the raw values (unemulated)
+                    result = jnp.asarray(cosmoprimo_cosmo.get_thermodynamics().z_star)
                 elif method_key == 'background.age':
                     if self._conversion != 'cosmoprimo':
                         raise NotImplementedError("background.age requires conversion='cosmoprimo'")
@@ -1934,9 +2026,17 @@ class ACECosmology(PrimordialCosmology):
                 # clear of the vmap trap.
                 growth = jaxace_cosmo.D_z(z) if ace_growth is None else ace_growth(z)
                 of = spec['static']['of'][0]
-                # theta_cb is served from the delta_cb network (times f_z^2 below)
-                component = emulator['delta_m' if of == 'delta_m' else 'delta_cb']
-                pk, k_grid = component.get_Pk(emulator_params, z, growth), component.k_grid
+                if spec['static'].get('non_linear', False):
+                    # HMCode2020 (dark-matter only) on the same linear networks and growth, total matter
+                    # (checked in _load_emulators_for_new_requirements); its inputs are the linear
+                    # networks' (ln10As, n_s, H0, omega_b, omega_cdm, m_ncdm, w0, wa), in that order.
+                    import jaxmapse
+                    k_grid, pk = jaxmapse.hmcode_pmm_from_emulator(emulator_params, jnp.atleast_1d(z), linear_pmm_emu=emulator['delta_m'],
+                                                                   linear_pcb_emu=emulator['delta_cb'], D=growth)
+                else:
+                    # theta_cb is served from the delta_cb network (times f_z^2 below), phi_plus_psi from the delta_m one (Poisson below)
+                    component = emulator['delta_m' if of in ('delta_m', 'phi_plus_psi') else 'delta_cb']
+                    pk, k_grid = component.get_Pk(emulator_params, z, growth), component.k_grid
                 if of.startswith('theta'):
                     # pk_tt = f_z^2 pk_cb (scale-independent growth), with f_z from the packaged
                     # jaxace emulator so that sigma8_z(theta_cb) = f_z * sigma8_z(delta_cb) exactly.
@@ -1983,6 +2083,14 @@ class ACECosmology(PrimordialCosmology):
                     result = bao_filter.smooth_pk_interpolator()(spec['k']).T
                 else:
                     result = _interp_loglog(spec['k'], k_grid / h, (pk * h**3).T).T
+                    if of == 'phi_plus_psi':
+                        # the Weyl potential Phi + Psi from the matter density, GR's Poisson equation in curved space:
+                        # (k^2 - 3K) (Phi + Psi) = 3 (H0/c)^2 Omega_m (1 + z) delta_m, k in h/Mpc
+                        H0_over_c = 100. / 299792.458
+                        curvature = -cosmoprimo_cosmo['Omega_k'] * H0_over_c**2
+                        k = jnp.asarray(spec['k'])
+                        poisson = 3. * H0_over_c**2 * cosmoprimo_cosmo['Omega_m'] * (1. + jnp.asarray(z))[..., None] / (k**2 - 3. * curvature)
+                        result = poisson**2 * result
             elif kind == 'jaxcapse':
                 emulator_params = jnp.array([get_param(name) for name in input_names])
                 ellmax = spec['static']['ellmax']
@@ -1994,8 +2102,9 @@ class ACECosmology(PrimordialCosmology):
                     result = {'pp': jnp.concatenate([jnp.zeros(2), cl_pp]), 'tp': jnp.zeros(ellmax + 1), 'ep': jnp.zeros(ellmax + 1)}
                 else:
                     # harmonic.lensed_cl.  Networks output Dl = ell (ell + 1) / (2 pi) Cl in muK^2
-                    # for ell = 2..ellmax; convert to raw dimensionless Cl.  'bb' is emulated when
-                    # the set provides a BB network, zeros otherwise.
+                    # for ell = 2..ellmax; convert to raw dimensionless Cl.  'bb' is served only when
+                    # the set provides a BB network: zeros would stand for a spectrum the set does not
+                    # model (the lensing B modes), and a consumer contracting them would be silently wrong.
                     try:
                         T_cmb = get_param('T_cmb')
                     except KeyError:
@@ -2003,7 +2112,7 @@ class ACECosmology(PrimordialCosmology):
                     to_cl = (2 * jnp.pi) / (ells * (ells + 1)) / (T_cmb * 1e6)**2
                     cl = {name: jnp.concatenate([jnp.zeros(2), emulator[name.upper()].get_Cl(emulator_params)[:ellmax - 1] * to_cl])
                           for name in ['tt', 'ee', 'te'] + (['bb'] if 'BB' in emulator else [])}
-                    result = {'tt': cl['tt'], 'ee': cl['ee'], 'bb': cl.get('bb', jnp.zeros(ellmax + 1)), 'te': cl['te']}
+                    result = {name: cl[name] for name in ['tt', 'ee', 'bb', 'te'] if name in cl}
             elif method_key.startswith('fourier.pk'):
                 emulator_params = jnp.array([get_param(name) for name in input_names if name != 'z'])
                 z = spec['z']
@@ -2137,6 +2246,8 @@ _OFF_GRID = {'pk': _EXACT_NAMES, 'primordial': _EXACT_NAMES, 'input': _EXACT_NAM
              'rs_drag': ('A_s', 'n_s', 'h', 'tau_reio', 'w0_fld', 'wa_fld'),
              'age': ('A_s', 'n_s', 'tau_reio'), 'omega': ('A_s', 'n_s', 'tau_reio'),
              'opaque': ('A_s', 'n_s', 'tau_reio'), 'amplitude': ('tau_reio',), 'cl': (),
+             # non-linear pk: no analytic scaling survives HMCode, so it is interpolated in everything
+             'pk_nl': ('tau_reio',),
              # divided by its own exact value, so nothing about it is interpolated
              'cosmo_param': _EXACT_NAMES}
 
@@ -2227,6 +2338,8 @@ class _SectionEmulator(CalculatorEmulator):
                                 else 'cosmo_param' if name in _INPUT_DERIVED else 'opaque')
             elif method_key.startswith('harmonic.'):
                 info['kind'] = 'cl'
+            elif method_key == 'fourier.pk' and static.get('non_linear', False):
+                info['kind'] = 'pk_nl'
             elif info['kind'] is None:
                 info['kind'] = 'opaque'
             return info

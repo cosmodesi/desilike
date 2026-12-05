@@ -49,7 +49,7 @@ def check_the_target_is_sane():
     results = [child for child in cosmo.tree_flatten()[0][1:] if isinstance(child, dict)]
     potential = next(child for child in results if 'pp' in child)
     reference = DESI(engine='camb', lensing=True, ellmax_cl=4000,
-                     non_linear='mead2016').get_harmonic().lens_potential_cl(ellmax=ELLMAX_POTENTIAL)
+                     non_linear='mead2020').get_harmonic().lens_potential_cl(ellmax=ELLMAX_POTENTIAL)
     for spectrum in ['pp', 'tp', 'ep']:
         predicted = np.asarray(potential[spectrum])
         expected = np.asarray(reference[spectrum])

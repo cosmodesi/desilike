@@ -204,7 +204,8 @@ def _iter_node(value, _seen=None):
 
 
 def _replace_node(value, match, new):
-    """Return *value* with every Node satisfying ``match(node)`` replaced by *new*.
+    """Return *value* with every Node satisfying ``match(node)`` replaced by *new* (a Node, or a callable giving the replacement of the
+    matched node).
 
     Mutating, path-aware sibling of :func:`_iter_node`: rebuilds standard containers
     (``list``/``tuple``/``set``/``frozenset``/``dict``, keys and values) and
@@ -212,7 +213,9 @@ def _replace_node(value, match, new):
     is replaced.  Does not descend into Nodes (a Node is replaced as a whole when it matches).
     """
     if isinstance(value, Node):
-        return new if match(value) else value
+        if not match(value):
+            return value
+        return new if isinstance(new, Node) else new(value)
     if isinstance(value, dict):
         return {_replace_node(key, match, new): _replace_node(val, match, new) for key, val in value.items()}
     if isinstance(value, list):

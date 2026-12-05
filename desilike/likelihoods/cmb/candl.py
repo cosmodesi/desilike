@@ -313,8 +313,10 @@ class _BaseCandlLikelihood(Likelihood):
                 factor = ells * (ells + 1) / 2 / np.pi
                 unit = (self.T0_cmb * 1e6) ** 2
                 dl_full = factor * unit * cl_lensed[key]
-            else:
-                dl_full = jnp.zeros(ellmax + 1)  # e.g. 'tb', 'eb', 'pp': not handled by this generic builder
+            elif key in ('tb', 'eb', 'pp'):
+                dl_full = jnp.zeros(ellmax + 1)  # 'tb', 'eb' vanish by parity; 'pp' not handled by this generic builder
+            else:  # e.g. 'bb' from an emulated cosmology whose Cl set has no BB network
+                raise ValueError(f'{type(self).__name__} needs the {spec_type} spectrum, which the cosmology does not serve')
             Dl[spec_type] = dl_full[2:ellmax + 1]
         return Dl
 
@@ -598,8 +600,10 @@ class _BaseClikCandlLikelihood(Likelihood):
                 factor = ells * (ells + 1) / 2 / np.pi
                 unit = (self.T0_cmb * 1e6) ** 2
                 dl_full = factor * unit * cl_lensed[key]
-            else:
-                dl_full = jnp.zeros(ellmax + 1)
+            elif key in ('tb', 'eb'):
+                dl_full = jnp.zeros(ellmax + 1)  # vanish by parity
+            else:  # e.g. 'bb' from an emulated cosmology whose Cl set has no BB network
+                raise ValueError(f'{type(self).__name__} needs the {spec_type} spectrum, which the cosmology does not serve')
             Dl[spec_type] = dl_full[2:ellmax + 1]
         return Dl
 

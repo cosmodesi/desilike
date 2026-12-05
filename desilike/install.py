@@ -196,14 +196,22 @@ def _insert_first(li, el):
 
 
 def source(fn):
-    """Source input file ``fn`` and set associated environment variables."""
+    """Source input file ``fn`` and set associated environment variables.
+
+    The ``PYTHONPATH`` the profile produces is the caller's own, plus what the profile adds. Only the entries not already on
+    ``sys.path`` are put in front of it, in the profile's order: an entry already there keeps its place. Moving every entry to the
+    front instead reordered the caller's environment -- with a profile prepending the interpreter's own site-packages, that directory
+    jumped ahead of everything the environment had put before it, and a package imported after desilike resolved to whatever copy it
+    held (measured: ``import camb`` gave the conda site-packages' CAMB 1.6.6 instead of the environment's CAMB 2.0.4).
+    """
     import subprocess
     result = subprocess.run(['bash', '-c', f'source {fn} && env'], capture_output=True, text=True, check=False)
     for line in result.stdout.split('\n'):
         try:
             key, value = line.split('=')
             if key == 'PYTHONPATH':
-                for path in value.split(':')[::-1]: _insert_first(sys.path, path)
+                new_paths = [path for path in value.split(':') if path and path not in sys.path]
+                for path in new_paths[::-1]: _insert_first(sys.path, path)
             else:
                 os.environ[key] = value
         except ValueError:

@@ -1,5 +1,7 @@
 """Unite type Ia supernovae likelihood (Pantheon+ and DES-SN5YR combined)."""
 
+import os
+
 import numpy as np
 import jax.numpy as jnp
 
@@ -24,8 +26,9 @@ class UniteSNLikelihood(_BaseDESY5SNLikelihood):
     cuts mask the covariance, not its inverse. No redshift cut is applied by default:
     the reference analysis fits all supernovae.
 
-    The data files are not downloaded by desilike, hence there is nothing to install:
-    pass ``data_dir``, the directory containing ``Unite_COSMO_HD.txt`` and
+    The data files are downloaded at installation (``installer(UniteSNLikelihood)``) from the
+    release folder shared on OneDrive (:attr:`share_url`, its ``unite_data`` subfolder), or
+    read from ``data_dir``, the directory containing ``Unite_COSMO_HD.txt`` and
     ``Unite_COSMO_covtot_inv_000.npz``.
 
     Reference
@@ -35,6 +38,10 @@ class UniteSNLikelihood(_BaseDESY5SNLikelihood):
     installer_section = 'UniteSNLikelihood'
     data_file = 'Unite_COSMO_HD.txt'
     covariance_file = 'Unite_COSMO_covtot_inv_000.npz'
+
+    #: The OneDrive folder of the release, with the data files in its :attr:`share_subdir` subfolder.
+    share_url = 'https://1drv.ms/f/c/ff670eabe3fc7c5c/IgA7uMXsUY02Q4-xozKdnoW5AdQIrSom9nCwsl-oXDdmMdg?e=hNZ7fY'
+    share_subdir = 'unite_data'
 
     read_light_curve_params = DESY5DovekieSNLikelihood.read_light_curve_params
 
@@ -49,14 +56,45 @@ class UniteSNLikelihood(_BaseDESY5SNLikelihood):
         return np.linalg.inv(precision)
 
     def __init__(self, data_dir=None, **kwargs):
-        if data_dir is None:
-            from desilike.install import Installer
-            if self.installer_section not in Installer():
-                raise ValueError(f'{type(self).__name__} requires data_dir, '
-                                 f'the directory containing {self.data_file} and {self.covariance_file}')
         super().__init__(data_dir=data_dir, **kwargs)
         self.precision = jnp.linalg.inv(jnp.asarray(self.covariance))
 
     @classmethod
     def install(cls, installer):
-        """Nothing to download: the data files are provided through ``data_dir``."""
+        """
+        Download :attr:`data_file` and :attr:`covariance_file` from the :attr:`share_subdir` subfolder of the shared OneDrive folder
+        (:attr:`share_url`), listed through the OneDrive API with an anonymous token, as the OneDrive web page does when it opens a public link.
+        """
+        try:
+            data_dir = installer[cls.installer_section]['data_dir']
+        except KeyError:
+            data_dir = installer.data_dir(cls.installer_section)
+
+        from desilike.install import exists_path, download
+
+        filenames = [cls.data_file, cls.covariance_file]
+        if installer.reinstall or not all(exists_path(os.path.join(data_dir, filename)) for filename in filenames):
+            import base64
+            import requests
+            token = requests.post('https://api-badgerp.svc.ms/v1.0/token', json={'appId': '5cbed6ac-a083-4e14-b191-b4ba07653de2'}, timeout=60)
+            token.raise_for_status()
+            headers = {'Authorization': f"Badger {token.json()['token']}", 'Prefer': 'autoredeem'}
+            api = 'https://my.microsoftpersonalcontent.com/_api/v2.0'
+            share_id = 'u!' + base64.urlsafe_b64encode(cls.share_url.encode()).decode().rstrip('=')
+            root = requests.get(f'{api}/shares/{share_id}/driveitem', params={'$expand': 'children'}, headers=headers, timeout=60)
+            root.raise_for_status()
+            folders = [child for child in root.json().get('children', []) if child['name'] == cls.share_subdir and 'folder' in child]
+            if not folders:
+                raise ValueError(f'no folder {cls.share_subdir} in {cls.share_url}')
+            folder = folders[0]
+            children = requests.get(f"{api}/drives/{folder['parentReference']['driveId']}/items/{folder['id']}/children", headers=headers, timeout=60)
+            children.raise_for_status()
+            # file name -> (download url, size in bytes)
+            shared_files = {child['name']: (child['@content.downloadUrl'], child['size']) for child in children.json()['value'] if '@content.downloadUrl' in child}
+            for filename in filenames:
+                if filename not in shared_files:
+                    raise ValueError(f'{filename} not found in {cls.share_url} ({cls.share_subdir}): {list(shared_files)}')
+                url, size = shared_files[filename]
+                download(url, os.path.join(data_dir, filename), size=size)
+
+        installer.write({cls.installer_section: {'data_dir': data_dir}})

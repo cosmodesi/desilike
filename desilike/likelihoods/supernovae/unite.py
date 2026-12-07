@@ -1,5 +1,7 @@
 """Unite type Ia supernovae likelihood (Pantheon+ and DES-SN5YR combined)."""
 
+import os
+
 import numpy as np
 import jax.numpy as jnp
 
@@ -24,9 +26,9 @@ class UniteSNLikelihood(_BaseDESY5SNLikelihood):
     cuts mask the covariance, not its inverse. No redshift cut is applied by default:
     the reference analysis fits all supernovae.
 
-    The data files are not downloaded by desilike, hence there is nothing to install:
-    pass ``data_dir``, the directory containing ``Unite_COSMO_HD.txt`` and
-    ``Unite_COSMO_covtot_inv_000.npz``.
+    The data files are not downloaded by desilike: they are read from ``data_dir``, the directory
+    containing ``Unite_COSMO_HD.txt`` and ``Unite_COSMO_covtot_inv_000.npz``, or from the data
+    directory recorded at installation (``installer(UniteSNLikelihood)``).
 
     Reference
     ---------
@@ -49,14 +51,21 @@ class UniteSNLikelihood(_BaseDESY5SNLikelihood):
         return np.linalg.inv(precision)
 
     def __init__(self, data_dir=None, **kwargs):
-        if data_dir is None:
-            from desilike.install import Installer
-            if self.installer_section not in Installer():
-                raise ValueError(f'{type(self).__name__} requires data_dir, '
-                                 f'the directory containing {self.data_file} and {self.covariance_file}')
         super().__init__(data_dir=data_dir, **kwargs)
         self.precision = jnp.linalg.inv(jnp.asarray(self.covariance))
 
     @classmethod
     def install(cls, installer):
-        """Nothing to download: the data files are provided through ``data_dir``."""
+        """Record the data directory (``data_dir`` of the installer section, else the installer's default) holding :attr:`data_file` and :attr:`covariance_file`."""
+        try:
+            data_dir = installer[cls.installer_section]['data_dir']
+        except KeyError:
+            data_dir = installer.data_dir(cls.installer_section)
+
+        from desilike.install import exists_path
+
+        filenames = [cls.data_file, cls.covariance_file]
+        if installer.reinstall or not all(exists_path(os.path.join(data_dir, filename)) for filename in filenames):
+            pass
+
+        installer.write({cls.installer_section: {'data_dir': data_dir}})

@@ -1925,6 +1925,8 @@ class ScalingScalarsEmulator(CalculatorEmulator):
         training restored entirely from a checkpoint has them too.
         """
         super().__init__(calculator, space, **options)
+        # the emulator of the derived cosmology parameters over the full space, see `train`
+        self._emulator_derived = None
         root = self.calculator
         self._anchors = {'z': float(root.z),
                          'ref_fid': {name: float(value)
@@ -1938,6 +1940,42 @@ class ScalingScalarsEmulator(CalculatorEmulator):
                              root.cosmo.params[name].value)))
                              for name in root.cosmo.params.names()}}
         self.set_ref_fiducial()
+
+    def train(self, *args, derived_budget=2, **kwargs):
+        r"""Train the scalar corrections, then emulate the derived cosmology parameters (``sigma8_m``, ``age``, ...) over the full space.
+
+        Not over this emulator's grid, which leaves :math:`(w_0, w_a)` out: a derived parameter interpolated there is frozen along them.
+        A clone of the cosmology is emulated with its own emulator class, which routes each derived quantity by kind (``sigma8_m`` through
+        the analytic growth, ``age`` with :math:`(w_0, w_a)` on its grid) in a basis that avoids the :math:`w_0 + w_a > 0` corner.
+        Nothing is emulated for a cosmology without derived parameters, or that declares no emulator class (an ACE one, which is cheap to
+        evaluate in the pipeline instead): the derived parameters are then not supplied.
+
+        Parameters
+        ----------
+        derived_budget : int, default=2
+            Training budget of the emulator of the derived cosmology parameters.
+        *args, **kwargs
+            Passed to the training of the scalar corrections; ``mpicomm`` and ``checkpoint`` (suffixed ``_derived``) also to that of
+            the derived cosmology parameters.
+        """
+        from ...base import get_params
+        from ...emulators.api import Emulator
+
+        trained = super().train(*args, **kwargs)
+        cosmo = self.calculator.cosmo.clone()
+        self._emulator_derived = None
+        if any(param.derived is True for param in get_params(cosmo, level=0)) and cosmo.get_emulator_cls() is not None:
+            self.logger.info('training the derived cosmology parameters, over the full space')
+            checkpoint = kwargs.get('checkpoint', None)
+            self._emulator_derived = Emulator(cosmo, self.space).train(budget=derived_budget, mpicomm=kwargs.get('mpicomm', None),
+                                                                       checkpoint=str(checkpoint).replace('.npz', '') + '_derived.npz' if checkpoint else None)
+        return trained
+
+    def supplied_derived_names(self):
+        """Those of the derived cosmology parameters emulated over the full space (see :meth:`train`)."""
+        if self._emulator_derived is None:
+            return []
+        return [name for name in self.derived_names if name in self._emulator_derived.derived_names]
 
     def set_ref_fiducial(self):
         """Rebuild ``self._ref_fiducial`` from the anchors, once.
@@ -1963,7 +2001,13 @@ class ScalingScalarsEmulator(CalculatorEmulator):
         return out
 
     def inverse_transform(self, values, params):
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # The derived cosmology parameters from their own emulator over the full space, not the interpolations over this grid
+        # (frozen in w0, wa); clipped into its box, so that the routed (unbounded) parameters stay usable outside it.
+        out = {}
+        if self._emulator_derived is not None:
+            self._emulator_derived._is_tracing = getattr(self, '_is_tracing', False)
+            predicted, _ = self._emulator_derived.predict_in_box(**{name: params[name] for name in self._emulator_derived.space.params})
+            out.update({name: value for name, value in predicted.items() if name.startswith(DERIVED)})
         anchors = self._anchors
         names = self.children_leafnames
         corrections = [values[name] for name in names[:len(self._CORRECTIONS)]]
@@ -2012,9 +2056,17 @@ class ScalingScalarsEmulator(CalculatorEmulator):
     def __getstate__(self):
         state = super().__getstate__()
         state['anchors'] = self._anchors
+        state['emulator_derived'] = self._emulator_derived.__getstate__() if self._emulator_derived is not None else None
         return state
 
     def __setstate__(self, state):
         super().__setstate__(state)
         self._anchors = state['anchors']
+        # absent from the files written before the derived parameters were emulated: then they are not supplied
+        derived_state = state.get('emulator_derived', None)
+        if derived_state:
+            from cosmoprimo.emulators.tools import Emulator as CosmoprimoEmulator
+            self._emulator_derived = CosmoprimoEmulator.from_state(derived_state)
+        else:
+            self._emulator_derived = None
         self.set_ref_fiducial()

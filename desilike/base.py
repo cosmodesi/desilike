@@ -1806,6 +1806,29 @@ class CompiledGraph:
 
         self._derived_params = [p for p in self.params if p.derived]  # True, 'marg', 'best'
 
+        # A derived parameter has one value, so one calculator writes it: its owner, the calculator that computes it (a cosmology,
+        # emulated or not), or, when the owner is not evaluated here, the first deployed emulator that carries it for a calculator it
+        # depends on (the cosmology under an emulated pt, see `CalculatorEmulator.to_calculator`); the other carriers skip it.
+        # Two owners is an error: the stored value would be that of whichever ran last.
+        owners, carriers = {}, {}
+        for node in self.nodes:
+            upstream = getattr(node, 'emulator_upstream_derived', {})
+            for param in self._node_var_deps[id(node)]:
+                if param.derived is True and not isinstance(param, Constraint):
+                    (carriers if param.name in upstream else owners).setdefault(param.name, []).append(node)
+        duplicates = {name: [type(node).__name__ for node in nodes] for name, nodes in owners.items() if len(nodes) > 1}
+        if duplicates:
+            raise ValueError(f'derived parameters computed by several calculators, whose stored value would be that of the last one '
+                             f'evaluated: {duplicates}')
+        for node in self.nodes:
+            if hasattr(node, 'emulator_upstream_derived'):
+                node._derived_skip = frozenset()
+        for name, nodes in carriers.items():
+            writer = None if name in owners else nodes[0]
+            for node in nodes:
+                if node is not writer:
+                    node._derived_skip = node._derived_skip | {name}
+
         # Per-node cache state for all nodes (keyed by node id).
         self._node_states = {id(node): {'last_params': None, 'was_called': False, 'last_result': None,
                                         'dep_result': None, 'call_result': None, 'last_dep_args': None}

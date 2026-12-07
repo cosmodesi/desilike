@@ -6289,6 +6289,19 @@ class _ScaledEmulator(CalculatorEmulator):
         Only the names the provider knows are passed on: a compiled graph silently ignores the
         rest, and the pt's nuisance parameters are exactly that.
         """
+        graph_scalars = self.get_graph_scalars()
+        names = graph_scalars.params.names(derived=False)
+        known = {name: value for name, value in params.items() if name in names}
+        (qpar, qper, growth, sigma8, fsigma8, sigma_mpc, h), derived = graph_scalars(known)
+        scalars = {'qpar': qpar, 'qper': qper, 'f': growth, 'sigma8': sigma8,
+                   'fsigma8': fsigma8, 'sigma_mpc': sigma_mpc, 'h': h}
+        # under their emulator-side keys, so `inverse_transform` can put them straight over the
+        # interpolated ones
+        scalars.update({f'{DERIVED}{name}': value for name, value in derived.items()})
+        return scalars
+
+    def get_graph_scalars(self):
+        """The compiled run-time scalar provider; for a saved emulator, compiled from the fitted provider its state carries."""
         if self.graph_scalars is None:
             if self._state_scalars is None:
                 raise ValueError(
@@ -6301,15 +6314,18 @@ class _ScaledEmulator(CalculatorEmulator):
 
             self.graph_scalars = _compile_scalars(
                 _Emulator.from_state(self._state_scalars).to_calculator())
-        names = self.graph_scalars.params.names(derived=False)
-        known = {name: value for name, value in params.items() if name in names}
-        (qpar, qper, growth, sigma8, fsigma8, sigma_mpc, h), derived = self.graph_scalars(known)
-        scalars = {'qpar': qpar, 'qper': qper, 'f': growth, 'sigma8': sigma8,
-                   'fsigma8': fsigma8, 'sigma_mpc': sigma_mpc, 'h': h}
-        # under their emulator-side keys, so `inverse_transform` can put them straight over the
-        # interpolated ones
-        scalars.update({f'{DERIVED}{name}': value for name, value in derived.items()})
-        return scalars
+        return self.graph_scalars
+
+    def supplied_derived_names(self):
+        """The derived cosmology parameters the run-time provider computes over the full space.
+
+        Not those interpolated over this emulator's grid: the routing takes parameters off it (``w0_fld``, ``wa_fld``, ``logA``), and a
+        derived parameter depending on them (``sigma8_m``, ``age``) would be frozen along them. A closed-form provider computes them
+        exactly; an emulated one supplies those of its derived emulator
+        (see :meth:`~desilike.theories.galaxy_clustering.template.ScalingScalarsEmulator.train`), none for a file written before it.
+        """
+        provider_derived = [param.name for param in self.get_graph_scalars().params if param.derived is True and not isinstance(param, Constraint)]
+        return [name for name in self.derived_names if name in provider_derived]
 
     def train(self, *args, scalars_budget=None, **kwargs):
         r"""Train the emulator, and the run-time scalar provider with it.
@@ -6435,7 +6451,8 @@ class _ScaledEmulator(CalculatorEmulator):
         # amplitude degree at h = 0.75, i.e. the whole error the routing had.
         anchor = scalars['sigma_mpc'] if self.precondition else scalars['sigma8']
         amplitude = (anchor / self._sigma8_fid)**2
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         children = set(self.children_leafnames)
         for name, value in values.items():
             if name not in children:     # derived entries, and carried scalars (f0_over_f, ...)
@@ -6747,7 +6764,8 @@ class REPTEmulator(_ScaledEmulator):
             amplitude = (scalars['sigma_mpc'] / self._sigma8_fid)**2
         else:
             scale, amplitude = 1., (scalars['sigma8'] / self._sigma8_fid)**2
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         for name, value in values.items():
             if not name.startswith('table.'): continue
             short, (degree, kpower) = name.split('.')[-1], self._table_scaling(name)
@@ -6815,7 +6833,8 @@ class LPTEmulator(_ScaledEmulator):
         else:
             scale, amplitude = 1., (scalars['sigma8'] / self._sigma8_fid)**2
         qint = self._qint()
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         for name, value in values.items():
             if not name.startswith('table.'): continue
             short = name.split('.')[-1]
@@ -6896,7 +6915,8 @@ class FOLPSD3PolesEmulator(_ScaledEmulator):
         return out
 
     def inverse_transform(self, values, params):
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         scalars = self.compute_scalars(params)
         rows = jnp.asarray(values['k_pkl_pklnw_fk'])
         # The k row is the one `transform` left alone, so it is the same fixed grid at every

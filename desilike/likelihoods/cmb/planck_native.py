@@ -16,9 +16,16 @@ which wraps the corresponding ``.clik`` through clipy:
 The non-sroll2 low-ell EE needs no such port: its clik (``simall_100x143_offlike5_EE_Aplanck_B.clik``)
 loads through clipy, so use ``PlanckPR3LowlEELikelihood`` for that one.
 
-Written with ``jax.numpy`` so the arm traces like the rest of the CMB stack. Note the table
-lookup is piecewise constant, hence exactly zero gradient -- fine for a gradient-free sampler,
-wrong for anything that differentiates through it.
+Written with ``jax.numpy`` so the arm traces like the rest of the CMB stack. By default the
+table is interpolated linearly between its ``Dl_EE`` grid points, so the likelihood is continuous
+with a gradient. ``interpolation='cubic'`` interpolates it with a natural cubic spline, so its
+gradient is continuous and its curvature too, for Hessians and gradient-based samplers: the linear
+interpolation's curvature is zero between grid points and concentrated on them.
+``interpolation='floor'`` reads the table as cobaya does, at the grid point below:
+piecewise constant, hence exactly zero gradient and steps that best fits, finite-difference
+Hessians and gradient-based samplers trip on (w0waCDM BAO + Lya + CMB-SP4A: chi2 steps of ~1e-3
+to 0.1 within 0.01-0.3 sigma of the best fit, finite-difference errors on h, w0, wa and tau
+10-750 times too small).
 """
 
 import os
@@ -45,6 +52,11 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
         very small compared to the EE uncertainty; with ``calib=False`` it is taken to be 1.
     params : list of Parameter, default=None
         Extra parameters to add alongside the class defaults.
+    interpolation : {'linear', 'cubic', 'floor'}, default='linear'
+        How the table is read at the theory's ``Dl_EE``: ``'linear'`` interpolates ``log P``
+        linearly between the two grid points around it (continuous, with a gradient);
+        ``'cubic'`` with a natural cubic spline through the grid points (continuous gradient and
+        curvature); ``'floor'`` takes the grid point below, as cobaya does (piecewise constant).
     """
     installer_section = None
     _table_file_name = None
@@ -54,7 +66,10 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
     _nsteps = 3000
     _step = 0.0001
 
-    def __init__(self, data_dir=None, cosmo=None, calib=True, params=None):
+    def __init__(self, data_dir=None, cosmo=None, calib=True, params=None, interpolation='linear'):
+        if interpolation not in ('linear', 'cubic', 'floor'):
+            raise ValueError(f"interpolation must be 'linear', 'cubic' or 'floor', not {interpolation!r}")
+        self.interpolation = interpolation
         if data_dir is None:
             from desilike.install import Installer
             data_dir = Installer().data_dir(self.installer_section, ro=True)
@@ -85,6 +100,11 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
 
     def __post_init__(self, *args, **kwargs):
         self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self._lmax}]})
+        if self.interpolation == 'cubic':
+            # second derivatives of the natural cubic spline through each multipole's column, with respect to the grid index
+            from scipy.interpolate import CubicSpline
+            grid = np.arange(self._nsteps)
+            self._table_second_derivative = jnp.asarray(CubicSpline(grid, np.asarray(self.table), axis=0, bc_type='natural')(grid, 2))
 
     @property
     def ndata(self):
@@ -98,12 +118,27 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
         dl_ee = (ells * (ells + 1) / 2. / np.pi * unit * cl_ee)[self._lmin:self._lmax + 1]
 
         calib = self.params['A_planck'].value if 'A_planck' in self.params else 1.
-        index = (dl_ee / (calib ** 2 * self._step)).astype(int)
-        # Out of the tabulated range the likelihood is undefined; reject rather than let the
-        # lookup wrap around (numpy's take_along_axis silently accepts negative indices).
-        valid = jnp.all((index >= 0) & (index < self._nsteps)) & jnp.all(jnp.isfinite(dl_ee))
-        index = jnp.clip(index, 0, self._nsteps - 1)
-        self.logpdf = jnp.take_along_axis(self.table, index[None, :], axis=0).sum()
+        # Entry i of the table is log P at Dl_EE = i * step.
+        position = dl_ee / (calib ** 2 * self._step)
+        if self.interpolation == 'floor':
+            index = position.astype(int)
+            # Out of the tabulated range the likelihood is undefined; reject rather than let the
+            # lookup wrap around (numpy's take_along_axis silently accepts negative indices).
+            valid = jnp.all((index >= 0) & (index < self._nsteps)) & jnp.all(jnp.isfinite(dl_ee))
+            index = jnp.clip(index, 0, self._nsteps - 1)
+            self.logpdf = jnp.take_along_axis(self.table, index[None, :], axis=0).sum()
+        else:
+            valid = jnp.all((position >= 0) & (position <= self._nsteps - 1)) & jnp.all(jnp.isfinite(dl_ee))
+            lower_index = jnp.clip(jnp.floor(position).astype(int), 0, self._nsteps - 2)
+            weight = jnp.clip(position - lower_index, 0., 1.)
+            lower_value = jnp.take_along_axis(self.table, lower_index[None, :], axis=0)[0]
+            upper_value = jnp.take_along_axis(self.table, lower_index[None, :] + 1, axis=0)[0]
+            self.logpdf = (1. - weight) * lower_value + weight * upper_value
+            if self.interpolation == 'cubic':
+                lower_second = jnp.take_along_axis(self._table_second_derivative, lower_index[None, :], axis=0)[0]
+                upper_second = jnp.take_along_axis(self._table_second_derivative, lower_index[None, :] + 1, axis=0)[0]
+                self.logpdf = self.logpdf + (((1. - weight)**3 - (1. - weight)) * lower_second + (weight**3 - weight) * upper_second) / 6.
+            self.logpdf = jnp.sum(self.logpdf)
         self.logpdf = jnp.where(valid, self.logpdf, -jnp.inf)
         return self.logpdf
 

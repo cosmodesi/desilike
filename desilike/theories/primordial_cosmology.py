@@ -27,7 +27,7 @@ from ..parameter import Constraint
 from ..emulators.api import CalculatorEmulator, DERIVED
 from cosmoprimo.emulators.analytic import (AMPLITUDES, amplitude, harmonic_scaling, fourier_analytic_scales,
                                            theta_analytic, solve_theta_analytic,
-                                           eisenstein_hu_scales, nonzero,
+                                           eisenstein_hu_scales, age_analytic, sigma_r_analytic, nonzero,
                                            resample_dilated as _resample_dilated, dilate as _dilate)
 from ..parameter import Parameter, VariableCollection
 from ..install import Installer
@@ -543,9 +543,13 @@ def _get_fiducial(fiducial, calculator=None):
         params = {}
         for param in calculator.params:
             try:
-                params[param.name] = fiducial[param.basename]
+                value = fiducial[param.basename]
             except cosmoprimo.CosmologyError:
-                params[param.name] = param.value
+                value = param.value
+            if param.basename == 'm_ncdm' and np.ndim(value):
+                # Per-species masses (e.g. with neutrino_hierarchy='degenerate'): the calculator takes their total.
+                value = np.sum(value)
+            params[param.name] = value
         pipe = build(calculator, output=lambda: calculator)
         return pipe(params)
     return fiducial
@@ -2140,7 +2144,8 @@ _OFF_GRID = {'pk': _EXACT_NAMES, 'primordial': _EXACT_NAMES, 'input': _EXACT_NAM
              'growth': ('A_s', 'n_s', 'h', 'tau_reio', 'w0_fld', 'wa_fld'),
              'rate': ('A_s', 'n_s', 'h', 'tau_reio', 'w0_fld', 'wa_fld'),
              'rs_drag': ('A_s', 'n_s', 'h', 'tau_reio', 'w0_fld', 'wa_fld'),
-             'age': ('A_s', 'n_s', 'tau_reio'), 'omega': ('A_s', 'n_s', 'tau_reio'),
+             # the dark energy through the analytic age (`age_analytic`, CLASS to 5e-5 over the w0-wa box)
+             'age': ('A_s', 'n_s', 'tau_reio', 'w0_fld', 'wa_fld'), 'omega': ('A_s', 'n_s', 'tau_reio'),
              'opaque': ('A_s', 'n_s', 'tau_reio'), 'amplitude': ('tau_reio',), 'cl': (),
              # divided by its own exact value, so nothing about it is interpolated
              'cosmo_param': _EXACT_NAMES}
@@ -2580,7 +2585,11 @@ class _RoutedSectionEmulator(_SectionEmulator):
             'defaults': {param.basename: float(np.sum(np.atleast_1d(param.value)))
                          for param in self.calculator.params},
             'zs': np.array(sorted({float(z) for info in self._leaf_info().values()
-                                   if info['z'] is not None for z in np.atleast_1d(info['z'])}))}
+                                   if info['z'] is not None for z in np.atleast_1d(info['z'])})),
+            # what the age is divided by: absent from the files trained when it was 1 / h alone, with (w0, wa) on the grid
+            'age_divisor': 'age_analytic',
+            # what sigma_R is divided by, beyond the growth: absent from the files trained with the amplitude alone
+            'sigma_divisor': 'sigma_r_analytic'}
         self.set_ref_fiducial()
 
     def set_ref_fiducial(self):
@@ -2596,6 +2605,7 @@ class _RoutedSectionEmulator(_SectionEmulator):
         self._ref = {name: np.array([float(item[name]) for item in scalars])
                      for name in ('invE', 'DM', 'D', 'f')}
         self._ref_rs_drag = float(eisenstein_hu_scales(self._fiducial)['rs_drag'])
+        self._ref_age = float(age_analytic(self._fiducial))
 
     def select_params(self, names):
         """Everything but what the leaves let the transform pair carry exactly.
@@ -2688,8 +2698,16 @@ class _RoutedSectionEmulator(_SectionEmulator):
                 factors[leaf] = amplitude_ratio * growth(info['z'], info['of'])[:, None] * tilt[None, :]
                 dilations[leaf] = scale
             elif kind == 'sigma':
-                factor = amplitude_ratio ** 0.5 * growth(info['z'], info['of'][:1])
-                factors[leaf] = factor[:, None] if info['r'] is not None else factor
+                factor = growth(info['z'], info['of'][:1])
+                radius = np.atleast_1d(info['r']) if info['r'] is not None else np.array([8.])
+                if self._anchors.get('sigma_divisor', None) == 'sigma_r_analytic':
+                    # the Eisenstein & Hu sigma_R per unit growth: the amplitude, the tilt, the shape and the h of a radius in Mpc/h,
+                    # which the amplitude alone left to the expansion in h (the window moves with it): 2.4e-4 on sigma8 at the 95th
+                    # percentile of a w0waCDM chain, at budget 2
+                    shape = sigma_r_analytic(radius, cosmo) / sigma_r_analytic(radius, fid)
+                else:
+                    shape = amplitude_ratio ** 0.5 * jnp.ones(radius.shape)
+                factors[leaf] = factor[:, None] * shape[None, :] if info['r'] is not None else factor * shape[0]
             elif kind == 'primordial':
                 # cosmoprimo's primordial spectrum: h^3 A_s (k h / k_pivot)^(n_s - 1) on a grid
                 # in h/Mpc -- measured, not read: the h^3 is the (Mpc/h)^3 volume
@@ -2718,8 +2736,12 @@ class _RoutedSectionEmulator(_SectionEmulator):
                 # that is divided out and multiplied back cancels whatever it is.
                 factors[leaf] = nonzero(cosmo[info['name']])
             elif kind == 'age':
-                # in Gyr: 1/H0 times a function of the density fractions and the dark energy
-                factors[leaf] = 1. / scale
+                # in Gyr: 1/H0 times a function of the density fractions and the dark energy, which the analytic age carries
+                # (neutrinos as matter), leaving the Boltzmann code's correction, 1 to 5e-5 over the w0-wa box
+                if self._anchors.get('age_divisor', None) == 'age_analytic':
+                    factors[leaf] = age_analytic(cosmo) / self._ref_age
+                else:
+                    factors[leaf] = 1. / scale
         return factors, dilations
 
     def __getstate__(self):
@@ -2754,9 +2776,10 @@ class BackgroundEmulator(_RoutedSectionEmulator):
     asks for. So this sector expands in :math:`(\Omega_b, \Omega_{cdm})` rather than in the
     physical densities (:meth:`training_space`), ``h`` leaves the grid because nothing depends
     on it, and the two leaves whose unit carries ``h`` -- ``rs_drag`` is not here, ``age`` is --
-    have that power divided out. ``w0_fld`` and ``wa_fld`` leave through the analytic w0waCDM
-    core, which also flattens what stays. A BAO or supernova likelihood's cosmology is emulated
-    with this alone.
+    have that power divided out: the age by the analytic age
+    (:func:`~cosmoprimo.emulators.analytic.age_analytic`), which carries ``1 / H_0`` too.
+    ``w0_fld`` and ``wa_fld`` leave through the analytic w0waCDM core, which also flattens what
+    stays. A BAO or supernova likelihood's cosmology is emulated with this alone.
 
     The basis change applies when the pipeline samples ``h`` with ``omega_b`` / ``omega_cdm``;
     with ``H0`` or ``Omega_m`` sampled it is not needed or not attempted, and ``age`` and
@@ -2781,11 +2804,24 @@ class BackgroundEmulator(_RoutedSectionEmulator):
         exempt this sector -- ``efunc`` and the distances are exact in ``w0_fld`` and ``wa_fld``,
         but exact means divided by the analytic w0waCDM core, and that core is what diverges
         where ``w0 + wa > 0``, so an unphysical node poisons the scaling rather than escaping it.
+
+        Only while the pair stays on the grid (:meth:`_remaps_dark_energy`): once every leaf routes it, the nodes hold it at the
+        centre of the user's box, and a centre taken in ``w0 + wa`` (that of its mapped limits) can be unphysical.
         """
         params = dict(params)
-        if 'wa_fld' in params and 'w0_fld' in params:
+        if 'wa_fld' in params and 'w0_fld' in params and self._remaps_dark_energy():
             params['w0pwa'] = params.pop('wa_fld') + params['w0_fld']
         return self._to_densities(params)
+
+    def _remaps_dark_energy(self):
+        """Whether :meth:`to_training` remaps :math:`(w_0, w_a)`: while it stays on the grid. Read off the grid of an emulator that
+        has one (trained, or read from a file); decided from the leaves while the grid is being chosen, before ``params`` exists."""
+        if not {'w0_fld', 'wa_fld'} <= set(self.space.params):
+            return False
+        if 'params' in vars(self):
+            return 'w0pwa' in self.params
+        kinds, off_grid = {info['kind'] for info in self._leaf_info().values()}, self._off_grid()
+        return not all(name in self.exact and name in off_grid[kind] for kind in kinds for name in ('w0_fld', 'wa_fld'))
 
     def _to_densities(self, params):
         """The density half of the basis change, on its own -- :meth:`training_space` needs to
@@ -2817,6 +2853,9 @@ class BackgroundEmulator(_RoutedSectionEmulator):
         together. In the log the bound is unreachable instead of an edge to trim.
         """
         transforms = super()._transforms()
+        if not self._remaps_dark_energy():
+            # no `w0pwa` to put a logit on: the pair is routed, see `to_training`
+            transforms.pop('w0pwa', None)
         if self._omega_basis(self.space.params):
             # only the densities this space actually varies: the basis change converts those and
             # leaves the rest alone, so declaring a transform for a fraction the mapping never
@@ -2848,7 +2887,7 @@ class BackgroundEmulator(_RoutedSectionEmulator):
         return self.space.map(self.to_training, transforms=self._transforms()).uncorrelated()
 
     def _off_grid(self):
-        # in the fraction basis the age (its 1/h divided out) and Omega_i(z) are h-free too
+        # in the fraction basis the age (divided by the analytic age, 1 / h included) and Omega_i(z) are h-free too
         if not self._omega_basis(self.space.params):
             return _OFF_GRID
         return {**_OFF_GRID, 'age': _OFF_GRID['age'] + ('h',), 'omega': _OFF_GRID['omega'] + ('h',)}

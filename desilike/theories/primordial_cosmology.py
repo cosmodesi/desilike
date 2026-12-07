@@ -670,6 +670,8 @@ class CosmoprimoCosmology(PrimordialCosmology):
       — kwargs: ``z``; density parameters (unitless, no ``h`` rescaling needed). Matches
       cosmoprimo's own ``Background`` method names.
     * ``'thermodynamics.rs_drag'``                  —
+    * ``'thermodynamics.theta_star_noreion'``       — sound horizon angle at recombination, computed without reionization, in radians.
+      Matches cosmoprimo's own ``Thermodynamics.theta_star_noreion``.
     * ``'params.N_eff'``                            — effective number of relativistic species :math:`N_\mathrm{eff}`.
     * ``'params.<name>'``                           — .
       A free parameter or derived quantity (e.g. ``'params.m_ncdm_tot'``), exposed as a
@@ -981,6 +983,8 @@ class CosmoprimoCosmology(PrimordialCosmology):
                     # z-independent; broadcast to the registered z grid so get()'s
                     # per-z searchsorted indexing below still applies cleanly.
                     result = jnp.full(spec['z'].shape, result)
+            elif method_key == 'thermodynamics.theta_star_noreion':
+                result = cosmo.get_thermodynamics().theta_star_noreion
             elif method_key == 'background.age':
                 result = cosmo.get_background().age
             elif method_key.startswith('params.'):

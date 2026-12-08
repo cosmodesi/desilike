@@ -33,6 +33,12 @@ class Kernel:
     #: ``jax.grad(chi2)`` and pass it to :meth:`run`.
     with_gradient: bool = False
 
+    #: Set ``True`` for kernels that run several optimisations at once: :class:`Profiler` then hands all those of a step on an MPI rank
+    #: (the starts of :meth:`Profiler.maximize`, the scan points of profile, grid, interval and contour) to
+    #: ``run_batch(states, chi2, args=(), **kwargs)``, with ``chi2(x, *arguments)`` and one row of *args* per state, which returns the
+    #: states with their results.
+    vectorized: bool = False
+
     def init(self):
         """Lightweight one-time setup (e.g. dependency check).
 
@@ -197,7 +203,7 @@ class Profiler:
         Compiled pipeline whose ``__call__(params_dict)`` returns the
         log-posterior scalar.  A calculator is compiled here.
     kernel : Kernel
-        Optimisation kernel (e.g. ``Minuit()``, ``Scipy()``, ``BOBYQA()``).
+        Optimisation kernel (e.g. ``Minuit()``, ``Scipy()``, ``BOBYQA()``, ``JaxMigrad()`` for all the starts at once).
     rng : np.random.Generator or int, optional
         Random number generator or integer seed.  When ``None`` a fresh
         unseeded generator is used.
@@ -295,6 +301,9 @@ class Profiler:
         self._jit_chi2_derived = jax.jit(self._chi2_derived_rescaled)
         self._jit_chi2 = self._chi2_from_derived
         self._grad_chi2 = jax.jit(jax.grad(self._chi2_rescaled)) if kernel.with_gradient else None
+        # chi2(x_free, fixed_indices, fixed_values) of the vectorized scans, by number of fixed parameters: one function, hence one
+        # compilation by the kernel, for every parameter and scan point
+        self._vectorized_chi2 = {}
 
         # ── kernel setup ──────────────────────────────────────────────────
         kernel.init()
@@ -418,7 +427,9 @@ class Profiler:
         """Apply forward transform to best/start/error in-place (rescaled → original)."""
         if profiles is None:
             return profiles
-        if not self.conditioner.is_linear:
+        # the per-parameter scale and offset below hold for a diagonal conditioner only: a Cholesky whitening (rescale='full' with a
+        # covariance) mixes the coordinates, and its points need forward() (measured: a best fit reported at y = -2.2 for -0.7)
+        if not self.conditioner.is_linear or self.conditioner.is_mixing:
             return self._transform_back_nonlinear(profiles)
         names = self.varied_params.names()
         _scale = self.conditioner._scale
@@ -578,8 +589,13 @@ class Profiler:
             fast=False,
         )
 
-        run_one = functools.partial(_run_one_worker, self.kernel, state_tmpl, self._jit_chi2, self._grad_chi2, kwargs)
-        raw = _pool_map(self.mpicomm, run_one, list(starts_rescaled))
+        if self.kernel.vectorized:
+            # The kernel compiles the whole optimisation itself, so it takes the chi2 uncompiled: a gradient taken outside a jit of the
+            # likelihood misses derivatives (measured on the emulator box's soft constraint: zero gradient in h outside the box).
+            raw = self._run_vectorized([dataclasses.replace(state_tmpl, start=start) for start in starts_rescaled], self._chi2_rescaled, **kwargs)
+        else:
+            run_one = functools.partial(_run_one_worker, self.kernel, state_tmpl, self._jit_chi2, self._grad_chi2, kwargs)
+            raw = _pool_map(self.mpicomm, run_one, list(starts_rescaled))
 
         profiles = self._merge_and_transform([_state_to_profiles(state, self.varied_params) for state in raw])
         self._add_derived(profiles)
@@ -728,7 +744,9 @@ class Profiler:
         For each requested scalar parameter, fixes it at a sequence of trial
         values and maximises over the remaining parameters, then uses
         :func:`scipy.optimize.root_scalar` to locate the two points where
-        :math:`\\Delta\\chi^2 = cl^2`.
+        :math:`\\Delta\\chi^2 = cl^2`. With a vectorized kernel (e.g. ``JaxMigrad()``),
+        all the parameters and both sides are solved at once instead, by rounds of
+        points inside each bracket (:meth:`_vectorized_crossings`).
 
         The result is stored in ``self.profiles.interval`` as
         ``interval[name] = (lo_offset, hi_offset)`` — offsets from the
@@ -794,6 +812,24 @@ class Profiler:
         cov_orig = np.asarray(self.profiles.covariance.value)
         interval_dict = {}
 
+        if self.kernel.vectorized:
+            # every parameter and both sides at once: the crossings of each half-line from the best fit, in steps of its sigma
+            prior_bounds = self.conditioner.prior_bounds()
+            flat_indices = [self._param_slices[name].start for name in param_names]
+            jacobian_center = self.conditioner.jacobian(center_r)
+            sigmas_r = [float(np.sqrt(max(cov_orig[flat_pidx, flat_pidx], 0.))) / abs(float(jacobian_center[flat_pidx, flat_pidx])) for flat_pidx in flat_indices]
+            problem_indices = np.array([[flat_pidx] for flat_pidx in flat_indices for sign in (-1, 1)])
+            origins = center_r[problem_indices]
+            directions = np.array([[sign * sigma_r] for sigma_r in sigmas_r for sign in (-1, 1)])
+            lower_limits, upper_limits = prior_bounds[problem_indices, 0], prior_bounds[problem_indices, 1]
+            roots = self._vectorized_crossings(problem_indices, origins, directions, lower_limits, upper_limits, cl ** 2, lp_max, niterations, xtol, **kwargs)
+            points = np.clip(origins + roots[:, None] * directions, lower_limits, upper_limits)[:, 0]
+            offsets = [float(self.conditioner.forward_coordinate(point, flat_pidx)) - float(self.conditioner.forward_coordinate(center_r[flat_pidx], flat_pidx))
+                       if np.isfinite(point) else np.nan for point, flat_pidx in zip(points, problem_indices[:, 0])]
+            for name_index, name in enumerate(param_names):
+                interval_dict[name] = (np.array([offsets[2 * name_index]]), np.array([offsets[2 * name_index + 1]]))
+            param_names = []
+
         for name in param_names:
             flat_pidx = self._param_slices[name].start
 
@@ -824,7 +860,9 @@ class Profiler:
         For each requested pair of scalar parameters, sweeps angles around
         the best-fit Gaussian ellipse and uses
         :func:`scipy.optimize.root_scalar` at each angle to find the contour
-        radius where :math:`\\Delta\\chi^2_\\text{2D} = \\text{factor}`.
+        radius where :math:`\\Delta\\chi^2_\\text{2D} = \\text{factor}`. With a vectorized
+        kernel (e.g. ``JaxMigrad()``), all the pairs and angles are solved at once instead
+        (:meth:`_vectorized_crossings`).
 
         Results are stored in ``self.profiles.contour[cl][(name1, name2)]``
         as ``(x1_arr, x2_arr)`` — closed contour curves in original parameter
@@ -910,6 +948,36 @@ class Profiler:
         cov_orig = np.asarray(self.profiles.covariance.value)
 
         contour_pairs = {}
+        if self.kernel.vectorized:
+            # every pair and angle at once: the crossings of each half-line from the best fit along the Gaussian ellipse, as _contour_one
+            prior_bounds = self.conditioner.prior_bounds()
+            jacobian_center = self.conditioner.jacobian(center_r)
+            angles = np.linspace(-np.pi, np.pi, size, endpoint=False)
+            problem_indices, directions = [], []
+            for name1, name2 in param_pairs:
+                pair_indices = [self._param_slices[name1].start, self._param_slices[name2].start]
+                scales = np.abs(np.array([jacobian_center[flat_idx, flat_idx] for flat_idx in pair_indices]))
+                eigenvalues, eigenvectors = np.linalg.eigh(cov_orig[np.ix_(pair_indices, pair_indices)] / np.outer(scales, scales))
+                semi_axes = np.sqrt(np.maximum(eigenvalues * factor_2d, 0.))
+                for angle in angles:
+                    problem_indices.append(pair_indices)
+                    directions.append(eigenvectors @ (semi_axes * np.array([np.cos(angle), np.sin(angle)])))
+            problem_indices, directions = np.array(problem_indices), np.array(directions)
+            origins = center_r[problem_indices]
+            lower_limits, upper_limits = prior_bounds[problem_indices, 0], prior_bounds[problem_indices, 1]
+            roots = self._vectorized_crossings(problem_indices, origins, directions, lower_limits, upper_limits, factor_2d, lp_max, niterations, xtol, **kwargs)
+            points = np.clip(origins + roots[:, None] * directions, lower_limits, upper_limits)
+            for pair_index, (name1, name2) in enumerate(param_pairs):
+                pair_points = []
+                for problem_index in range(pair_index * size, (pair_index + 1) * size):
+                    point, (flat_idx1, flat_idx2) = points[problem_index], problem_indices[problem_index]
+                    pair_points.append((float(self.conditioner.forward_coordinate(point[0], flat_idx1)), float(self.conditioner.forward_coordinate(point[1], flat_idx2)))
+                                       if np.all(np.isfinite(point)) else (np.nan, np.nan))
+                pair_points.append(pair_points[0])
+                contour_points = np.array(pair_points).T
+                contour_pairs[(name1, name2)] = (contour_points[0], contour_points[1])
+            param_pairs = []
+
         for name1, name2 in param_pairs:
             flat_idx1 = self._param_slices[name1].start
             flat_idx2 = self._param_slices[name2].start
@@ -945,7 +1013,8 @@ class Profiler:
         Only scalar parameters are supported.
 
         Scan points are processed sequentially to allow warm-starting of the
-        inner maximisation.
+        inner maximisation; with a vectorized kernel (e.g. ``JaxMigrad()``) they
+        are optimised all at once instead, each started from the best fit.
 
         Parameters
         ----------
@@ -1204,6 +1273,8 @@ class Profiler:
             Best-fit log-posterior at each scan point.
         """
         fixed_points_r = np.asarray(fixed_points_r)
+        if self.kernel.vectorized:
+            return self._vectorized_scan(np.tile(fixed_flat_idx, (len(fixed_points_r), 1)), fixed_points_r, niterations, **kwargs)
         scan_ctx       = self._build_scan_setup(fixed_flat_idx)
 
         last_best_free = None
@@ -1212,6 +1283,149 @@ class Profiler:
             lp, last_best_free = self._scan_single(scan_ctx, point_r, niterations, last_best_free, **kwargs)
             logposteriors.append(lp)
         return np.array(logposteriors)
+
+    def _run_vectorized(self, states, chi2, args=(), **kwargs):
+        """Run the optimisations of *states* with a vectorized kernel: one batch per MPI rank (round-robin), gathered back in order.
+
+        Parameters
+        ----------
+        states : list of ProfilerState
+        chi2 : callable
+            ``chi2(x_rescaled, *arguments)``, as :meth:`Kernel.run_batch` takes it.
+        args : tuple of arrays, default=()
+            Further arguments of *chi2*, one row per state.
+
+        Returns
+        -------
+        list of ProfilerState
+        """
+        nbatches = min(self.mpicomm.size, len(states))
+        batches = [np.arange(batch_index, len(states), nbatches) for batch_index in range(nbatches)]
+
+        def run_batch(batch):
+            return self.kernel.run_batch([states[index] for index in batch], chi2, args=tuple(np.asarray(argument)[batch] for argument in args), **kwargs)
+
+        output = [None] * len(states)
+        for batch, batch_states in zip(batches, _pool_map(self.mpicomm, run_batch, batches)):
+            for index, state in zip(batch, batch_states):
+                output[index] = state
+        return output
+
+    def _vectorized_scan(self, fixed_indices, fixed_values, niterations, **kwargs):
+        """Best-fit log-posterior with the flat elements *fixed_indices* held at *fixed_values*, at all the points at once (vectorized kernel).
+
+        Every point starts from the free parameters of the best fit; with *niterations* > 1, the other starts are spread around it as the
+        warm starts of the sequential scan.
+
+        Parameters
+        ----------
+        fixed_indices : array_like of int, shape ``(npoints, nfixed)``
+            Flat indices of the fixed elements, at each point.
+        fixed_values : array_like, shape ``(npoints, nfixed)``
+            Their rescaled values.
+        niterations : int
+            Number of starts per point.
+
+        Returns
+        -------
+        np.ndarray, shape ``(npoints,)``
+        """
+        fixed_indices = np.atleast_2d(np.asarray(fixed_indices, dtype=int))
+        fixed_values = np.atleast_2d(np.asarray(fixed_values, dtype='f8'))
+        npoints, nfixed = fixed_indices.shape
+        flat_size = self._flat_size
+        if nfixed == flat_size:
+            # all the parameters fixed: the chi2 only
+            full = np.zeros((npoints, flat_size))
+            np.put_along_axis(full, fixed_indices, fixed_values, axis=1)
+            return -0.5 * np.asarray(jax.vmap(self._jit_chi2)(jnp.asarray(full)))
+        if nfixed not in self._vectorized_chi2:
+
+            def chi2_fixed(x_free, indices, values):
+                # the free elements fill the other positions, in increasing order
+                positions = jnp.arange(flat_size)
+                matches = positions[:, None] == indices[None, :]
+                rank = jnp.sum(indices[None, :] < positions[:, None], axis=1)
+                free_values = x_free[jnp.clip(positions - rank, 0, flat_size - nfixed - 1)]
+                return self._chi2_rescaled(jnp.where(jnp.any(matches, axis=1), values[jnp.argmax(matches, axis=1)], free_values))
+
+            self._vectorized_chi2[nfixed] = chi2_fixed
+        argmax = int(np.argmax(self.profiles.logpdf))
+        best_r = np.asarray(self.conditioner.inverse(np.concatenate([np.ravel(self.profiles.best[name][argmax]) for name in self.varied_params.names()])))
+        all_bounds, all_proposals = self._conditioned_bounds_and_proposals()
+        draws = self._get_starts(niterations) if niterations > 1 else np.zeros((1, flat_size))
+        spreads = 0.1 * (draws - draws.mean(axis=0))
+        states = []
+        for point_index in range(npoints):
+            free = np.setdiff1d(np.arange(flat_size), fixed_indices[point_index])
+            for iteration in range(niterations):
+                states.append(ProfilerState(start=best_r[free] + (spreads[iteration][free] if iteration else 0.), bounds=[all_bounds[index] for index in free],
+                                            proposals=[all_proposals[index] for index in free], fast=True))
+        args = (np.repeat(fixed_indices, niterations, axis=0), np.repeat(fixed_values, niterations, axis=0))
+        states = self._run_vectorized(states, self._vectorized_chi2[nfixed], args, **kwargs)
+        logpdf = np.array([-np.inf if state.logpdf is None else float(state.logpdf) for state in states]).reshape(npoints, niterations)
+        return logpdf.max(axis=1)
+
+    def _vectorized_crossings(self, fixed_indices, origins, directions, lower_limits, upper_limits, threshold, lp_max, niterations, xtol, **kwargs):
+        """For each problem, the smallest z > 0 where the profile chi2 along ``origins + z directions`` (clipped to the limits) rises by
+        *threshold* above the best fit: the crossings of :meth:`interval` and :meth:`contour`, for all the problems at once (vectorized kernel).
+
+        A grid of z up to 8 brackets each crossing (with z = 0, the best fit, below it); rounds of 7 points inside every bracket wider than
+        *xtol* narrow them, each round one call of :meth:`_vectorized_scan` for all the problems; the crossing is then the linear
+        interpolation in its bracket. As the sequential bisection, the crossing is set to 8 where the chi2 has not risen at z = 8.
+
+        Parameters
+        ----------
+        fixed_indices : array of int, shape ``(nproblems, nfixed)``
+            Flat indices of the fixed elements.
+        origins, directions, lower_limits, upper_limits : arrays, shape ``(nproblems, nfixed)``
+            The half-lines and their limits, in rescaled space.
+        threshold : float
+            Rise of chi2 at the crossing.
+        lp_max : float
+            Log-posterior at the best fit.
+        niterations : int
+            Number of starts per point.
+        xtol : float
+            Width of the brackets at which the rounds stop, in units of z.
+
+        Returns
+        -------
+        np.ndarray, shape ``(nproblems,)``
+        """
+        nproblems = len(origins)
+
+        def rise(problems, z):
+            points = np.clip(origins[problems] + z[:, None] * directions[problems], lower_limits[problems], upper_limits[problems])
+            values = -2. * (self._vectorized_scan(fixed_indices[problems], points, niterations, **kwargs) - lp_max) - threshold
+            # not finite (the chi2 is infinite there): above
+            return np.where(np.isnan(values), np.inf, values)
+
+        grid = np.array([0., 1. / 64., 1. / 32., 1. / 16., 1. / 8., 1. / 4., 1. / 2., 3. / 4., 1., 1.25, 1.5, 2., 2.5, 3., 4., 5., 6., 8.])
+        values = np.column_stack([np.full(nproblems, -threshold),
+                                  rise(np.repeat(np.arange(nproblems), grid.size - 1), np.tile(grid[1:], nproblems)).reshape(nproblems, grid.size - 1)])
+        above = values > 0.
+        first = np.argmax(above, axis=1)
+        roots = np.full(nproblems, 8.)
+        bracketed = np.flatnonzero(above.any(axis=1))
+        low, high = grid[first[bracketed] - 1], grid[first[bracketed]]
+        low_values, high_values = values[bracketed, first[bracketed] - 1], values[bracketed, first[bracketed]]
+        fractions = np.arange(1, 8) / 8.
+        while True:
+            wide = np.flatnonzero(high - low > xtol)
+            if not wide.size:
+                break
+            nodes = low[wide, None] + fractions[None, :] * (high - low)[wide, None]
+            node_values = rise(np.repeat(bracketed[wide], fractions.size), nodes.ravel()).reshape(wide.size, fractions.size)
+            nodes = np.column_stack([low[wide], nodes, high[wide]])
+            node_values = np.column_stack([low_values[wide], node_values, high_values[wide]])
+            first_above = np.argmax(node_values > 0., axis=1)
+            rows = np.arange(wide.size)
+            low[wide], high[wide] = nodes[rows, first_above - 1], nodes[rows, first_above]
+            low_values[wide], high_values[wide] = node_values[rows, first_above - 1], node_values[rows, first_above]
+        weights = np.where(np.isfinite(high_values), -low_values / np.where(np.isfinite(high_values), high_values - low_values, 1.), 0.5)
+        roots[bracketed] = low + np.clip(weights, 0., 1.) * (high - low)
+        return roots
 
     def _interval_one(self, name, flat_pidx, center_r, sigma_r, lp_max,
                       scan_ctx, cl, xtol, niterations, **kwargs):

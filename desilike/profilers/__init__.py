@@ -6,3 +6,4 @@ from .minuit import Minuit
 from .scipy import Scipy
 from .bobyqa import BOBYQA
 from .optax import Optax
+from .migrad import JaxMigrad

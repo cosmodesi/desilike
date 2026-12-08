@@ -1,4 +1,4 @@
-"""Tests for CMB likelihoods: Planck NPIPE (PR4) CamSpec, CamSpec-NPIPE-lite, and ACT DR6 + SPT-3G lensing.
+"""Tests for CMB likelihoods: Planck NPIPE (PR4) CamSpec, CamSpec-NPIPE-lite, ACT DR6 + SPT-3G lensing, and the CMB acoustic priors.
 
 Uses a small synthetic CamSpec-NPIPE-format dataset written to a temporary directory
 (via the ``data_dir`` argument) instead of downloading the real (~85 MB compressed)
@@ -30,7 +30,8 @@ from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 from desilike.likelihoods.cmb import (TTTEEEHighlPlanckNPIPECamspecLikelihood,
                                        TTHighlPlanckNPIPECamspecLikelihood,
                                        CamspecNPIPELiteLikelihood,
-                                       ACTDR6SPTLensingLikelihood)
+                                       ACTDR6SPTLensingLikelihood,
+                                       CMBAcousticPriorsLikelihood)
 
 
 def _write_camspec_fixture(data_dir):
@@ -98,6 +99,41 @@ def test_tt_only_excludes_polarization(tmp_path):
     assert not hasattr(like, 'calEE')
 
 
+@pytest.mark.parametrize('engine', ['class', 'camb'])
+def test_cmb_acoustic_priors(engine):
+    """CMBAcousticPriorsLikelihood matches a hand-computed chi2 against cosmoprimo's DESI fiducial,
+    and jit-compiled evaluation gives the same logpdf."""
+    import cosmoprimo
+    from desilike.likelihoods.cmb.acoustic_priors import _DATASETS
+
+    like = CMBAcousticPriorsLikelihood(dataset='SPA', cosmo=CosmoprimoCosmology(engine=engine, fiducial='DESI'))
+    pipe = build(like)
+    defaults = {param.name: param._value for param in get_params(like)}
+    logpdf = pipe(defaults)
+
+    fiducial = cosmoprimo.fiducial.DESI(engine=engine)
+    theory = np.array([fiducial.get_thermodynamics().theta_star_noreion, fiducial['omega_b'], fiducial['omega_b'] + fiducial['omega_cdm']])
+    mean, covariance = (np.array(value) for value in _DATASETS['SPA'])
+    residual = mean - theory
+    assert np.isclose(float(logpdf), -0.5 * residual @ np.linalg.solve(covariance, residual), rtol=1e-6)
+
+    jit_logpdf = jax.jit(pipe)(defaults)
+    assert np.isclose(float(logpdf), float(jit_logpdf))
+
+
+def test_cmb_acoustic_priors_datasets():
+    """Every dataset has a symmetric positive-definite covariance, and an unknown dataset is refused."""
+    from desilike.likelihoods.cmb.acoustic_priors import _DATASETS
+
+    for dataset, (mean, covariance) in _DATASETS.items():
+        covariance = np.array(covariance)
+        assert np.shape(mean) == (3,) and covariance.shape == (3, 3), dataset
+        assert np.array_equal(covariance, covariance.T), dataset
+        assert np.all(np.linalg.eigvalsh(covariance) > 0), dataset
+    with pytest.raises(ValueError):
+        CMBAcousticPriorsLikelihood(dataset='unknown')
+
+
 @pytest.mark.download
 def test_camspec_npipe_lite_install(tmp_path, monkeypatch):
     """Install CamspecNPIPELiteLikelihood to a temporary directory and run it.
@@ -157,6 +193,9 @@ if __name__ == '__main__':
         test_select_cls_excludes_100x100(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_tt_only_excludes_polarization(Path(tmp))
+    for engine in ['class', 'camb']:
+        test_cmb_acoustic_priors(engine)
+    test_cmb_acoustic_priors_datasets()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ['DESILIKE_CONFIG_DIR'] = tmp
         os.environ['DESILIKE_INSTALL_DIR'] = tmp

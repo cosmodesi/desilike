@@ -314,6 +314,28 @@ LPT_TABLE_K = np.geomspace(5e-4, 10., 80)
 #: the pt's kIR (it reads the sum of the kIR parts), so only the q grid (cutoff, extrap, N) matters.
 LPT_OPTIONS = dict(kIR=None, cutoff=5, extrap_min=-5, extrap_max=3, N=2000)
 _KAPPA_GALAXY_PRIOR_BASES = ('physical', 'physical_aap')
+_KAPPA_GALAXY_B3_BASES = ('lagrangian', 'folps')
+
+
+def _lagrangian_cubic_bias(b3, b1L, bsL, A=1., A_AP=1., b3_basis='lagrangian'):
+    r"""
+    velocileptors' LPT cubic bias :math:`b_3^L` from the sampled ``b3``.
+
+    With ``b3_basis='lagrangian'``, :math:`b_3^L = b_3 / (A^4 A_\mathrm{AP})`, as the LPT :math:`P_\ell`' physical basis and C3.
+    With ``b3_basis='folps'``, ``b3`` is FOLPS' physical one, the offset of :math:`b_\mathrm{td}` from its co-evolution value
+    :math:`23/42\,b_1^L`, the cubic bias following the tidal one, :math:`b_{3\mathrm{nl}} = -32/21\,(b_{\mathcal{G}_2} + 2/5\,b_\mathrm{td})` with
+    :math:`b_{\mathcal{G}_2} = b_s^L - 2/7\,b_1^L`. velocileptors' EPT cubic bias is :math:`10\,b_{3\mathrm{nl}}` (its template 1/10 of FOLPS'
+    :math:`\sigma_{23} P`, as the REPT branch of the full-shape theories), and :math:`3\,b_3^L + b_1^L` in terms of the LPT one: measured on the
+    same k-expanded tables, :math:`3.0000 \pm 0.0002` and :math:`0.998\,b_1^L`, EPT then matching LPT's :math:`P_{gg}` to :math:`10^{-4}` over
+    :math:`0.02 < k < 0.2\,h/\mathrm{Mpc}`. At co-evolution (``b3 = bs = 0``) :math:`b_3^L = (32/315 - 1/10)\,b_1^L / 3 \simeq 5 \times 10^{-4} b_1^L`.
+    """
+    b3 = b3 / (A**4 * A_AP)
+    if b3_basis == 'lagrangian':
+        return b3
+    tidal_bias = bsL - 2. / 7. * b1L
+    tidal_difference_bias = b3 + 23. / 42. * b1L
+    cubic_bias_eulerian = 10. * (-32. / 21.) * (tidal_bias + 2. / 5. * tidal_difference_bias)
+    return (cubic_bias_eulerian - b1L) / 3.
 
 #: The 15 Aemulus HEFT basis spectra, in the emulator's order: the CMB-lensing leg traces total matter, galaxies cb.
 HEFT_BASIS_NAMES = ('matter_matter', 'matter_cb', 'cb_cb', 'delta_matter', 'delta_cb', 'delta_delta', 'delta2_matter', 'delta2_cb',
@@ -662,7 +684,8 @@ class KappaGalaxySpectrum(Calculator):
     ``model='lpt'`` :math:`b_2^E = b_2 / (A^2 A_\mathrm{AP}^{1/2})` (Eulerian, as FOLPS and as
     :class:`~desilike.theories.galaxy_clustering.LPTVelocileptorsTracerSpectrum2Poles`' physical bases),
     :math:`b_2^L = b_2^E - 8 b_1^L / 21`; for ``model='lpt'`` :math:`b_3^L = b_3 / (A^4 A_\mathrm{AP})`, as the LPT
-    :math:`P_\ell`' physical basis, fixed at zero by default (as there, and as C3).
+    :math:`P_\ell`' physical basis, fixed at zero by default (as there, and as C3), or, with ``b3_basis='folps'``, FOLPS' physical
+    ``b3`` mapped to it (:func:`_lagrangian_cubic_bias`), to share it with a FOLPS :math:`P_\ell`.
 
     Parameters
     ----------
@@ -674,6 +697,8 @@ class KappaGalaxySpectrum(Calculator):
         Whether to include the :math:`\kappa`--magnification term (and its slope ``s_mu``).
     prior_basis : str, default='physical_aap'
         ``'physical_aap'`` or ``'physical'``, as for FOLPS.
+    b3_basis : str, default='lagrangian'
+        Meaning of ``b3`` for ``model='lpt'``: ``'lagrangian'``, the LPT cubic bias (C3's), or ``'folps'``, FOLPS' physical one.
     tracers : str, default=None
         Tracer namespace of the parameters (shared with that tracer's other spectra).
     params : dict, default=None
@@ -704,7 +729,7 @@ class KappaGalaxySpectrum(Calculator):
         params.append(Parameter('alphax_eps', value=0., prior=dict(dist='norm', loc=0., scale=23.4271547429), ref=dict(dist='norm', loc=0., scale=1.), derived='marg', latex=r'\epsilon'))
         return propose_params_multitracer(params, tracers)
 
-    def __init__(self, ell=None, model='linear', magnification=True, prior_basis='physical_aap', tracers=None, params=None, basis=None, **kwargs):
+    def __init__(self, ell=None, model='linear', magnification=True, prior_basis='physical_aap', b3_basis='lagrangian', tracers=None, params=None, basis=None, **kwargs):
         from desilike.parameter import VariableCollection
         from desilike.theories.galaxy_clustering._multitracer import assign_params
 
@@ -712,6 +737,8 @@ class KappaGalaxySpectrum(Calculator):
             raise ValueError(f'model must be one of {_KAPPA_GALAXY_MODELS}, got {model!r}')
         if prior_basis not in _KAPPA_GALAXY_PRIOR_BASES:
             raise ValueError(f'prior_basis must be one of {_KAPPA_GALAXY_PRIOR_BASES}, got {prior_basis!r}')
+        if b3_basis not in _KAPPA_GALAXY_B3_BASES:
+            raise ValueError(f'b3_basis must be one of {_KAPPA_GALAXY_B3_BASES}, got {b3_basis!r}')
         if isinstance(tracers, (tuple, list)):
             raise ValueError('KappaGalaxySpectrum has one galaxy tracer')
         params_collection = type(self).propose_params(tracers=tracers, model=model, magnification=magnification)
@@ -724,12 +751,12 @@ class KappaGalaxySpectrum(Calculator):
             basis.update(ell=ell)
         self.basis = basis
 
-    def __post_init__(self, ell=None, model='linear', magnification=True, prior_basis='physical_aap', tracers=None, params=None, basis=None, **kwargs):
+    def __post_init__(self, ell=None, model='linear', magnification=True, prior_basis='physical_aap', b3_basis='lagrangian', tracers=None, params=None, basis=None, **kwargs):
         if self.basis.model != model:
             raise ValueError(f'the basis is for model {self.basis.model!r}, not {model!r}')
         if ell is not None and not np.array_equal(np.asarray(ell, dtype='f8'), self.basis.ell):
             raise ValueError('the basis is not computed at the requested multipoles')
-        self.ell, self._prior_basis, self._magnification = self.basis.ell, prior_basis, bool(magnification)
+        self.ell, self._prior_basis, self._b3_basis, self._magnification = self.basis.ell, prior_basis, b3_basis, bool(magnification)
 
     def __call__(self):
         basis = self.basis
@@ -744,7 +771,7 @@ class KappaGalaxySpectrum(Calculator):
             bsL = self.bs.value / (A**2 * A_AP**0.5)
             coefficients += [b2L, bsL]
         if basis.model == 'lpt':
-            coefficients.append(self.b3.value / (A**4 * A_AP))
+            coefficients.append(_lagrangian_cubic_bias(self.b3.value, b1L, bsL, A=A, A_AP=A_AP, b3_basis=self._b3_basis))
         if len(coefficients) != len(basis.columns):
             raise ValueError(f'{len(coefficients)} bias coefficients for {len(basis.columns)} basis columns (an emulated basis of another version?)')
         values = sum(coefficient * column for coefficient, column in zip(coefficients, basis.columns))
@@ -888,7 +915,7 @@ class GalaxyGalaxySpectrum(Calculator):
     def propose_params(cls, tracers=None, model='lpt', magnification=True):
         return KappaGalaxySpectrum.propose_params(tracers=tracers, model=model, magnification=magnification)
 
-    def __init__(self, ell=None, model='lpt', magnification=True, prior_basis='physical_aap', tracers=None, params=None, basis=None, **kwargs):
+    def __init__(self, ell=None, model='lpt', magnification=True, prior_basis='physical_aap', b3_basis='lagrangian', tracers=None, params=None, basis=None, **kwargs):
         from desilike.parameter import VariableCollection
         from desilike.theories.galaxy_clustering._multitracer import assign_params
 
@@ -896,6 +923,8 @@ class GalaxyGalaxySpectrum(Calculator):
             raise ValueError(f"GalaxyGalaxySpectrum has model 'lpt' only, got {model!r}")
         if prior_basis not in _KAPPA_GALAXY_PRIOR_BASES:
             raise ValueError(f'prior_basis must be one of {_KAPPA_GALAXY_PRIOR_BASES}, got {prior_basis!r}')
+        if b3_basis not in _KAPPA_GALAXY_B3_BASES:
+            raise ValueError(f'b3_basis must be one of {_KAPPA_GALAXY_B3_BASES}, got {b3_basis!r}')
         if isinstance(tracers, (tuple, list)):
             raise ValueError('GalaxyGalaxySpectrum has one galaxy tracer')
         params_collection = type(self).propose_params(tracers=tracers, model=model, magnification=magnification)
@@ -908,12 +937,12 @@ class GalaxyGalaxySpectrum(Calculator):
             basis.update(ell=ell)
         self.basis = basis
 
-    def __post_init__(self, ell=None, model='lpt', magnification=True, prior_basis='physical_aap', tracers=None, params=None, basis=None, **kwargs):
+    def __post_init__(self, ell=None, model='lpt', magnification=True, prior_basis='physical_aap', b3_basis='lagrangian', tracers=None, params=None, basis=None, **kwargs):
         if self.basis.model != model:
             raise ValueError(f'the basis is for model {self.basis.model!r}, not {model!r}')
         if ell is not None and not np.array_equal(np.asarray(ell, dtype='f8'), self.basis.ell):
             raise ValueError('the basis is not computed at the requested multipoles')
-        self.ell, self._prior_basis, self._magnification = self.basis.ell, prior_basis, bool(magnification)
+        self.ell, self._prior_basis, self._b3_basis, self._magnification = self.basis.ell, prior_basis, b3_basis, bool(magnification)
 
     def __call__(self):
         basis = self.basis
@@ -923,7 +952,7 @@ class GalaxyGalaxySpectrum(Calculator):
         b1L = self.b1.value / (A * A_AP**0.5) - 1.
         b2L = self.b2.value / (A**2 * A_AP**0.5) - 8. / 21. * b1L  # b2 Eulerian, as FOLPS' physical bases
         bsL = self.bs.value / (A**2 * A_AP**0.5)
-        b3L = self.b3.value / (A**4 * A_AP)
+        b3L = _lagrangian_cubic_bias(self.b3.value, b1L, bsL, A=A, A_AP=A_AP, b3_basis=self._b3_basis)
         b1E = 1. + b1L
         monomials = [1., b1L, b1L**2, b2L, b1L * b2L, b2L**2, bsL, b1L * bsL, b2L * bsL, bsL**2, b3L, b1L * b3L]
         if len(monomials) != len(basis.columns) or (self._magnification and len(basis.magnification_columns) != 5):

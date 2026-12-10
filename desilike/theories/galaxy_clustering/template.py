@@ -57,11 +57,9 @@ import jax
 import jax.numpy as jnp
 
 from ...base import Calculator
-from ...emulators.api import CalculatorEmulator, DERIVED
 from ...parameter import Parameter, VariableCollection
 from ..primordial_cosmology import CosmoprimoCosmology, _get_fiducial
-# the analytic w0waCDM scalars ScalingScalars divides out; imported here as well because
-# callers have always read them off this module
+# the analytic w0waCDM scalars; imported here as well because callers have always read them off this module
 from cosmoprimo.emulators.analytic import fourier_analytic_scales  # noqa: F401
 from ._multitracer import propose_params_multitracer, assign_params
 
@@ -109,10 +107,9 @@ class Spectrum2Template(Calculator):
         ``quantities='scaling'`` asks instead how the background scalars are to be obtained at
         deploy time.  ``None`` then reads "my scalars are closed-form in my own parameters, so
         run me": an exact-scaling emulator compiles a graph over the template and evaluates it,
-        which is exact and costs nothing.  A template whose scalars need a Boltzmann call --
-        :class:`DirectSpectrum2Template` -- names an emulator class instead, since evaluating it
-        per prediction is the very cost the pt emulator exists to remove.  Whatever it names must
-        offer ``from_template(template, space)``.
+        which is exact and costs nothing.  A template whose scalars need the cosmology --
+        :class:`DirectSpectrum2Template` -- names the calculator carrying them instead
+        (:class:`ScalingScalars`), which must offer ``calculator_from_template(template, cosmo=None)``.
         """
         if quantities == 'scaling':
             return None
@@ -743,15 +740,15 @@ class DirectSpectrum2Template(Spectrum2Template):
 
     @classmethod
     def get_emulator_cls(cls, quantities=None):
-        """The scalars here need a Boltzmann call, so they are emulated rather than run.
+        """The scalars here need the cosmology, so they are carried by :class:`ScalingScalars`, which adds the fixed-Mpc amplitude
+        ``sigma_mpc`` and ``h`` the h preconditioning needs.
 
-        Left to a live template every prediction would pay for that call -- the very cost the pt
-        emulator exists to remove.  :class:`ScalingScalarsEmulator`
-        fits the corrections to an analytic w0waCDM core, so the expansion never sees the part
-        that is hard, and it is seven scalars against the pt's tables, so it is cheap.
+        Left on an exact cosmology every prediction would pay for a Boltzmann call -- the very cost the pt emulator exists to remove: a
+        routed emulator reads them off the pipeline's emulated cosmology, or off the cosmology emulator it embeds (see
+        :meth:`~desilike.theories.galaxy_clustering.full_shape._ScaledEmulator.train`).
         """
         if quantities == 'scaling':
-            return ScalingScalarsEmulator
+            return ScalingScalars
         return super().get_emulator_cls()
 
     def get_scaling_params(self):
@@ -1678,47 +1675,27 @@ class ShapeFitTheory(BAOTheory):
 
 
 
-# ── exact-scaling scalar provider ─────────────────────────────────────────────
-# Analytic w0waCDM background + growth core: pure JAX (differentiable both modes,
-# vmappable, no training ranges), closed-form E(z), fixed-node quadrature for the comoving
-# distance, fixed-step RK4 scan for the scale-independent growth ODE.  Deliberately minimal
-# physics (flat, matter + w0wa fluid, no radiation): ScalingScalars below divides these out
-# of the engine's scalars and only the smooth residual correction is ever emulated -- the
-# core just has to carry the exponential-in-wa nonlinearity that defeats polynomials
-# (measured: corrections <= 3e-3 over w0 + wa < -0.25 with order-2 residuals <= 1e-3,
-# claude_taylor_w0wa/check_scalar_corrections.py).
+# ── run-time scalar provider ──────────────────────────────────────────────────
 
 class ScalingScalars(Calculator):
     r"""
     Run-time scalar provider for the exact-scaling emulator protocol: cosmology in,
-    (qpar, qper, f, sigma8) out -- the quantities the emulated classes in
-    :mod:`~desilike.theories.galaxy_clustering.full_shape` consume.  Reached through
-    ``DirectSpectrum2Template.get_emulator_cls(quantities='scaling')``, which names
-    :class:`ScalingScalarsEmulator`; that class builds this
-    calculator itself (``calculator_from_template``), so nothing outside has to know it exists.
-    Only a direct template needs it -- every other template computes its scalars in closed form
-    and is simply run.
+    (qpar, qper, f, sigma8, fsigma8, sigma_mpc, h) out -- the quantities the emulated classes in
+    :mod:`~desilike.theories.galaxy_clustering.full_shape` consume.  Named by
+    ``DirectSpectrum2Template.get_emulator_cls(quantities='scaling')``: only a direct template needs it, every other template computes
+    its scalars in closed form and is simply run.
 
-    Model-agnostic by construction: each engine scalar is written as
-    ``analytic_w0waCDM x correction``, where the analytic core above carries the
-    exponential-in-wa nonlinearity exactly (plus the ``exp(dlogA / 2)`` amplitude factor)
-    and the *correction* -- smooth and ~1 by construction, carrying all remaining model
-    content (radiation, scale-dependent growth, engine details, non-w0waCDM physics) -- is
-    what a :class:`~desilike.emulators.Emulator` expands, in every varied
-    parameter, at low order.  Fitted and deployed with the same engine, so method offsets
-    cancel in the anchored ratios.
-
-    Once emulated (``get_emulator_cls()``), the deployed provider is fully self-contained:
-    parameter values in, scalars out, no cosmology node at run time.
+    Computed from its cosmology, nothing fitted: a deployed routed emulator reads it off the pipeline's own cosmology (an emulated one,
+    shared by every tracer), or off the cosmology emulator it embeds (see :meth:`~desilike.theories.galaxy_clustering.full_shape._ScaledEmulator.train`).
 
     Parameters
     ----------
     z : float
         Effective redshift.
     fiducial : str, tuple, dict, or cosmoprimo.Cosmology, default='DESI'
-        Fiducial cosmology anchoring the (qpar, qper) ratios and the analytic core.
+        Fiducial cosmology anchoring the (qpar, qper) ratios and ``sigma8_fid``.
     cosmo : CosmoprimoCosmology, optional
-        Cosmology dependency (fit time only); a fresh one is created by default.
+        Cosmology dependency; a fresh one is created by default.
     engine : str, default='class'
         Engine for the internally-created cosmology (ignored when *cosmo* is given).
     """
@@ -1727,22 +1704,20 @@ class ScalingScalars(Calculator):
         if cosmo is None:
             cosmo = CosmoprimoCosmology(engine=engine, fiducial=fiducial)
         self.cosmo = cosmo
-        # The analytic core reads these parameter values directly, so share the cosmology's
-        # Parameter objects with this node: the compiled graph then threads the current
-        # (traced) values here too.  Reading another node's params through .value is stale
-        # under the jitted stencil path -- the fit would bake the expansion center into the
-        # analytic factor and the corrections would silently absorb the full engine ratios.
-        self.params = cosmo.params
-
-    #: What the analytic core moves: the fiducial is cloned with these, in canonical spellings,
-    #: and everything else stays at its fiducial value.  An emulated provider has to rebuild the
-    #: core the same way, so it reads this rather than listing them again.
-    _ref_update_names = ('h', 'omega_b', 'omega_cdm', 'm_ncdm', 'w0_fld', 'wa_fld')
 
     # R nodes [Mpc/h] for the fixed-Mpc amplitude sigma_mpc = sigma_R(R = 8 h_fid / h):
     # a static requirement set (requirements cannot depend on run-time h), interpolated by
     # global Lagrange in ln R.  Covers h / h_fid in ~[0.8, 1.25].
     _sigma_r_nodes = tuple(8. * np.linspace(0.8, 1.25, 5))
+
+    @classmethod
+    def calculator_from_template(cls, template, cosmo=None):
+        """The provider of the scalars *template* implies, on *cosmo*: by default a CLONE of the template's own cosmology, not a fresh
+        one, so that the provider is parameterised the way the pipeline is (a pipeline varying ``H0`` and ``A_s`` would otherwise hand it
+        names its graph never exposed), and not the object itself, since one cosmology node shared by two separately compiled graphs is
+        its own bug. The pipeline's cosmology itself (:meth:`~desilike.theories.galaxy_clustering.full_shape._ScaledEmulator.to_calculator`)
+        is a node of the one graph."""
+        return cls(z=template.z, fiducial=template._fiducial, cosmo=template.cosmo.clone() if cosmo is None else cosmo)
 
     def __post_init__(self, z=1., fiducial='DESI', engine='class', cosmo=None):
         from cosmoprimo import constants
@@ -1756,268 +1731,38 @@ class ScalingScalars(Calculator):
         self._fiducial = _get_fiducial(fiducial)
         self._DH_fid = float(constants.c / 1e3 / (100. * self._fiducial.efunc(self.z)))
         self._DM_fid = float(self._fiducial.comoving_transverse_distance(self.z))
-        fourier = self._fiducial.get_fourier()
-        self._sigma8_fid = float(fourier.sigma8_z(self.z, of='delta_cb'))
-        self._f_fid = float(fourier.sigma8_z(self.z, of='theta_cb')) / self._sigma8_fid
+        self._sigma8_fid = float(self._fiducial.get_fourier().sigma8_z(self.z, of='delta_cb'))
         self._h_fid = float(self._fiducial.h)
-        self._logA_fid = float(np.log(1e10 * self._fiducial.A_s))
-        self._ref_fid = {name: float(value) for name, value
-                              in fourier_analytic_scales(self.z, self._fiducial.clone(engine='eisenstein_hu')).items()}
 
     def __call__(self):
         from cosmoprimo import constants
-        fourier = self.cosmo.get_fourier()
+        from cosmoprimo.emulators.tools.utils import lagrange_weights
+        fourier, background = self.cosmo.get_fourier(), self.cosmo.get_background()
         self.sigma8 = fourier.sigma8_z(of='delta_cb', z=self.z)
         self.fsigma8 = fourier.sigma8_z(of='theta_cb', z=self.z)
         self.f = self.f0 = self.fsigma8 / self.sigma8
-        DH = constants.c / 1e3 / (100. * self.cosmo.get_background().efunc(z=self.z))
-        DM = self.cosmo.get_background().comoving_transverse_distance(z=self.z)
-        self.qpar = DH / self._DH_fid
-        self.qper = DM / self._DM_fid
+        self.qpar = constants.c / 1e3 / (100. * background.efunc(z=self.z)) / self._DH_fid
+        self.qper = background.comoving_transverse_distance(z=self.z) / self._DM_fid
         self.sigma8_fid = jnp.asarray(self._sigma8_fid)
-        # `h` as an OUTPUT: the exact-scaling dilation is h / h_fid, and the emulator that
-        # needs it cannot read `h` out of the sampled parameters -- a pipeline may vary H0.
-        # Here it is resolved whatever the basis, and its emulated form is a function of
-        # whatever is actually sampled.
+        # `h` as an OUTPUT: the exact-scaling dilation is h / h_fid, and the emulator that needs it cannot read `h` out of the sampled
+        # parameters -- a pipeline may vary H0. Here it is resolved whatever the basis.
         self.h = self.cosmo['h']
-        # The corrections: engine / analytic, everything anchored at the fiducial.  Values
-        # through `self.cosmo[...]`, which resolves them whatever the cosmology is
-        # parameterised in -- reading this node's own params would find nothing for a pipeline
-        # sampling `A_s` rather than `logA`, or `Omega_m` rather than `omega_cdm`, and silently
-        # fall back to the fiducial, leaving the whole engine ratio in the correction.
-        logA = self.cosmo['logA']
-        # the fiducial updated with the current values, so neutrino content, N_ur and the rest
-        # of its configuration carry over and only the sampled parameters move
-        updates = {name: self.cosmo[name] for name in self._ref_update_names}
-        analytic = fourier_analytic_scales(
-            self.z, self._fiducial.clone(engine='eisenstein_hu', **updates))
-        fid = self._ref_fid
-        self.c_qpar = self.qpar / (analytic['invE'] / fid['invE'])
-        self.c_qper = self.qper / (analytic['DM'] / fid['DM'])
-        self.c_D = self.sigma8 / (self._sigma8_fid * (analytic['D'] / fid['D'])
-                                  * jnp.exp(0.5 * (logA - self._logA_fid)))
-        self.c_f = self.f / (self._f_fid * (analytic['f'] / fid['f']))
-        # Fixed-Mpc amplitude sigma_mpc = sigma_R(R = 8 h / h_fid [Mpc/h]): the amplitude
-        # anchor the exact-scaling h-routing needs (the sigma8 window moves with h and would
-        # double-count the dilation).  Engine values at the static R nodes, Lagrange in ln R;
-        # its correction is anchored to the same analytic denominator as c_D (the analytic
-        # growth ratio is window-free, i.e. already the fixed-Mpc prediction).
-        from cosmoprimo.emulators.tools.utils import lagrange_weights
-        sigma_r_values = jnp.ravel(self.cosmo.get_fourier().sigma_rz(of='delta_cb', z=self.z,
-                                                                     r=np.array(self._sigma_r_nodes)))
-        r_target = 8. * self.cosmo['h'] / self._h_fid
+        # Fixed-Mpc amplitude sigma_mpc = sigma_R(R = 8 h / h_fid [Mpc/h]): the amplitude anchor the exact-scaling h-routing needs (the
+        # sigma8 window moves with h and would double-count the dilation). sigma8 times the window-shift ratio, both from the same
+        # sigma_R values at the static R nodes (Lagrange in ln R): scheme-independent, and exactly sigma8 at h = h_fid.
+        sigma_r_values = jnp.ravel(fourier.sigma_rz(of='delta_cb', z=self.z, r=np.array(self._sigma_r_nodes)))
         log_nodes = jnp.log(jnp.asarray(self._sigma_r_nodes))
-        weights_target = lagrange_weights(log_nodes, jnp.log(r_target))
+        weights_target = lagrange_weights(log_nodes, jnp.log(8. * self.h / self._h_fid))
         weights_eight = lagrange_weights(log_nodes, jnp.log(8.))
-        # sigma8 x the window-shift ratio, both sides from the same engine sigma_R values:
-        # scheme-independent, and exactly sigma8 at h = h_fid.
         self.sigma_mpc = self.sigma8 * jnp.sum(weights_target * sigma_r_values) / jnp.sum(weights_eight * sigma_r_values)
-        self.c_DM = self.sigma_mpc / (self._sigma8_fid * (analytic['D'] / fid['D'])
-                                      * jnp.exp(0.5 * (logA - self._logA_fid)))
 
     def tree_flatten(self):
-        children = [self.c_qpar, self.c_qper, self.c_D, self.c_f, self.c_DM, self.sigma_mpc,
-                    self.qpar, self.qper, self.f, self.f0, self.sigma8, self.fsigma8,
-                    self.sigma8_fid, self.h]
+        children = [self.sigma_mpc, self.qpar, self.qper, self.f, self.f0, self.sigma8, self.fsigma8, self.sigma8_fid, self.h]
         return children, {'z': self.z}
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
-        (obj.c_qpar, obj.c_qper, obj.c_D, obj.c_f, obj.c_DM, obj.sigma_mpc,
-         obj.qpar, obj.qper, obj.f, obj.f0, obj.sigma8, obj.fsigma8, obj.sigma8_fid,
-         obj.h) = children
+        obj.sigma_mpc, obj.qpar, obj.qper, obj.f, obj.f0, obj.sigma8, obj.fsigma8, obj.sigma8_fid, obj.h = children
         obj.z = aux['z']
         return obj
-
-    @classmethod
-    def get_emulator_cls(cls):
-        """Only the corrections are interpolated; the analytic w0waCDM core runs exactly at
-        evaluation time, so the exponential-in-wa never enters the expansion."""
-        return ScalingScalarsEmulator
-
-
-class ScalingScalarsEmulator(CalculatorEmulator):
-    r"""The run-time scalar provider, with its analytic core evaluated exactly.
-
-    :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars` writes each background
-    scalar as ``analytic_w0waCDM x correction``. The analytic core carries the
-    exponential-in-wa non-linearity (and the ``exp(dlogA / 2)`` amplitude) exactly; only the
-    correction -- smooth and ~1 by construction, carrying radiation, scale-dependent growth and
-    engine details -- is interpolated. So the expansion never sees the part that is hard.
-
-    This is what makes the provider cheap enough to deploy under
-    :class:`FOLPSDEmulator`: without it, every prediction pays for a Boltzmann call.
-
-        scalars = Emulator(ScalingScalars(z=0.8), space).train(budget=2).to_calculator()
-        pt = Emulator(theory.pt, space, scalars=scalars).train(budget=3).to_calculator()
-    """
-    @classmethod
-    def calculator_from_template(cls, template):
-        """The calculator carrying the scalars a *template* implies.
-
-        ``DirectSpectrum2Template.get_emulator_cls(quantities='scaling')`` names this class, so
-        the template declares only *that* its scalars need emulating; which calculator carries
-        them is this class's own business.  The exact-scaling emulators call this both to build
-        the provider they train and to build the un-emulated one they check against.
-        """
-        # On a CLONE of the template's own cosmology, not a fresh one: the provider has to be
-        # parameterised the way the pipeline is, or a pipeline varying `H0` and `A_s` hands the
-        # provider names its graph never exposed.  A clone rather than the object itself --
-        # one cosmology node shared by two separately compiled graphs is its own bug.
-        return ScalingScalars(z=template.z, fiducial=template._fiducial,
-                              cosmo=template.cosmo.clone())
-
-    #: child order of ``ScalingScalars.tree_flatten``
-    _CORRECTIONS = ('c_qpar', 'c_qper', 'c_D', 'c_f', 'c_DM')
-
-    _DERIVEDS = ('sigma_mpc', 'qpar', 'qper', 'f', 'f0', 'sigma8', 'fsigma8', 'sigma8_fid',
-                 'h')
-
-    def select_params(self, names):
-        """Everything but ``(w0_fld, wa_fld)``: the analytic core carries those exactly.
-
-        :meth:`inverse_transform` rebuilds every scalar as ``correction x core``, and the core is
-        evaluated at the LIVE parameter values (the ``cosmo.clone(...)`` there), so their
-        dependence is exact whether or not the fitted correction ever saw them. Expanding them
-        as well spends nodes on something already exact -- measured on LRG3: with them in, a
-        7-parameter provider fitted sigma8 to 5.2e-4, against 4.9e-8 for the geometric scalars.
-
-        This is the hook's purpose exactly: what is left out costs no nodes and is handled by
-        the transform pair.
-        """
-        return [name for name in names if name not in ('w0_fld', 'wa_fld')]
-
-    def to_calculator(self, calculator=None, center=True):
-        """As the base, but a saved provider can say what it was built with.
-
-        The analytic core is evaluated on this emulator's own calculator, and a saved provider
-        carries none -- while its anchors say exactly what it was built with. Building it here
-        rather than letting the deployed object's constructor do it: the base never runs that
-        constructor. Without this the core would fall back to the ScalingScalars defaults, z = 1
-        and the DESI fiducial, and be quietly wrong rather than fail.
-        """
-        if calculator is None:
-            calculator = getattr(self, 'calculator', None)
-        if calculator is None:
-            from cosmoprimo import Cosmology
-
-            calculator = self._calculator_cls(z=self._anchors['z'],
-                                              fiducial=Cosmology.from_state(self._anchors['fiducial']))
-        deployed = super().to_calculator(calculator=calculator, center=center)
-        # The analytic core reads the fiducial constants `__post_init__` latches -- `_fiducial`,
-        # `_h_fid`, `_sigma8_fid`, `_DM_fid`, the sigma_R nodes -- and the base runs no
-        # constructor, so the deployed object has none of them. Run that setup on the source
-        # calculator and hand over whatever it produced that the deployed object is missing:
-        # one place, and no list of attribute names here to drift out of step with it.
-        args, kwargs = calculator._init
-        calculator.__post_init__(*args, **kwargs)
-        for name, value in calculator.__dict__.items():
-            if name.startswith('_') and not hasattr(deployed, name):
-                setattr(deployed, name, value)
-        return deployed
-
-    def __init__(self, calculator, space, **options):
-        """As the base, plus the anchors the analytic core is written against.
-
-        They are set in ``__post_init__``, i.e. at build, so they exist once the base has
-        built the graph -- and reading them here rather than on the first ``compute`` means a
-        training restored entirely from a checkpoint has them too.
-        """
-        super().__init__(calculator, space, **options)
-        root = self.calculator
-        self._anchors = {'z': float(root.z),
-                         'ref_fid': {name: float(value)
-                                    for name, value in root._ref_fid.items()},
-                         # its own state, which carries the ENGINE as well as the parameters:
-                         # a fiducial rebuilt without one raises on the first `efunc`
-                         'fiducial': root._fiducial.__getstate__(),
-                         'sigma8_fid': float(root._sigma8_fid),
-                         'f_fid': float(root._f_fid), 'logA_fid': float(root._logA_fid),
-                         # by basename, what cosmoprimo takes: the pipeline's names may carry a namespace
-                         'defaults': {param.basename: float(np.sum(np.atleast_1d(param.value)))
-                                      for param in root.cosmo.params}}
-        self.set_ref_fiducial()
-
-    def set_ref_fiducial(self):
-        """Rebuild ``self._ref_fiducial`` from the anchors, once.
-
-        Not per prediction: `inverse_transform` runs at every evaluation, and this is the
-        cosmology its analytic core is anchored on.
-
-        ``ref_fid`` travels in the anchors and is used as stored: the corrections are ratios
-        against it, so numerator and denominator must come from the same
-        :func:`fourier_analytic_scales`.  An emulator trained before a change to that
-        function must be retrained, not redeployed.
-        """
-        from cosmoprimo import Cosmology
-
-        self._ref_fiducial = Cosmology.from_state(self._anchors['fiducial'])
-
-    def transform(self, values, params):
-        """Keep the corrections; everything else is rebuilt from them and the analytic core."""
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
-        # the corrections are the leading children; everything after them is rebuilt at prediction
-        for name in self.children_leafnames[:len(self._CORRECTIONS)]:
-            out[name] = values[name]
-        return out
-
-    def inverse_transform(self, values, params):
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
-        anchors = self._anchors
-        names = self.children_leafnames
-        corrections = [values[name] for name in names[:len(self._CORRECTIONS)]]
-        c_qpar, c_qper, c_D, c_f, c_DM = corrections
-        out.update(zip(names, corrections))
-
-        # The analytic core wants CANONICAL values, and a pipeline may vary `H0` or `A_s`.
-        # Reading them by name cannot work -- H0 is 100 h -- so the cosmology converts: clone the
-        # fiducial with whatever this pipeline calls its parameters, then read the canonical
-        # names off it.  Traceable, so a jitted prediction is fine.  `params` are converted to
-        # basenames once, as the routed section emulators do.
-        given = {self.graph_params[name].basename if name in self.graph_params else name: value
-                 for name, value in params.items()}
-        supplied = {name: given.get(name, value) for name, value in anchors['defaults'].items()}
-        # The eager-raise / traced-NaN contract, the same one `CosmoprimoCosmology` honours.
-        # This call is not a desilike node -- it goes to cosmoprimo directly -- so it gets the
-        # enclosing graph's trace status from `_is_tracing`, set on every node by `base.py` and
-        # handed to this emulator by the calculator `to_calculator` deploys.
-        #
-        # EAGER: leave the input alone and let cosmoprimo raise its own message
-        # ("w(a -> 0) = w0_fld + wa_fld > 1 / 3, violates radiation domination"), which is far
-        # more useful than a silent NaN.
-        # TRACED: cosmoprimo cannot honour the contract itself here (it sees concrete values
-        # inside a pure_callback, never a Tracer), and that raise aborts the callback for the
-        # WHOLE batch -- measured, one forbidden point NaN'd all 26 points of a vmapped batch.
-        # So keep the input physical and mask the output: per-point NaN, batch intact.
-        cosmo = self._ref_fiducial.clone(engine='eisenstein_hu', **supplied)
-        # only the six the baseline moves; everything else stays at the fiducial, which is the
-        # recipe `ScalingScalars.__call__` fitted the corrections against
-        updates = {name: cosmo[name] for name in ScalingScalars._ref_update_names}
-        analytic = fourier_analytic_scales(
-            anchors['z'], self._ref_fiducial.clone(engine='eisenstein_hu', **updates))
-        fid = anchors['ref_fid']
-        growth = c_D * anchors['sigma8_fid'] * (analytic['D'] / fid['D']) \
-            * jnp.exp(0.5 * (cosmo['logA'] - anchors['logA_fid']))
-        rebuilt = {'sigma_mpc': c_DM * anchors['sigma8_fid'] * (analytic['D'] / fid['D'])
-                   * jnp.exp(0.5 * (cosmo['logA'] - anchors['logA_fid'])),
-                   'qpar': c_qpar * analytic['invE'] / fid['invE'],
-                   'qper': c_qper * analytic['DM'] / fid['DM'],
-                   'sigma8': growth}
-        rebuilt['f'] = rebuilt['f0'] = c_f * anchors['f_fid'] * analytic['f'] / fid['f']
-        rebuilt['fsigma8'] = rebuilt['f'] * rebuilt['sigma8']
-        rebuilt['sigma8_fid'] = jnp.asarray(anchors['sigma8_fid'])
-        rebuilt['h'] = cosmo['h']
-        for offset, name in enumerate(self._DERIVEDS):
-            out[names[len(self._CORRECTIONS) + offset]] = rebuilt[name]
-        return out
-
-    def __getstate__(self):
-        state = super().__getstate__()
-        state['anchors'] = self._anchors
-        return state
-
-    def __setstate__(self, state):
-        super().__setstate__(state)
-        self._anchors = state['anchors']
-        self.set_ref_fiducial()

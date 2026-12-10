@@ -165,10 +165,11 @@ class CalculatorEmulator(_Emulator):
     flattened state can stand in for it. That is what makes the result a drop-in for
     ``replace(likelihood, pt, emulated_pt)``.
     """
+    #: Whether the training graph (:meth:`training_graph`) is jitted, in :meth:`compute` and in a joint training.
+    _jit_training_graph = True
+
     def __init__(self, calculator, space, **options):
         from desilike.base import build
-
-        import jax.numpy as jnp
 
         # A copy of the calculator, not the calculator itself. Tracing it below is a build, and
         # a build configures every node it traverses in place -- so building the user's own tree
@@ -176,6 +177,9 @@ class CalculatorEmulator(_Emulator):
         # stale. Measured: `graph = build(theory); Emulator(theory)` left `graph` stale before a
         # single node had been trained. The copy shares the Parameters passed in and unifies the
         # rest by name at build, so what is emulated is the same function over the same names.
+        # The calculator given is kept too (never built here), for a joint training: copied together with the others', the
+        # calculators they share (their cosmology) stay one node of the joint graph (see `_joint_target`).
+        self._source = calculator
         calculator = copy(calculator)
         self.calculator = calculator
         # built on first use in `compute`, and kept: tracing a FOLPS-sized graph is not free
@@ -183,16 +187,12 @@ class CalculatorEmulator(_Emulator):
         # The class outlives the instance: a Calculator is not state, but `to_calculator` only
         # ever needed the class, and that is a name a file can carry.
         self._calculator_cls = type(calculator)
-        # Flatten the children through the pytree, not one level: a calculator may return a
-        # dict child -- CosmoprimoCosmology's first child is its parameter dict -- and
-        # `jnp.asarray` on that is `dtype object is not a valid JAX array type`.
         import jax
 
-        def output(calculator=calculator):
-            leaves = jax.tree_util.tree_leaves(calculator.tree_flatten()[0])
-            return tuple(jnp.asarray(leaf) for leaf in leaves)
-
-        self.graph = build(calculator, output=output)
+        # the calculator's own graph, returning its flattened state: CalculatorEmulator's training graph, whatever a subclass
+        # evaluates at its training nodes
+        root, output = CalculatorEmulator.training_graph(self, calculator)
+        self.graph = build(root, output=output)
         # `build` runs every node's `__call__` to trace the graph, so the calculator carries real
         # state right here.  Everything reconstruction needs is therefore known at construction --
         # no "has it run yet" flag, and no recovery pass for a training restored entirely from a
@@ -215,6 +215,11 @@ class CalculatorEmulator(_Emulator):
         # (zero inside, a distance outside), they gate the training nodes instead (see `compute`),
         # and a deployed emulator reports constraints of its own (its trained box).
         self.derived_names = [param.name for param in self.graph.params if param.derived and not isinstance(param, Constraint)]
+        # Those the emulated calculator computes itself (an emulated cosmology's sigma8_m), as opposed to those of a calculator it
+        # depends on (the cosmology under an emulated pt): the deployed object writes the former always, the latter only when their
+        # owner is not evaluated in the pipeline (see `CompiledGraph`).
+        self.own_derived_names = [param.name for param in get_params(calculator, level=0)
+                                  if param.derived and not isinstance(param, Constraint) and param.name in self.derived_names]
         super().__init__(self.compute, space, **options)
         # Every Parameter the pipeline exposes, kept once.  The emulated calculator has to HOLD
         # the ones it is emulated over, so that `_trace_graph` rediscovers them after the template
@@ -255,6 +260,42 @@ class CalculatorEmulator(_Emulator):
         """``{parameter: [low, high]}`` of the trained box (expansion variable), for naming its constraint."""
         return {name: [float(value) for value in self.training.limits[name]] for name in self.params}
 
+    def training_graph(self, calculator):
+        """``(root, output)``: what is evaluated at a training node, on *calculator* -- a copy of the emulated calculator (alone, or in
+        a joint training with the others', see :meth:`_joint_target`) -- built as ``build(root, output=output)``.
+        The calculator's flattened state by default."""
+        import jax
+        import jax.numpy as jnp
+
+        # Flatten the children through the pytree, not one level: a calculator may return a
+        # dict child -- CosmoprimoCosmology's first child is its parameter dict -- and
+        # `jnp.asarray` on that is `dtype object is not a valid JAX array type`.
+        def output(calculator=calculator):
+            leaves = jax.tree_util.tree_leaves(calculator.tree_flatten()[0])
+            return tuple(jnp.asarray(leaf) for leaf in leaves)
+
+        return calculator, output
+
+    def training_values(self, outputs, derived, params):
+        """The values to fit at a training node, from the training graph's *outputs* and *derived* parameters there (see
+        :meth:`training_graph`) and the node's *params*: by default each leaf of the calculator's state under its name, and the
+        derived parameters."""
+        # keyed by the leaf's own PATH ('1.tt'), not by position: an index silently points at a
+        # different quantity the moment a requirement is added, and a dump of the file is then
+        # unreadable besides
+        values = {name: np.asarray(child)
+                  for name, child in zip(self.children_leafnames, outputs)}
+        values.update({f'{DERIVED}{name}': np.asarray(derived[name])
+                       for name in self.derived_names})
+        # A node where one of the calculator's constraints is violated (outside an emulated
+        # dependency's training box, say) is computed at clipped inputs and comes back finite
+        # but meaningless. Train on it and the fit silently learns the clipped values: return it
+        # non-finite instead, so the training refuses it (NodeEvaluationError) or drops it,
+        # as it did when the dependencies masked to NaN themselves.
+        if any(np.any(np.asarray(derived[name]) > 0.) for name in derived if name in self._constraint_names):
+            values = {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in values.items()}
+        return values
+
     def compute(self, params):
         # The graph itself rejects a name the calculator does not expose (a typo would otherwise
         # train a perfectly good emulator of the wrong function).
@@ -274,21 +315,42 @@ class CalculatorEmulator(_Emulator):
 
             self._graph_jitted = jax.jit(lambda p: self.graph(p, return_derived=True))
         children, derived = self._graph_jitted(params)
-        # keyed by the leaf's own PATH ('1.tt'), not by position: an index silently points at a
-        # different quantity the moment a requirement is added, and a dump of the file is then
-        # unreadable besides
-        values = {name: np.asarray(child)
-                  for name, child in zip(self.children_leafnames, children)}
-        values.update({f'{DERIVED}{name}': np.asarray(derived[name])
-                       for name in self.derived_names})
-        # A node where one of the calculator's constraints is violated (outside an emulated
-        # dependency's training box, say) is computed at clipped inputs and comes back finite
-        # but meaningless. Train on it and the fit silently learns the clipped values: return it
-        # non-finite instead, so the training refuses it (NodeEvaluationError) or drops it,
-        # as it did when the dependencies masked to NaN themselves.
-        if any(np.any(np.asarray(derived[name]) > 0.) for name in derived if name in self._constraint_names):
-            values = {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in values.items()}
-        return values
+        return self.training_values(children, derived, params)
+
+    @classmethod
+    def _joint_target(cls, emulators):
+        """The target of a joint training (:meth:`~cosmoprimo.emulators.tools.Emulator.train` on a list): one graph over the emulators'
+        training graphs (:meth:`training_graph`), on a joint copy of the calculators they were built from, so that a calculator those
+        share (their cosmology, its Boltzmann call) is one node, run once per training node. Each emulator's values come from its
+        :meth:`training_values`, named ``'{index}:{name}'``."""
+        from desilike.base import build
+
+        calculators = copy([emulator._source for emulator in emulators])
+        graphs = [emulator.training_graph(calculator) for emulator, calculator in zip(emulators, calculators)]
+        graph = build([root for root, _ in graphs], output=lambda: tuple(output() for _, output in graphs))
+        # the graph's own inputs only: a parameter an emulator consumes in `training_values` and its graph never sees (the RSD
+        # table's f) is left out, as that emulator's `compute` leaves it out of its own graph
+        graph_names = set(graph.params.names())
+        if cls._jit_training_graph:
+            import jax
+
+            run = jax.jit(lambda params: graph(params, return_derived=True))
+        else:
+            def run(params):
+                return graph(params, return_derived=True)
+
+        def target(params):
+            # the calculator's parameters, from the node's training ones: one set for all, which the emulators must agree on
+            user_params = [dict(emulator.from_training(params)) for emulator in emulators]
+            for index, other in enumerate(user_params[1:], start=1):
+                if other.keys() != user_params[0].keys() or any(not np.array_equal(other[name], user_params[0][name]) for name in other):
+                    raise ValueError(f'jointly trained emulators map the training node {dict(params)} to different parameters: #0 to '
+                                     f'{user_params[0]}, #{index} to {other}')
+            outputs, derived = run({name: value for name, value in user_params[0].items() if name in graph_names})
+            return {f'{index}:{name}': value for index, (emulator, emulator_outputs) in enumerate(zip(emulators, outputs))
+                    for name, value in emulator.training_values(emulator_outputs, derived, user_params[0]).items()}
+
+        return target
 
     @property
     def _constraint_names(self):
@@ -298,6 +360,7 @@ class CalculatorEmulator(_Emulator):
     def __getstate__(self):
         state = super().__getstate__()
         state['derived_names'] = list(self.derived_names)
+        state['own_derived_names'] = list(self.own_derived_names)
         # the pytree aux: `to_calculator` rebuilds the state from it, and a routed subclass reads
         # its table layout out of it at every prediction -- so it has to survive the round trip
         state['aux'] = self.aux
@@ -336,6 +399,12 @@ class CalculatorEmulator(_Emulator):
         self.children_treedef = pickle.loads(blob.tobytes()) if blob.size else None
         self.children_leafnames = list(state.get('children_leafnames', []))
         self._calculator_cls = _import(state['calculator_cls'])
+        if 'own_derived_names' in state:
+            self.own_derived_names = list(state['own_derived_names'])
+        else:
+            # Files written before ownership was recorded: a cosmology owns its derived parameters, any other calculator owns none.
+            from desilike.theories.primordial_cosmology import PrimordialCosmology
+            self.own_derived_names = list(self.derived_names) if issubclass(self._calculator_cls, PrimordialCosmology) else []
         self.graph_params = VariableCollection.__new__(VariableCollection)
         self.graph_params.__setstate__(state['graph_params'])
         # no Calculator in a saved emulator, and none is needed: `to_calculator` works from the
@@ -350,6 +419,24 @@ class CalculatorEmulator(_Emulator):
         its own ``to_calculator``.
         """
         return {}
+
+    def deployment_dependencies(self, calculator=None):
+        """Calculators the deployed object depends on, as ``{attribute name: calculator}``; none by default.
+
+        They are attributes of the deployed object, so the pipeline evaluates them before it, and at each call the deployed object hands
+        them to this emulator as ``self._dependencies`` for the duration of the prediction (``None`` otherwise, e.g. at a training node).
+        A routed emulator reads its run-time scalars there, off a calculator of the pipeline's own cosmology. *calculator* is the one
+        deployed from (see :meth:`to_calculator`), ``None`` if there is none.
+        """
+        return {}
+
+    def supplied_derived_names(self):
+        """The derived parameters whose prediction is valid, all of them by default.
+
+        A routed emulator takes parameters off its grid, so a derived output it interpolates is frozen along them: it supplies only
+        those its run-time provider computes over the full space.
+        """
+        return list(self.derived_names)
 
     def to_calculator(self, calculator=None, center=True):
         """An instance of the original calculator's class, whose state is predicted, not computed.
@@ -401,8 +488,11 @@ class CalculatorEmulator(_Emulator):
         children_leafnames = list(self.children_leafnames)
         children_treedef = self.children_treedef
         nodes = {name: self.graph_params[name] for name in self.space.params}
-        derived_nodes = {name: self.graph_params[name] for name in self.derived_names
-                         if name in self.graph_params}
+        supplied = self.supplied_derived_names()
+        derived_nodes = {name: self.graph_params[name] for name in self.own_derived_names
+                         if name in supplied and name in self.graph_params}
+        upstream_derived_nodes = {name: self.graph_params[name] for name in supplied
+                                  if name not in self.own_derived_names and name in self.graph_params}
         # The emulator's constraints (cosmoprimo's `constraints()`: the trained box, the node cloud,
         # any declarative ones), one Constraint node each, in a namespace named after the class and
         # the box -- so two emulators of the same calculator over the same box, which report the
@@ -412,6 +502,7 @@ class CalculatorEmulator(_Emulator):
         box = json.dumps({'class': root_cls.__name__, 'limits': self.range_limits()}, sort_keys=True)
         constraint_namespace = f'emulator_{root_cls.__name__}_{hashlib.md5(box.encode()).hexdigest()[:8]}'
         constraint_specs = self.constraint_specs()
+        dependencies = self.deployment_dependencies(calculator if calculator is not None else getattr(self, 'calculator', None))
 
         def make_init():
 
@@ -426,6 +517,10 @@ class CalculatorEmulator(_Emulator):
                 # which `tree_unflatten` rebuilds from the aux and one prediction, and its
                 # parameters, which the emulator holds.
                 self.emulator_derived = dict(derived_nodes)
+                # The derived parameters of the calculators this one depends on (the cosmology under a pt), written only when
+                # `CompiledGraph` finds their owner absent from the pipeline: it lists the others in `_derived_skip`.
+                self.emulator_upstream_derived = dict(upstream_derived_nodes)
+                self._derived_skip = frozenset()
                 # Hold the parameter nodes as an attribute of this object. `_trace_graph`
                 # discovers Nodes nested in dicts, so the compiled graph threads values into
                 # whatever copy of the calculator it evaluates -- and it is that copy's nodes
@@ -434,6 +529,8 @@ class CalculatorEmulator(_Emulator):
                 # construction default: measured, an emulated pt then returned the fiducial
                 # spectrum for every parameter it was asked about.
                 self.emulator_params = dict(nodes)
+                # the calculators the prediction reads (see `deployment_dependencies`), evaluated by the pipeline before this one
+                self.emulator_dependencies = dict(dependencies)
                 # distances outside the emulator's constraints, read by the Posterior (hard or soft walls)
                 self.emulator_constraints = {name: Constraint(name, namespace=constraint_namespace, scale=scale,
                                                               description=f'{root_cls.__name__} emulator: {name}')
@@ -467,12 +564,17 @@ class CalculatorEmulator(_Emulator):
                 # cosmological parameters live on a sub-calculator (the template), not as
                 # attributes of the theory, so an attribute lookup finds nothing.
                 values = {name: node.value for name, node in self.emulator_params.items()}
-                if constraint_specs:
-                    predicted, violations = emulator.predict_in_box(**values)
-                    for name, value in violations.items():
-                        self.emulator_constraints[name].value = value
-                else:
-                    predicted = predict(**values)
+                # this copy's dependencies, as for the parameters: those of the compiled graph, which carry the current values
+                emulator._dependencies = self.emulator_dependencies
+                try:
+                    if constraint_specs:
+                        predicted, violations = emulator.predict_in_box(**values)
+                        for name, value in violations.items():
+                            self.emulator_constraints[name].value = value
+                    else:
+                        predicted = predict(**values)
+                finally:
+                    emulator._dependencies = None
                 # count the children rather than subtracting the derived: the two need not be
                 # in step if a derived name is not a graph parameter
                 leaves = [predicted[name] for name in children_leafnames]
@@ -483,6 +585,9 @@ class CalculatorEmulator(_Emulator):
                 # in place, so the pipeline's existing reference to the node stays valid
                 for name, node in self.emulator_derived.items():
                     node.value = predicted[f'{DERIVED}{name}']
+                for name, node in self.emulator_upstream_derived.items():
+                    if name not in self._derived_skip:
+                        node.value = predicted[f'{DERIVED}{name}']
                 return self
 
             return __call__

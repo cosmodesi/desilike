@@ -90,6 +90,17 @@ def _npy_auto_format_specifier(dtype):
     raise TypeError(f'Unsupported dtype: {dtype}')
 
 
+def _escape_key(key):
+    """A dict key as a file path component: '/' (which HDF5 and the file system read as nesting, e.g. in a parameter named after a C3
+    product, 'LRG1/p3d.flatdata') escaped as '%2F', '%' as '%25'."""
+    return key.replace('%', '%25').replace('/', '%2F')
+
+
+def _unescape_key(key):
+    """Inverse of :func:`_escape_key`."""
+    return key.replace('%2F', '/').replace('%25', '%')
+
+
 def _h5py_recursively_write_dict(h5file, path, dic, with_attrs=True):
     """Save a nested dict of arrays to an HDF5 file."""
     import h5py
@@ -97,7 +108,7 @@ def _h5py_recursively_write_dict(h5file, path, dic, with_attrs=True):
         if with_attrs and key == 'attrs':
             h5file[path].attrs.update(item)
             continue
-        path_key = f'{path}/{key}'.rstrip('/')
+        path_key = f'{path}/{_escape_key(key)}'.rstrip('/')
         if isinstance(item, dict):
             h5file.create_group(path_key, track_order=True)
             _h5py_recursively_write_dict(h5file, path_key, item, with_attrs=with_attrs)
@@ -118,8 +129,9 @@ def _h5py_recursively_read_dict(h5file, path='/'):
     """Load a nested dict of arrays from an HDF5 file."""
     import h5py
     dic = {}
-    for key, item in h5file[path].items():
-        path_key = f'{path}/{key}'.rstrip('/')
+    for stored_key, item in h5file[path].items():
+        path_key = f'{path}/{stored_key}'.rstrip('/')
+        key = _unescape_key(stored_key)
         if isinstance(item, h5py.Group):
             dic[key] = _h5py_recursively_read_dict(h5file, path_key)
         elif isinstance(item, h5py.Dataset):
@@ -137,7 +149,7 @@ def _txt_recursively_write_dict(path, dic, with_attrs=True):
     """Save a nested dict of arrays to a directory tree of text files."""
     os.makedirs(path, exist_ok=True)
     for key, item in dic.items():
-        path_key = os.path.join(path, key)
+        path_key = os.path.join(path, _escape_key(key))
         if with_attrs and key == 'attrs':
             with open(path_key + '.json', 'w') as fh:
                 json.dump(item, fh, cls=NumpyEncoder)
@@ -161,7 +173,7 @@ def _txt_recursively_read_dict(path):
     for key in os.listdir(path):
         path_key = os.path.join(path, key)
         if os.path.isdir(path_key):
-            dic[key] = _txt_recursively_read_dict(path_key)
+            dic[_unescape_key(key)] = _txt_recursively_read_dict(path_key)
         elif os.path.isfile(path_key):
             if path_key.endswith('.json'):
                 with open(path_key) as fh:
@@ -172,7 +184,7 @@ def _txt_recursively_read_dict(path):
                 shape = tuple(int(s) for s in
                               fh.readline().rstrip('\r\n').replace(' ', '').replace('#shape=', '')[1:-1].split(',')
                               if s)
-                stem = key.removesuffix('.txt')
+                stem = _unescape_key(key.removesuffix('.txt'))
                 if dtype.kind == 'U':
                     rows = [line.rstrip('\r\n') for line in fh]
                     dic[stem] = np.array(rows, dtype=dtype)

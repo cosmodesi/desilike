@@ -999,7 +999,7 @@ def _velocileptors_pt(name, options):
 class LPTVelocileptorsPTSpectrum2Poles(Calculator):
     r"""
     Velocileptors LPT matter power spectrum multipoles, in two stages (velocileptors' refactor-jax ``velocileptors.LPT.lpt_rsd_jax``):
-    ``table`` holds the q-space functions of the linear power (stage 1, numpy: QFuncFFT), independent of f and AP and homogeneous in the
+    ``table`` holds the q-space functions of the linear power (stage 1, JAX: velocileptors.Utils.qfuncfft_jax), independent of f and AP and homogeneous in the
     amplitude (``lpt_rsd_jax.QFUNC_DEGREES``); :meth:`bias_table` runs the RSD integrals (resummed exponential, G series, FFTLog), AP and
     the multipoles in JAX on them (stage 2), equal to ``velocileptors.LPT.lpt_rsd_fftw.LPT_RSD.make_pltable`` to 5e-12.
     Exposes ``f``, ``qpar``, ``qper``, ``sigma8``, ``fsigma8``, ``sigma8_fid``. Emulated by :class:`LPTEmulator`.
@@ -1016,8 +1016,8 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         Velocileptors options: ``use_Pzel``, ``kIR``, ``cutoff``, ``extrap_min``, ``extrap_max``, ``N``, ``jn``.
     """
 
-    _is_external = True
-    # what the state is, for emulator caches keyed on options
+    # JAX-native since velocileptors' stage 1 is (qfuncfft_jax, 2026-12-05): jitted with the pipeline, differentiated analytically
+    # what the state is, for emulator caches keyed on options (the JAX q-functions are the numpy ones' to rounding: same tag)
     _emulator_cache_tag = 'lpt-qfuncs-v3'
     # N = 800 over 1e-2 < q < 1e4 Mpc/h (was 4000 over 1e-3 - 1e5): stage 2 x5 faster (FFTs of 2048), P0, P2 within 5e-4 of N = 4000,
     # the floor being the k interpolation of :meth:`bias_table`
@@ -1044,13 +1044,13 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         self._options = tuple(sorted((name, kwargs.get(name, value)) for name, value in self._lpt_defaults.items()))
 
     def __call__(self):
-        self.table = _velocileptors_pt('LPT_RSD', self._options).qfuncs(np.asarray(self.template.k), np.asarray(self.template.pk_dd))
-        self.f = float(self.template.f)
-        self.qpar = float(self.template.qpar)
-        self.qper = float(self.template.qper)
-        self.sigma8 = float(self.template.sigma8)
-        self.fsigma8 = float(self.template.fsigma8)
-        self.sigma8_fid = float(self.template.sigma8_fid)
+        self.table = _velocileptors_pt('LPT_RSD', self._options).qfuncs(np.asarray(self.template.k), jnp.asarray(self.template.pk_dd))
+        self.f = jnp.asarray(self.template.f)
+        self.qpar = jnp.asarray(self.template.qpar)
+        self.qper = jnp.asarray(self.template.qper)
+        self.sigma8 = jnp.asarray(self.template.sigma8)
+        self.fsigma8 = jnp.asarray(self.template.fsigma8)
+        self.sigma8_fid = jnp.asarray(self.template.sigma8_fid)
 
     def bias_table(self, k=None):
         """The ``(len(ells), len(k), 19)`` multipoles of the 19 bias-term columns at ``k`` (default: ``self.k``): stage 2 in JAX on the
@@ -6317,29 +6317,32 @@ class _ScaledEmulator(CalculatorEmulator):
 
         - closed-form scalars (ShapeFit, BAO, fixed): the template itself, run exactly. Nothing
           is fitted and nothing is approximated.
-        - scalars needing a Boltzmann call (direct): a
-          :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars`, which
-          :meth:`train` emulates -- it is seven scalars against the pt's tables, so it is cheap
-          to fit, and left un-emulated every prediction pays for that call, which is the cost
-          the pt emulator exists to remove.
+        - scalars needing the cosmology (direct): a
+          :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars`, read at deployment off the pipeline's own cosmology
+          (``to_calculator(cosmology='pipeline')``: one cosmology, emulated, shared by every tracer), or off the cosmology emulator
+          :meth:`train` embeds (``cosmology='embedded'``) -- left on an exact cosmology every prediction would pay for a Boltzmann
+          call, which is the cost the pt emulator exists to remove.
 
     """
     #: Parameters kept on the grid but with an analytic baseline divided out first. Empty here:
     #: only the power-spectrum pt has one, and `compute` must stay usable by the others.
     precondition = ()
-    #: Default budget of the run-time scalar provider :meth:`train` fits (``scalars_budget``).
+    #: Default budget of the cosmology emulator :meth:`train` embeds (``scalars_budget``).
     _scalars_budget = 2
+    #: What the state of a routed emulator means, for a cache keyed on it: since 2026-12-05 the run-time scalars come from a cosmology
+    #: (the pipeline's, or an embedded emulator of it), and no longer from a fitted ScalingScalarsEmulator, which a file may still carry.
+    _emulator_cache_tag = 'scalars-from-cosmology-v1'
     def __init__(self, calculator, space, frozen=None, scalars=None, **options):
         template = calculator.template
         # The template is the only place that knows which parameters reach the tables through the
         # scalars alone: it is a statement about what its parameters do, not about emulation.
         self.frozen = tuple(frozen if frozen is not None else template.get_scaling_params())
-        # How the run-time scalars are obtained, which only the template can say: a class means
-        # they cost a Boltzmann call and are emulated; None means the template computes them in
-        # closed form, and is simply run.
-        self._emulator_cls_scalars = template.get_emulator_cls(quantities='scaling')
-        # What the caller supplied, kept so `train` knows not to build one of its own.
-        self.input_scalars, self._state_scalars = scalars, None
+        # How the run-time scalars are obtained, which only the template can say: a class is the calculator carrying them, on the
+        # cosmology; None means the template computes them in closed form, and is simply run.
+        self._scalars_cls = template.get_emulator_cls(quantities='scaling')
+        # What the caller supplied, kept so `train` knows not to build one of its own; the embedded cosmology emulator `train` builds
+        # (its state), with what rebuilds the provider on it; how the last deployment reads the scalars (see `to_calculator`).
+        self.input_scalars, self._state_cosmology, self._scalars_anchors, self._deployed_cosmology = scalars, None, None, None
         CalculatorEmulator.__init__(self, calculator, space, **options)
         # A supplied provider is a calculator already, so its graph can be compiled now: `build`
         # has run the pipeline's `__post_init__`, which is what a provider needs to exist against.
@@ -6369,22 +6372,67 @@ class _ScaledEmulator(CalculatorEmulator):
         self.precondition = tuple(name for name in type(self).precondition
                                   if find_conflicts(name, self.space.params))
 
-    def to_calculator(self, calculator=None, center=True):
-        """As the base, plus the run-time scalar provider when the caller supplies a calculator.
+    def to_calculator(self, calculator=None, center=True, cosmology=None):
+        """As the base, plus the run-time scalar provider.
 
-        A saved emulator has no calculator to take one from, and the closed-form routing needs
-        one -- the template of the calculator passed here is exactly it.  Cloned, because that
-        same object stays wired into the caller's pipeline and compiling one calculator twice
-        corrupts the pure_callback layout.  An emulated provider travels in the state and wins
-        over this.
+        Parameters
+        ----------
+        calculator : Calculator, default=None
+            As the base. Its template carries the closed-form scalars, and its cosmology the pipeline's.
+        center : bool or dict, default=True
+            As the base.
+        cosmology : str, default=None
+            Where scalars needing the cosmology (a direct template) are read: ``'pipeline'``, off a
+            :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars` on the cosmology of *calculator*'s template, a node of
+            the pipeline evaluated before the deployed object -- one cosmology for every tracer and every other likelihood, which the
+            pipeline makes cheap (an emulator of it, or a jax-native engine); ``'embedded'``, off the cosmology emulator :meth:`train`
+            embeds. By default the embedded one if there is one, else the pipeline's (:meth:`train` embeds none for a cosmology already
+            emulated or jax-native). For closed-form scalars, the template itself is run either way.
         """
         # the deployed-from calculator when the caller named one, this emulator's own otherwise
         # (a live emulator has one; a saved emulator is why `calculator` exists)
         source = calculator if calculator is not None else getattr(self, 'calculator', None)
         template = getattr(source, 'template', None)
-        if template is not None and self.graph_scalars is None and self._state_scalars is None:
-            self.graph_scalars = _compile_scalars(template.clone())
+        if self.input_scalars is not None or (self._scalars_cls is None and self._scalars_anchors is None):
+            # a provider supplied by the caller, already compiled; or closed form: the template, cloned, because that same object stays
+            # wired into the caller's pipeline and compiling one calculator twice corrupts the pure_callback layout
+            if template is not None and self.graph_scalars is None and self.input_scalars is None:
+                self.graph_scalars = _compile_scalars(template.clone())
+            self._deployed_cosmology = None
+        else:
+            if cosmology is None:
+                cosmology = 'embedded' if self._state_cosmology is not None else 'pipeline'
+            if cosmology not in ('embedded', 'pipeline'):
+                raise ValueError(f"cosmology must be 'embedded' or 'pipeline', got {cosmology!r}")
+            if cosmology == 'embedded' and self._state_cosmology is None:
+                raise ValueError("no embedded cosmology emulator (the cosmology was emulated or jax-native at training): deploy with "
+                                 "cosmology='pipeline'")
+            if cosmology == 'pipeline' and getattr(template, 'cosmo', None) is None:
+                raise ValueError("cosmology='pipeline' reads the scalars off the cosmology of the calculator deployed from: pass it")
+            self._deployed_cosmology = cosmology
+            self._scalars_template = template
+            if self.graph_scalars is None and self._state_cosmology is None:
+                # the deployment's own prediction (at the centre) runs outside the pipeline: on a clone of its cosmology, once
+                self.graph_scalars = _compile_scalars(self._scalars_provider(template))
         return super().to_calculator(calculator=calculator, center=center)
+
+    def deployment_dependencies(self, calculator=None):
+        """``{'scalars': ScalingScalars}`` on the pipeline's cosmology when deployed with ``cosmology='pipeline'``, none otherwise."""
+        if self._deployed_cosmology != 'pipeline':
+            return {}
+        template = self._scalars_template
+        return {'scalars': self._scalars_provider(template, cosmo=template.cosmo)}
+
+    def _scalars_provider(self, template, cosmo=None):
+        """The calculator carrying the scalars of *template* (see ``get_emulator_cls(quantities='scaling')``), on *cosmo* (default: a
+        clone of the template's). Once trained, at the redshift and fiducial it was trained with (the anchors): the template of a
+        deployment is the pipeline's, not built yet, so that its redshift and fiducial (set at build) are not there to read."""
+        from .template import ScalingScalars
+        if self._scalars_anchors is None:
+            return (self._scalars_cls or ScalingScalars).calculator_from_template(template, cosmo=cosmo)
+        from cosmoprimo import Cosmology
+        return ScalingScalars(z=self._scalars_anchors['z'], fiducial=Cosmology.from_state(self._scalars_anchors['fiducial']),
+                              cosmo=template.cosmo.clone() if cosmo is None else cosmo)
 
     # ── the hooks ─────────────────────────────────────────────────────────────
     def select_params(self, names):
@@ -6403,14 +6451,14 @@ class _ScaledEmulator(CalculatorEmulator):
         return expanded
 
     # ── the training nodes ────────────────────────────────────────────────────
-    def compute(self, params):
+    def training_values(self, outputs, derived, params):
         """The calculator's outputs at a training node, plus what the h preconditioning divides out there: the node's ``h`` and
         ``sigma_mpc`` (under :data:`ANCHOR`), from :meth:`compute_scalars` -- the function :meth:`inverse_transform` multiplies back
         with at prediction, so the two cancel node by node. Exact here: :meth:`train` compiles the un-emulated provider before
         the grid. Added per node rather than in :meth:`transform` so that they are evaluated with the nodes (in parallel) and
         kept in the checkpoint; the transforms consume them and never emit them, so they are not emulated.
         """
-        values = super().compute(params)
+        values = super().training_values(outputs, derived, params)
         if self.precondition:
             self.set_graph_scalars()
             scalars = self.compute_scalars(params)
@@ -6441,21 +6489,17 @@ class _ScaledEmulator(CalculatorEmulator):
         Only the names the provider knows are passed on: a compiled graph silently ignores the
         rest, and the pt's nuisance parameters are exactly that.
         """
-        if self.graph_scalars is None:
-            if self._state_scalars is None:
-                raise ValueError(
-                    'no run-time scalar provider: a saved emulator whose scalars are closed-form '
-                    'carries none, because a Calculator is not part of the state. Deploy it with '
-                    '`to_calculator(calculator=...)`, or set `emulator.graph_scalars` yourself.')
-            # A saved emulator carries the fitted provider, not a calculator -- but the provider
-            # gives one back, which is what keeps this a single path.
-            from cosmoprimo.emulators.tools import Emulator as _Emulator
-
-            self.graph_scalars = _compile_scalars(
-                _Emulator.from_state(self._state_scalars).to_calculator())
-        names = self.graph_scalars.params.names(derived=False)
+        dependencies = getattr(self, '_dependencies', None) or {}
+        if 'scalars' in dependencies:
+            # deployed with cosmology='pipeline': computed by the pipeline, off its own cosmology, which also carries the derived
+            # cosmology parameters
+            provider = dependencies['scalars']
+            return {'qpar': provider.qpar, 'qper': provider.qper, 'f': provider.f, 'sigma8': provider.sigma8,
+                    'fsigma8': provider.fsigma8, 'sigma_mpc': provider.sigma_mpc, 'h': provider.h}
+        graph_scalars = self.get_graph_scalars()
+        names = graph_scalars.params.names(derived=False)
         known = {name: value for name, value in params.items() if name in names}
-        (qpar, qper, growth, sigma8, fsigma8, sigma_mpc, h), derived = self.graph_scalars(known)
+        (qpar, qper, growth, sigma8, fsigma8, sigma_mpc, h), derived = graph_scalars(known)
         scalars = {'qpar': qpar, 'qper': qper, 'f': growth, 'sigma8': sigma8,
                    'fsigma8': fsigma8, 'sigma_mpc': sigma_mpc, 'h': h}
         # under their emulator-side keys, so `inverse_transform` can put them straight over the
@@ -6463,47 +6507,115 @@ class _ScaledEmulator(CalculatorEmulator):
         scalars.update({f'{DERIVED}{name}': value for name, value in derived.items()})
         return scalars
 
-    def train(self, *args, scalars_budget=None, **kwargs):
-        r"""Train the emulator, and the run-time scalar provider with it.
+    def get_graph_scalars(self):
+        """The compiled run-time scalar provider; for a saved emulator, compiled over the cosmology emulator its state carries."""
+        if self.graph_scalars is None:
+            if self._state_cosmology is None:
+                raise ValueError(
+                    'no run-time scalar provider: a saved emulator whose scalars are closed-form, or that embeds no cosmology emulator, '
+                    'carries none, because a Calculator is not part of the state. Deploy it with `to_calculator(calculator=...)`, or set '
+                    '`emulator.graph_scalars` yourself.')
+            self.graph_scalars = _compile_scalars(self._embedded_provider())
+        return self.graph_scalars
 
-        Automatic, because otherwise it is a trap: the routing needs
-        :math:`(q_\parallel, q_\perp, f, \sigma_8)` at the parameters actually asked for, and an
-        UNemulated provider computes them with a Boltzmann call on every prediction -- exactly
-        the cost the pt emulator exists to remove. Pass ``scalars=`` to supply your own instead,
-        and ``scalars_budget`` to set its resolution. The default follows the DIMENSION of the
-        space, because 2 is enough in 5-D and measurably is not in 7-D. Measured on LRG3, a
-        w0waCDM provider (7 parameters) against an LCDM one (5) at the same point, budget 2 both
-        times: the GEOMETRIC scalars agreed to 5e-8 (qpar 4.9e-8, qper 2.1e-8, h exactly), while
-        sigma8, fsigma8 and sigma_mpc differed by 5.2e-4 -- opening (w0, wa) moves the growth,
-        which sigma8 integrates and the background scalars do not see.  It fits only the
-        corrections to an analytic core, which are smooth and ~1 by construction, so a step in
-        budget is cheap: seven scalars, not tables.
+    def _embedded_provider(self):
+        """The provider on the embedded cosmology emulator, deployed anew (one deployed cosmology per compiled graph)."""
+        from cosmoprimo import Cosmology
+        from cosmoprimo.emulators.tools import Emulator as _Emulator
+        from .template import ScalingScalars
+
+        cosmo = _Emulator.from_state(self._state_cosmology).to_calculator()
+        return ScalingScalars(z=self._scalars_anchors['z'], fiducial=Cosmology.from_state(self._scalars_anchors['fiducial']), cosmo=cosmo)
+
+    def supplied_derived_names(self):
+        """The derived cosmology parameters the run-time provider computes over the full space.
+
+        Not those interpolated over this emulator's grid: the routing takes parameters off it (``w0_fld``, ``wa_fld``, ``logA``), and a
+        derived parameter depending on them (``sigma8_m``, ``age``) would be frozen along them. A closed-form provider computes them
+        exactly, the embedded cosmology emulator emulates them over the full space; deployed with ``cosmology='pipeline'``, none: the
+        pipeline's cosmology computes them.
+        """
+        if self._deployed_cosmology == 'pipeline':
+            return []
+        provider_derived = [param.name for param in self.get_graph_scalars().params if param.derived is True and not isinstance(param, Constraint)]
+        return [name for name in self.derived_names if name in provider_derived]
+
+    def train(self, *args, scalars_budget=None, **kwargs):
+        r"""Train the emulator, and the embedded cosmology emulator the run-time scalars fall back on.
+
+        The routing needs :math:`(q_\parallel, q_\perp, f, \sigma_8, \sigma_\mathrm{Mpc}, h)` at the parameters actually asked for,
+        and on an exact cosmology every prediction would pay for a Boltzmann call -- exactly the cost the pt emulator exists to remove.
+        Deployed with ``cosmology='pipeline'`` they are read off the pipeline's cosmology, which the pipeline makes cheap; the embedded
+        emulator (the cosmology's own class, :meth:`~desilike.theories.primordial_cosmology.CosmoprimoCosmology.get_emulator_cls`, trained
+        on the requirements of :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars`, over the full space) is what a
+        deployment uses otherwise, and it emulates the derived cosmology parameters with them. None is embedded for a cosmology already
+        emulated or jax-native (``get_emulator_cls()`` None), which is cheap as it is. Pass ``scalars=`` to supply your own provider
+        instead, and ``scalars_budget`` to set the embedded emulator's resolution.
 
         A no-op when the template computes its scalars in closed form: there is no Boltzmann
         call to remove, and running the template exactly beats any fit of it.
+
+        On a list (a joint training, see :meth:`~cosmoprimo.emulators.tools.Emulator.train`), ONE cosmology emulator is embedded in all of
+        them, trained on the requirements of every provider on one shared clone of the cosmology.
         """
-        if scalars_budget is None:
-            scalars_budget = self._scalars_budget
-        self.set_graph_scalars()
-        trained = super().train(*args, **kwargs)
-        if self.input_scalars is None and self._emulator_cls_scalars is not None:
+        emulators = list(self) if isinstance(self, (list, tuple)) else [self]
+        joint = isinstance(self, (list, tuple))
+        for emulator in emulators:
+            emulator.set_graph_scalars()
+        trained = CalculatorEmulator.train(self, *args, **kwargs)
+        providers = [emulator for emulator in emulators if emulator.input_scalars is None and emulator._scalars_cls is not None]
+        if providers:
+            from desilike.base import Calculator, build
             from ...emulators.api import Emulator as _build
 
-            self.logger.info('training the run-time scalar provider, over the full space')
-            provider = self._emulator_cls_scalars.calculator_from_template(
-                self.calculator.template)
-            # The full space: which of it the provider actually expands is the provider's
-            # own business (`ScalingScalarsEmulator.select_params` leaves w0/wa to its
-            # analytic core), not something the caller should reach in and decide.
-            # As the tables' training: over the same MPI ranks (else each rank repeats every node), resumable next to their checkpoint
-            checkpoint = kwargs.get('checkpoint', None)
-            emulator = _build(provider, self.space,
-                              cls=self._emulator_cls_scalars).train(budget=scalars_budget, mpicomm=kwargs.get('mpicomm', None),
-                                                                    checkpoint=None if checkpoint is None else f'{checkpoint}.scalars.npz')
-            # The fitted provider is what travels in the state; the graph runs over the
-            # calculator it gives back, so predictions cost no Boltzmann call.
-            self._state_scalars = emulator.__getstate__()
-            self.graph_scalars = _compile_scalars(emulator.to_calculator())
+            # each emulator's own calculator, built: the anchors (redshift, fiducial) are set at build, and a copy is not built
+            calculators = [emulator.calculator for emulator in providers]
+            for emulator, calculator in zip(providers, calculators):
+                emulator._scalars_anchors = {'z': float(calculator.template.z), 'fiducial': calculator.template._fiducial.__getstate__()}
+                emulator._state_cosmology = None
+            # one cosmology for all the providers of a joint training: a clone, shared below
+            cosmo = calculators[0].template.cosmo.clone()
+            if getattr(cosmo, '_emulator', None) is None and cosmo.get_emulator_cls() is not None:
+                providers[0].logger.info('training the embedded cosmology emulator, over the full space'
+                                         + (f', jointly for {len(providers)} emulators' if joint else ''))
+                scalar_providers = [emulator._scalars_cls.calculator_from_template(calculator.template, cosmo=cosmo)
+                                    for emulator, calculator in zip(providers, calculators)]
+
+                class _Providers(Calculator):
+                    # registers the requirements of every provider on the shared cosmology at build
+
+                    def __init__(self, providers=()):
+                        self.providers = list(providers)
+
+                    def __call__(self):
+                        return None
+
+                    def tree_flatten(self):
+                        return [], {}
+
+                    @classmethod
+                    def tree_unflatten(cls, aux, children):
+                        return object.__new__(cls)
+
+                build(_Providers(providers=scalar_providers))
+                # pinned as the pipeline does (cosmo.desilike.emulators.emulate_cosmology): a build of the cosmology alone starts its
+                # registry empty
+                cosmo.update(requirements=cosmo.get_requirements())
+                # As the tables' training: over the same MPI ranks (else each rank repeats every node), resumable next to its checkpoint
+                checkpoint = kwargs.get('checkpoint', None)
+                if checkpoint is not None:
+                    checkpoint = f'{checkpoint[0] if joint else checkpoint}.cosmology.npz'
+                budget = scalars_budget if scalars_budget is not None else providers[0]._scalars_budget
+                cosmology_emulator = _build(cosmo, providers[0].space).train(budget=budget, mpicomm=kwargs.get('mpicomm', None),
+                                                                              checkpoint=checkpoint)
+                state = cosmology_emulator.__getstate__()
+                for emulator in providers:
+                    emulator._state_cosmology = state
+                    emulator.graph_scalars = _compile_scalars(emulator._embedded_provider())
+            else:
+                # cheap as it is: read off the pipeline's at deployment (see `to_calculator`)
+                for emulator in providers:
+                    emulator.graph_scalars = None
         return trained
 
     def set_graph_scalars(self):
@@ -6517,9 +6629,7 @@ class _ScaledEmulator(CalculatorEmulator):
         if self.graph_scalars is not None:
             return
         template = self.calculator.template
-        self.graph_scalars = _compile_scalars(
-            template.clone() if self._emulator_cls_scalars is None
-            else self._emulator_cls_scalars.calculator_from_template(template))
+        self.graph_scalars = _compile_scalars(template.clone() if self._scalars_cls is None else self._scalars_provider(template))
 
     def _set_fiducial(self, values, params):
         """Latch what the routing needs, from the state `build` left on the calculator.
@@ -6541,9 +6651,10 @@ class _ScaledEmulator(CalculatorEmulator):
         state['sigma8_fid'] = self._sigma8_fid
         # captured at construction, and the h preconditioning needs it at every prediction
         state['h_fid'] = getattr(self, '_h_fid', None)
-        # nested: without the provider a loaded emulator cannot predict at all, since the routing
-        # needs the run-time scalars and a Calculator is not part of any state
-        state['emulator_scalars'] = self._state_scalars
+        # nested: without the provider a loaded emulator cannot predict on its own, since the routing needs the run-time scalars and a
+        # Calculator is not part of any state; None when they are read off the pipeline's cosmology (or are closed-form)
+        state['emulator_cosmology'] = self._state_cosmology
+        state['scalars_anchors'] = self._scalars_anchors
         return state
 
     def __setstate__(self, state):
@@ -6552,11 +6663,16 @@ class _ScaledEmulator(CalculatorEmulator):
         self.precondition = tuple(state['precondition'])
         self._sigma8_fid = state['sigma8_fid']
         self._h_fid = state['h_fid']
-        self._layout_cache = self.graph_scalars = self.input_scalars = None
-        # No calculator in a saved emulator, so no template to ask; the fitted provider travels
-        # in the state instead, and `compute_scalars` compiles its graph on first use.
-        self._emulator_cls_scalars = None
-        self._state_scalars = state['emulator_scalars']
+        self._layout_cache = self.graph_scalars = self.input_scalars = self._deployed_cosmology = None
+        if state.get('emulator_scalars', None) is not None:
+            raise ValueError('this emulator embeds a ScalingScalarsEmulator, which no longer exists (its scalars now come from a cosmology, '
+                             'the pipeline\'s or an embedded emulator of it): re-train it')
+        # No calculator in a saved emulator, so no template to ask: whether its scalars need the cosmology is whether it was given what
+        # rebuilds their provider; the embedded cosmology emulator travels in the state, and `compute_scalars` compiles its graph on
+        # first use.
+        self._scalars_cls = None
+        self._state_cosmology = state.get('emulator_cosmology', None)
+        self._scalars_anchors = state.get('scalars_anchors', None)
 
     def _ap_kmu(self, qpar, qper):
         """``(jac, kap, muap)`` on the calculator's own (k, mu) grid.
@@ -6587,7 +6703,8 @@ class _ScaledEmulator(CalculatorEmulator):
         # amplitude degree at h = 0.75, i.e. the whole error the routing had.
         anchor = scalars['sigma_mpc'] if self.precondition else scalars['sigma8']
         amplitude = (anchor / self._sigma8_fid)**2
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         children = set(self.children_leafnames)
         for name, value in values.items():
             if name not in children:     # derived entries, and carried scalars (f0_over_f, ...)
@@ -6899,7 +7016,8 @@ class REPTEmulator(_ScaledEmulator):
             amplitude = (scalars['sigma_mpc'] / self._sigma8_fid)**2
         else:
             scale, amplitude = 1., (scalars['sigma8'] / self._sigma8_fid)**2
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         for name, value in values.items():
             if not name.startswith('table.'): continue
             short, (degree, kpower) = name.split('.')[-1], self._table_scaling(name)
@@ -6967,7 +7085,8 @@ class LPTEmulator(_ScaledEmulator):
         else:
             scale, amplitude = 1., (scalars['sigma8'] / self._sigma8_fid)**2
         qint = self._qint()
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         for name, value in values.items():
             if not name.startswith('table.'): continue
             short = name.split('.')[-1]
@@ -7054,25 +7173,38 @@ class _LPTTableEmulator(_ScaledEmulator):
         h, n_s = self._shape(params, 'h'), self._shape(params, 'n_s')
         return jacobian * (h / self._h_fid)**3 * (k_true / 0.05)**(n_s - self._n_s_fid)
 
-    def _training_inputs(self, params):
-        """At a training node: the pt's q-functions, the template's linear power (k, P), sigma8, sigma8_fid, the dilation, the
-        calculator's derived parameters, and whether a constraint is violated."""
+    def training_graph(self, calculator):
+        """``(pt, output)``: the pt of *calculator* (a copy of the emulated one) and its outputs at a training node, the q-functions, the
+        template's linear power (k, P), sigma8 and sigma8_fid."""
+        pt = getattr(calculator, 'pt', None)  # LPTVelocileptorsRealSpaceSpectrum's
+        if pt is None:  # the calculator is a pt not exposing its q-functions: a plain one, with its arguments, on its template
+            options = {name: value for name, value in calculator._init[1].items() if name != 'nu_nodes'}
+            pt = LPTVelocileptorsPTSpectrum2Poles(**(options | {'template': calculator.template}))
+
+        def output(pt=pt):
+            template = pt.template
+            return pt.table, jnp.asarray(template.k), jnp.asarray(template.pk_dd), pt.sigma8, pt.sigma8_fid
+
+        return pt, output
+
+    def compute(self, params):
+        """At a training node: :meth:`training_values` of the pt's graph (:meth:`training_graph`), given the parameters it exposes."""
         from desilike.base import build, copy
 
         if self._graph_inputs is None:
-            # on a copy: building self.calculator again would supersede the emulator's own graph
-            calculator = copy(self.calculator)
-            pt = getattr(calculator, 'pt', None)  # LPTVelocileptorsRealSpaceSpectrum's
-            if pt is None:  # the calculator is a pt not exposing its q-functions: a plain one, with its arguments, on its template
-                options = {name: value for name, value in calculator._init[1].items() if name != 'nu_nodes'}
-                pt = LPTVelocileptorsPTSpectrum2Poles(**(options | {'template': calculator.template}))
+            import jax
 
-            def output(pt=pt):
-                template = pt.template
-                return pt.table, jnp.asarray(template.k), jnp.asarray(template.pk_dd), pt.sigma8, pt.sigma8_fid
+            # on a copy: building self.calculator again would supersede the emulator's own graph; jitted, the pt being JAX-native
+            training_graph = build(*self.training_graph(copy(self.calculator)))
+            self._graph_inputs = (set(training_graph.params.names()), jax.jit(lambda values: training_graph(values, return_derived=True)))
+        names, run_graph = self._graph_inputs
+        outputs, derived = run_graph({name: value for name, value in params.items() if name in names})
+        return self.training_values(outputs, derived, dict(params))
 
-            self._graph_inputs = build(pt, output=output)
-        (qfuncs, k_template, pk_template, sigma8, sigma8_fid), derived = self._graph_inputs(dict(params), return_derived=True)
+    def _training_inputs(self, outputs, derived, params):
+        """From the training graph's outputs at a node (:meth:`training_graph`): the pt's q-functions, the template's linear power (k, P),
+        sigma8, sigma8_fid, the dilation, the calculator's derived parameters, and whether a constraint is violated."""
+        qfuncs, k_template, pk_template, sigma8, sigma8_fid = outputs
         violated = any(np.any(np.asarray(derived[name]) > 0.) for name in derived if name in self._constraint_names)
         # the dilation from the node's parameters (their graph values when fixed), as at prediction
         dilation = float(self._dilation(params))
@@ -7104,8 +7236,8 @@ class LPTRealSpaceEmulator(_LPTTableEmulator):
     (:class:`_LPTTableEmulator`). The table is not homogeneous in the amplitude (the resummation), but the q-functions are: it is computed
     at the :math:`A^2` nodes from the rescaled q-functions. Up to ``k_switch`` the table is emulated in the reference frame dilated by
     :math:`s` (:math:`s^3 T(k / s)`), on the grid ``k_reference``, read at :math:`k s` by a not-a-knot cubic spline in log k; above, in the
-    true k up to ``k_max`` and held constant beyond (stage 2 turns non-finite at high amplitude from k ~ 2.9 h/Mpc; the angular bases hold
-    the exact table likewise). The columns 1, :math:`b_1`, :math:`b_1^2` and Zel'dovich are divided by :math:`A^2 P_\mathrm{lin}` (in each
+    true k up to ``k_max`` and held constant beyond; at an amplitude node where stage 2 turns non-finite below ``k_max`` (high amplitudes,
+    from k ~ 2.9 h/Mpc at ln A = 0.4), held constant beyond its last finite k, as the angular bases hold the exact table. The columns 1, :math:`b_1`, :math:`b_1^2` and Zel'dovich are divided by :math:`A^2 P_\mathrm{lin}` (in each
     part's frame), the linear power being emulated with them (in log over :meth:`_LPTTableEmulator._linear_baseline`).
 
     Parameters
@@ -7137,13 +7269,13 @@ class LPTRealSpaceEmulator(_LPTTableEmulator):
         self._stage2 = None
         _LPTTableEmulator.__init__(self, calculator, space, amplitude_nodes=amplitude_nodes, amplitude_range=amplitude_range, **options)
 
-    def compute(self, params):
+    def training_values(self, outputs, derived, params):
         """At a training node: the table at each amplitude node, on ``k_reference`` in the dilated frame and on the true k in
         (``k_switch``, ``k_max``], and the linear power there (amplitude divided out), from the pt's q-functions and the template's linear
         power; the calculator's derived parameters."""
         from velocileptors.LPT.lpt_rsd_jax import QFUNC_DEGREES
 
-        qfuncs, k_template, pk_template, sigma8, sigma8_fid, dilation, derived, violated = self._training_inputs(params)
+        qfuncs, k_template, pk_template, sigma8, sigma8_fid, dilation, derived, violated = self._training_inputs(outputs, derived, params)
         amplitude = (sigma8 / sigma8_fid)**2
         k = np.asarray(self.aux['k'])
         k_high = k[(k > self.k_switch) & (k <= self.k_max)]
@@ -7162,7 +7294,14 @@ class LPTRealSpaceEmulator(_LPTTableEmulator):
             self._stage2 = stage2
         tables_low, tables_high = self._stage2({name: jnp.asarray(value) for name, value in qfuncs.items()}, jnp.asarray(self.amplitude_nodes / amplitude),
                                                jnp.asarray(self.k_reference / dilation), jnp.asarray(k_high))
-        values = {'nodes.low': dilation**3 * np.asarray(tables_low), 'nodes.high': np.asarray(tables_high), 'sigma8': sigma8, 'sigma8_fid': sigma8_fid}
+        # stage 2 turns non-finite at high k for high amplitudes: each amplitude node's table held constant beyond its last finite k, as the
+        # exact angular bases hold the exact table (desilike.theories.angular.spectra._finite_lpt_table)
+        tables_high = np.array(tables_high)  # (amplitude nodes, k, columns)
+        finite = np.all(np.isfinite(tables_high), axis=2)
+        for node_index in np.flatnonzero(~np.all(finite, axis=1)):
+            last = max(int(np.argmin(finite[node_index])) - 1, 0)  # the last finite index of the leading finite run
+            tables_high[node_index, last + 1:] = tables_high[node_index, last]
+        values = {'nodes.low': dilation**3 * np.asarray(tables_low), 'nodes.high': tables_high, 'sigma8': sigma8, 'sigma8_fid': sigma8_fid}
         values.update(self._linear_power(k_template, pk_template, amplitude, dilation))
         values.update({f'{DERIVED}{name}': np.asarray(derived[name]) for name in self.derived_names})
         # outside a dependency's training box (a violated constraint): non-finite, so that the training refuses the node
@@ -7291,14 +7430,14 @@ class LPTRSDTableEmulator(_LPTTableEmulator):
             factors = factors.at[..., column].set(linear * kaiser[None, :, None]**power)
         return factors
 
-    def compute(self, params):
+    def training_values(self, outputs, derived, params):
         """At a training node: the reference-frame table at each amplitude node and the node's f, from the pt's rescaled q-functions,
         and the linear power there (amplitude divided out); the calculator's derived parameters."""
         from velocileptors.LPT.lpt_rsd_jax import QFUNC_DEGREES
 
         params = dict(params)
         growth = params.pop('f')
-        qfuncs, k_template, pk_template, sigma8, sigma8_fid, dilation, derived, violated = self._training_inputs(params)
+        qfuncs, k_template, pk_template, sigma8, sigma8_fid, dilation, derived, violated = self._training_inputs(outputs, derived, params)
         amplitude = (sigma8 / sigma8_fid)**2
         k_table, nus = np.asarray(self.aux['k_table']), np.sqrt(np.asarray(self.aux['nu2_nodes']))
         if self._stage2 is None:
@@ -7435,7 +7574,8 @@ class FOLPSD3PolesEmulator(_ScaledEmulator):
         return out
 
     def inverse_transform(self, values, params):
-        out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
+        # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
+        out = {}
         scalars = self.compute_scalars(params)
         rows = jnp.asarray(values['k_pkl_pklnw_fk'])
         # The k row is the one `transform` left alone, so it is the same fixed grid at every

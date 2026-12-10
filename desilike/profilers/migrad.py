@@ -199,7 +199,7 @@ def migrad(function, start, lower=None, upper=None, errors=None, gradient=False,
         values = jnp.full(nlinesearch + 1, jnp.inf).at[0].set(fval).at[1].set(internal_function(internal + step))
 
         def condition(carry):
-            alphas, values, count, done = carry
+            _, _, count, done = carry
             return (count < nlinesearch) & ~done
 
         def body(carry):
@@ -290,7 +290,7 @@ def migrad(function, start, lower=None, upper=None, errors=None, gradient=False,
         return state[-1] == 0
 
     def body(state):
-        internal, fval, current_gradient, g2, gstep, matrix, edm, dcovar, ncalls, ngradients, niterations, restarted, status = state
+        internal, fval, current_gradient, g2, gstep, matrix, edm, dcovar, ncalls, ngradients, niterations, restarted, _ = state
         step = -matrix @ current_gradient
         slope = step @ current_gradient
         # V not positive definite (the step goes uphill): made so
@@ -399,7 +399,7 @@ def migrad(function, start, lower=None, upper=None, errors=None, gradient=False,
 
     state, _ = jax.lax.scan(stage, state, jnp.arange(nstages))
 
-    internal, fval, current_gradient, g2, gstep, matrix, edm, dcovar, ncalls, ngradients, niterations, _, status = state
+    internal, fval, current_gradient, g2, gstep, matrix, edm, _, ncalls, ngradients, niterations, _, status = state
     external = external_from_internal(internal, lower, upper)
     jacobian = jax.jvp(lambda value: external_from_internal(value, lower, upper), (internal,), (jnp.ones_like(internal),))[1]
     covariance = 2. * errordef * matrix * jacobian[:, None] * jacobian[None, :]
@@ -505,7 +505,7 @@ class JaxMigrad(Kernel):
             npad = batch_size - len(batch[0])
             batch = [np.concatenate([array, np.repeat(array[:1], npad, axis=0)], axis=0) for array in batch]
             result = jax.tree_util.tree_map(np.asarray, jax.block_until_ready(self._compiled[key](*batch)))
-            results.append(jax.tree_util.tree_map(lambda value: value[:batch_size - npad], result))
+            results.append(jax.tree_util.tree_map(lambda value, nkeep=batch_size - npad: value[:nkeep], result))
         result = jax.tree_util.tree_map(lambda *values: np.concatenate(values, axis=0), *results)
         status = result['status']
         self.logger.info(f'{nstates} optimisations in {time.time() - time_start:.1f} s (compilation included, the first time), '

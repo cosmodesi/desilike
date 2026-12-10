@@ -766,19 +766,18 @@ class TestFourierEmulator:
         assert [type(sub) for sub in sectors.values()] == [FourierEmulator, BackgroundEmulator, ThermodynamicsEmulator]
         assert sectors['fourier'].params == sectors['thermodynamics'].params == ['omega_cdm', 'omega_b']
         # the background expands in the density fractions, with h a training parameter that
-        # nothing depends on.  `w0pwa` is there too: the expansion basis replaces the dark-energy
-        # pair by the sum `w0 + wa` (bounded above, so declared with a logit transform -- see
-        # `_transforms`), and the distances depend on it through the whole expansion history, so
-        # that combination stays on the grid while `w0_fld` itself is applied exactly.
+        # nothing depends on.  The dark-energy pair leaves the grid: every leaf routes it exactly
+        # (the distances through the analytic w0waCDM core), so there is no `w0 + wa` to expand in
+        # (see `BackgroundEmulator._remaps_dark_energy`).
         background = sectors['background']
-        assert background.params == ['Omega_cdm', 'Omega_b', 'w0pwa'] and 'h' in background.exact_params
-        assert set(background.training.params) - set(background.space.params) == {'Omega_cdm', 'Omega_b', 'w0pwa'}
+        assert background.params == ['Omega_cdm', 'Omega_b'] and {'h', 'w0_fld', 'wa_fld'} <= set(background.exact_params)
+        assert set(background.training.params) - set(background.space.params) == {'Omega_cdm', 'Omega_b'}
         assert 'thermodynamics.rs_drag' in sectors['thermodynamics'].children_leafnames
         assert 'background.efunc' in sectors['background'].children_leafnames
-        # the age is routed in h (its unit) but not in the dark energy, so it keeps w0 and wa on
-        # this sector's grid -- and on this sector's only
+        # the age is routed in h and in the dark energy too, through the analytic age, so it keeps
+        # w0 and wa off the grid as well
         with_age = Emulator(_fourier_cosmology(background=True, age=True), _space(*BOUNDS))._sectors
-        assert with_age['background'].params == ['Omega_cdm', 'Omega_b', 'w0_fld', 'w0pwa']
+        assert with_age['background'].params == ['Omega_cdm', 'Omega_b']
         assert with_age['fourier'].params == ['omega_cdm', 'omega_b']
 
         space = _space('omega_cdm', 'omega_b', 'logA', 'n_s')
@@ -804,8 +803,8 @@ class TestFourierEmulatorAgainstClass:
         space = _space(*BOUNDS)
         emulator = Emulator(_fourier_cosmology(engine='class', background=True), space)
         assert emulator._sectors['fourier'].params == ['omega_cdm', 'omega_b']
-        # `w0pwa` on the background grid: see `TestFourierEmulator.test_one_emulator_per_sector`.
-        assert emulator._sectors['background'].params == ['Omega_cdm', 'Omega_b', 'w0pwa']
+        # (w0, wa) off the background grid: see `TestFourierEmulator.test_one_emulator_per_sector`.
+        assert emulator._sectors['background'].params == ['Omega_cdm', 'Omega_b']
         return emulator.train(budget=1)
 
     def test_dilation_and_growth_route_h_w0_wa(self, emulator):

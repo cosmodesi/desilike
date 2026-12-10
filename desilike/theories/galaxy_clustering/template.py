@@ -1202,6 +1202,10 @@ class DirectWiggleSplitSpectrum2Template(DirectSpectrum2Template):
 
 # ── BAO extractors ─────────────────────────────────────────────────────────────
 
+# read-only: BAOTheory copies it into its own _correction
+_DEFAULT_RD_CORRECTION = {'N_eff': (-2.5e-3, 0.)}
+
+
 class BAOTheory(Calculator):
     r"""Extract BAO distance parameters from a cosmology provider.
 
@@ -1279,7 +1283,7 @@ class BAOTheory(Calculator):
         Planck-like prior widths and are left out.
     """
 
-    def __init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None, rs_drag=False, correction={'N_eff': (-2.5e-3, 0.)}):
+    def __init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None, rs_drag=False, correction=_DEFAULT_RD_CORRECTION):
         if cosmo is None:
             cosmo = CosmoprimoCosmology(fiducial=fiducial)
         self.cosmo = cosmo
@@ -1312,7 +1316,7 @@ class BAOTheory(Calculator):
             'rs_drag', value=rd_fid, prior=dict(limits=[10., 1000.]),
             ref=dict(dist='norm', loc=rd_fid, scale=1.), fd=dict(eps=1.), latex=r'r_{\mathrm{d}}')])
 
-    def __post_init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None, rs_drag=False, correction={'N_eff': (-2.5e-3, 0.)}):
+    def __post_init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None, rs_drag=False, correction=_DEFAULT_RD_CORRECTION):
         from cosmoprimo import constants
         self._override_rs_drag = bool(rs_drag)
         requirements = {
@@ -1966,8 +1970,8 @@ class ScalingScalarsEmulator(CalculatorEmulator):
         self._emulator_derived = None
         if any(param.derived is True for param in get_params(cosmo, level=0)) and cosmo.get_emulator_cls() is not None:
             self.logger.info('training the derived cosmology parameters, over the full space')
-            checkpoint = kwargs.get('checkpoint', None)
-            self._emulator_derived = Emulator(cosmo, self.space).train(budget=derived_budget, mpicomm=kwargs.get('mpicomm', None),
+            checkpoint = kwargs.get('checkpoint')
+            self._emulator_derived = Emulator(cosmo, self.space).train(budget=derived_budget, mpicomm=kwargs.get('mpicomm'),
                                                                        checkpoint=str(checkpoint).replace('.npz', '') + '_derived.npz' if checkpoint else None)
         return trained
 

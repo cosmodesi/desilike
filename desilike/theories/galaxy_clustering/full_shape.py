@@ -6363,7 +6363,7 @@ class _ScaledEmulator(CalculatorEmulator):
             # the ranks as the main grid's are. Without it every rank evaluated all of them.
             emulator = _build(provider, self.space,
                               cls=self._emulator_cls_scalars).train(budget=scalars_budget,
-                                                                    mpicomm=kwargs.get('mpicomm', None))
+                                                                    mpicomm=kwargs.get('mpicomm'))
             # The fitted provider is what travels in the state; the graph runs over the
             # calculator it gives back, so predictions cost no Boltzmann call.
             self._state_scalars = emulator.__getstate__()
@@ -6630,12 +6630,12 @@ class FOLPSDEmulator(_ScaledEmulator):
                     raise ValueError('cross_nuisance must contain 8 Folps parameters')
                 pair = [par / scale**power if power else par for par, power in zip(cross_nuisance, powers[4:])]
                 cross_options = dict(pars_b=converted[1], cross_nuisance=pair)
-            if kwargs.get('sn1', None) is not None:
+            if kwargs.get('sn1') is not None:
                 # sn1 * jac * kap^2 is built at run time from the dilated kap and jac, as folps' k^2 shot term
                 # (alphashot2) is: same powers, s^2 from kap^2 and s^3 from jac / nbar. Left undivided it carries a
                 # spurious (h / h_fid)^5 -- 21% at h = 0.70 -- an h-dependence of the amplitude that is not in the model.
                 kwargs['sn1'] = kwargs['sn1'] / scale**sn1_power
-            if kwargs.get('sn4', None) is not None:
+            if kwargs.get('sn4') is not None:
                 # sn4 * jac * (kap muap)^4: s^4 from kap^4 (muap is dilation-invariant), s^3 from jac
                 kwargs['sn4'] = kwargs['sn4'] / scale**(sn1_power + 2)
             return FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum2_poles(
@@ -7010,8 +7010,7 @@ class FKPTEmulator(FOLPSDEmulator):
         # transform carries them through untouched -- same treatment for `_P`'s own flattened
         # fields and `_xstop` (see set_children_leafnames): plain scalars, no k-dependence.
         degrees.update({name: 0 for name in names
-                        if name.startswith('kernel_constants.')
-                        or name.startswith('P.') or name == 'xstop'})
+                        if name.startswith(('kernel_constants.', 'P.')) or name == 'xstop'})
         k_rows = dict.fromkeys(table_w, table_w[0])
         k_rows.update(dict.fromkeys(table_now, table_now[0]))
         layout = {name: name for name in self._SCALARS}

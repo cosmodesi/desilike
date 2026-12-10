@@ -1358,9 +1358,8 @@ class Profiler:
         states = []
         for point_index in range(npoints):
             free = np.setdiff1d(np.arange(flat_size), fixed_indices[point_index])
-            for iteration in range(niterations):
-                states.append(ProfilerState(start=best_r[free] + (spreads[iteration][free] if iteration else 0.), bounds=[all_bounds[index] for index in free],
-                                            proposals=[all_proposals[index] for index in free], fast=True))
+            states.extend(ProfilerState(start=best_r[free] + (spreads[iteration][free] if iteration else 0.), bounds=[all_bounds[index] for index in free],
+                                        proposals=[all_proposals[index] for index in free], fast=True) for iteration in range(niterations))
         args = (np.repeat(fixed_indices, niterations, axis=0), np.repeat(fixed_values, niterations, axis=0))
         states = self._run_vectorized(states, self._vectorized_chi2[nfixed], args, **kwargs)
         logpdf = np.array([-np.inf if state.logpdf is None else float(state.logpdf) for state in states]).reshape(npoints, niterations)

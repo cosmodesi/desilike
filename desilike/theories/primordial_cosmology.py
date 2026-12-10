@@ -1278,7 +1278,7 @@ def _parse_linear_constraint(text):
     names = []
     for token in match.group(1).split('+'):
         normalized = token.strip().replace(' ', '').lower()
-        name = _CONVERSION_CAPSE.get(normalized, None)
+        name = _CONVERSION_CAPSE.get(normalized)
         if name is None:
             return None
         names.append(name)
@@ -1986,7 +1986,7 @@ class ACECosmology(PrimordialCosmology):
                     filter_cosmo = _build_cosmoprimo(self._filter_fiducial, {name: value for name, value in clipped_values.items()
                                                                              if name in self._filter_params})
                     # the filter is built once, on the fiducial spectrum, on the same grid
-                    fiducial_pk = lambda: pk_interp.clone(pk=self._filter_fiducial.get_fourier().pk_interpolator(**_kw_pk)(k_fixed, z))
+                    fiducial_pk = lambda pk_interp=pk_interp, k_fixed=k_fixed, z=z: pk_interp.clone(pk=self._filter_fiducial.get_fourier().pk_interpolator(**_kw_pk)(k_fixed, z))
                     bao_filter = self._bao_filter(spec_key, pk_interp, fiducial_pk, engine=spec['static']['engine'],
                                                   cosmo=filter_cosmo, cosmo_fid=self._filter_fiducial)
                     result = bao_filter.smooth_pk_interpolator()(spec['k']).T

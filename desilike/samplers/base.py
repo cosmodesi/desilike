@@ -445,6 +445,11 @@ class BaseSampler(ABC):
             self.logger.info('Varied parameters: %s', self.varied_params.names())
             if self.output_dir is not None:
                 self.logger.info('Samples will be written to: %s', self.output_dir)
+            best_params = [param.name for param in posterior.params.select(solved=True) if param.derived == 'best']
+            if best_params:
+                self.logger.info("Parameters %s are solved at their best fit (derived='best'), not marginalized: for parameters entering "
+                                 "the model linearly, as marginalizing them with a Jeffreys-like prior (proportional to |F|^(1/2), "
+                                 "F their Fisher matrix). For their marginalization with their own prior, set derived='marg'.", best_params)
 
         self.samples = None
 

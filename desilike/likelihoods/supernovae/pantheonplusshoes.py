@@ -41,7 +41,9 @@ class PantheonPlusSHOESSNLikelihood(BaseSNLikelihood):
         self.precision = jnp.linalg.inv(jnp.asarray(self.covariance))
 
     def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zcmb']}]})
+        # 'params.h' too: __call__ divides by cosmo['h'], which an emulated / ACE cosmology only serves
+        # if registered, and which is derived (stale outside the trace) when theta_MC_100 is sampled.
+        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zcmb']}], 'params.h': None})
 
     def __call__(self):
         is_calibrator = self.light_curve_params['is_calibrator']

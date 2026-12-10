@@ -1,6 +1,8 @@
 """Nautilus importance nested sampling kernel."""
 
 import logging
+import multiprocessing
+import os
 
 import numpy as np
 
@@ -13,12 +15,46 @@ except ModuleNotFoundError:
 from .base import PopulationKernel, update_kwargs
 
 
+class _LocalProcessPool:
+    """Local worker processes for nautilus' sampler-side tasks (training the networks of each bound, drawing points from the bounds),
+    used when the MPI communicator has a single rank: nautilus trains its networks one thread each, so without a pool they run one after
+    the other on one core.
+
+    The workers are started with forkserver, not fork: a fork of the running process would copy the threads of an initialized JAX
+    (which warns of deadlocks). The forkserver is a fresh interpreter that imports the driver script once, so that script must keep its
+    run under ``if __name__ == '__main__':``. It is started with ``JAX_PLATFORMS=cpu``, so that importing the script there never takes a GPU.
+    """
+
+    def __init__(self, nprocesses):
+        context = multiprocessing.get_context('forkserver')
+        jax_platforms = os.environ.get('JAX_PLATFORMS', None)
+        os.environ['JAX_PLATFORMS'] = 'cpu'
+        try:
+            self.pool = context.Pool(nprocesses)
+        finally:
+            if jax_platforms is None:
+                del os.environ['JAX_PLATFORMS']
+            else:
+                os.environ['JAX_PLATFORMS'] = jax_platforms
+        self.size = nprocesses
+
+    def map(self, function, tasks):
+        return self.pool.map(function, tasks)
+
+    def stop_wait(self):
+        pass
+
+    def __deepcopy__(self, memo):
+        # The kernel copies (one per batch of parallel runs, all on the main rank) share the worker processes.
+        return self
+
+
 class Nautilus(PopulationKernel):
     """Importance nested sampler via ``nautilus``.
 
-    Requires two MPI pools: one for likelihood evaluations and one for
-    internal sampler tasks.  The secondary pool is created lazily on the
-    first :meth:`run` call.
+    Requires two pools: one for likelihood evaluations and one for internal sampler tasks (network training, drawing points from the
+    bounds). The secondary pool is created lazily on the first :meth:`run` call: over MPI it spans the ranks; on a single rank it is a
+    pool of local processes (see ``sampler_processes``).
 
     .. rubric:: References
     - https://github.com/johannesulf/nautilus
@@ -32,14 +68,19 @@ class Nautilus(PopulationKernel):
     # `run` sizes `n_batch` so that each rank's share is exactly that many rows.
     _batch_size = None
 
-    def __init__(self, **kwargs):
+    def __init__(self, sampler_processes=None, **kwargs):
         """
         Parameters
         ----------
+        sampler_processes : int, optional
+            Number of local processes for nautilus' sampler-side tasks when the MPI communicator has a single rank (with several ranks,
+            those tasks are spread over the ranks). ``None`` (default): the number of CPUs available to the process, at most 16;
+            0 or 1: no pool, the tasks run serially in the main process.
         **kwargs
             Extra keyword arguments forwarded to ``nautilus.Sampler``. ``n_batch`` is derived
             from the pool in :meth:`run` unless given here.
         """
+        self._sampler_processes = sampler_processes
         self._kwargs = kwargs
         self._sampler = None
         self._pool_sampler = None
@@ -69,7 +110,20 @@ class Nautilus(PopulationKernel):
 
         # Create the secondary pool on all MPI ranks (needed for wait_many on workers).
         if self._pool_sampler is None:
-            self._pool_sampler = make_pool(self._pool.comm, batch_size=0)
+            nprocesses = 1
+            if self._pool.size == 1:
+                nprocesses = self._sampler_processes
+                if nprocesses is None:
+                    try:
+                        ncpus = len(os.sched_getaffinity(0))
+                    except AttributeError:
+                        ncpus = os.cpu_count() or 1
+                    nprocesses = min(16, ncpus)
+            if nprocesses > 1:
+                self.logger.info(f'Running the sampler-side tasks (network training, drawing from the bounds) on {nprocesses} local processes.')
+                self._pool_sampler = _LocalProcessPool(nprocesses)
+            else:
+                self._pool_sampler = make_pool(self._pool.comm, batch_size=0)
 
         if self._pool.main:
             if not self._initialized:

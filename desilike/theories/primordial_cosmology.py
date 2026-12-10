@@ -452,7 +452,8 @@ class PrimordialCosmology(Calculator):
 
 
 # Engines that produce JAX-traceable outputs through cosmoprimo.Cosmology.clone.
-_JAX_ENGINES = frozenset({'eisenstein_hu'})
+# cosmoprimo engines that trace under jax: run in the graph, not behind a pure_callback
+_JAX_ENGINES = frozenset({'eisenstein_hu', 'ace'})
 
 
 def _is_emulated_engine(engine):
@@ -552,9 +553,13 @@ def _get_fiducial(fiducial, calculator=None):
         params = {}
         for param in calculator.params:
             try:
-                params[param.name] = fiducial[param.basename]
+                value = fiducial[param.basename]
             except cosmoprimo.CosmologyError:
-                params[param.name] = param.value
+                value = param.value
+            if param.basename == 'm_ncdm' and np.ndim(value):
+                # Per-species masses (e.g. with neutrino_hierarchy='degenerate'): the calculator takes their total.
+                value = np.sum(value)
+            params[param.name] = value
         pipe = build(calculator, output=lambda: calculator)
         return pipe(params)
     return fiducial
@@ -704,6 +709,8 @@ class CosmoprimoCosmology(PrimordialCosmology):
       — kwargs: ``z``; density parameters (unitless, no ``h`` rescaling needed). Matches
       cosmoprimo's own ``Background`` method names.
     * ``'thermodynamics.rs_drag'``                  —
+    * ``'thermodynamics.theta_star_noreion'``       — sound horizon angle at recombination, computed without reionization, in radians.
+      Matches cosmoprimo's own ``Thermodynamics.theta_star_noreion``.
     * ``'params.N_eff'``                            — effective number of relativistic species :math:`N_\mathrm{eff}`.
     * ``'params.<name>'``                           — .
       A free parameter or derived quantity (e.g. ``'params.m_ncdm_tot'``), exposed as a
@@ -1060,6 +1067,8 @@ class CosmoprimoCosmology(PrimordialCosmology):
                     # z-independent; broadcast to the registered z grid so get()'s
                     # per-z searchsorted indexing below still applies cleanly.
                     result = jnp.full(spec['z'].shape, result)
+            elif method_key == 'thermodynamics.theta_star_noreion':
+                result = cosmo.get_thermodynamics().theta_star_noreion
             elif method_key == 'background.age':
                 result = cosmo.get_background().age
             elif method_key.startswith('params.'):

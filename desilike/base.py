@@ -35,6 +35,7 @@ Pipeline:
   __call__(params) compatible with jax.jit / jax.vmap / jax.grad.
 """
 
+import contextlib
 import difflib
 import functools
 import inspect
@@ -1632,90 +1633,102 @@ def _build_graph_call_fn(pipeline):
     # the @custom_jvp wrapper and let JAX trace through the Stage-ii sub-graph natively.
     pipeline._run_graph_fn = _run_graph
 
-    @jax.custom_jvp
-    def call_fn(fd_params_tuple, jax_params_tuple):
+    from .context import current_constraints, use_constraints
+
+    # The constraint settings (desilike.context) are read when the graph is traced, from a stack a kernel's objective pushes around its
+    # call. The JVP rule is not always traced within that call: differentiating a jit of the objective (jax.grad(jax.jit(f))) runs it
+    # once the jit's trace has returned and the stack is popped, and the rule then built the posterior with the default (hard)
+    # constraints, whose penalty has no derivative (measured: the soft emulator-box penalty's gradient lost). The settings active at the
+    # call are therefore passed along (a non-differentiable argument) and made active again in the rule.
+    @functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+    def call_fn_in_context(constraint_settings, fd_params_tuple, jax_params_tuple):
         params = {**dict(zip(fd_names, fd_params_tuple)), **dict(zip(jax_names, jax_params_tuple))}
-        return _run_graph(params)
+        with (use_constraints(constraint_settings) if constraint_settings is not None else contextlib.nullcontext()):
+            return _run_graph(params)
 
-    def call_fn_jvp(primals, tangents):
-        fd_p, jax_p = primals
-        vfd, vjax = tangents
+    def call_fn(fd_params_tuple, jax_params_tuple):
+        return call_fn_in_context(current_constraints(), fd_params_tuple, jax_params_tuple)
 
-        primal_val, primal_derived, primal_ext = call_fn(fd_p, jax_p)
+    def call_fn_jvp(constraint_settings, primals, tangents):
+        with (use_constraints(constraint_settings) if constraint_settings is not None else contextlib.nullcontext()):
+            fd_p, jax_p = primals
+            vfd, vjax = tangents
 
-        # ── FD tangent for fd_params ──────────────────────────────────────────
-        # One full-graph call per stencil point per scalar element of each fd_param.
-        # return_val may be an arbitrary pytree (array, None for a side-effect-only
-        # root, or the node itself), so all arithmetic goes through tree_map.
-        # ``symbolic_zeros=True`` lets us skip params that are not being differentiated:
-        # this avoids needless graph re-evaluations and, crucially, never perturbs a
-        # fixed/constant param out of its valid domain (e.g. a negative neutrino mass).
-        tangent_val = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
-        tangent_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
-        for i, param in enumerate(fd_params):
-            if isinstance(vfd[i], SymbolicZero):
-                continue
-            param_fd = param.fd
-            fd_eps_param = param_fd.eps
-            if fd_eps_param is None and getattr(param, 'ref', None) is not None:
-                fd_eps_param = param.ref.std()
-            eps_below, eps_above, eps_avg = _fd_parse_eps(fd_eps_param)
-            eps_max = max(eps_below, eps_above)
-            offsets, coeffs = _fd_stencil(1, param_fd.acc)
-            param_arr = jnp.asarray(fd_p[i])
-            hsize = len(offsets) // 2  # half-width of stencil (= 1 for acc=2)
-            # Prior hard limits for boundary-safe stencil shifting.
-            _prior_lo = _prior_hi = None
-            if param.prior is not None:
-                _lo, _hi = param.prior.limits
-                if np.isfinite(_lo): _prior_lo = float(_lo)
-                if np.isfinite(_hi): _prior_hi = float(_hi)
-            for idx in np.ndindex(param_arr.shape):
-                v_ij = vfd[i][idx] if param_arr.ndim > 0 else vfd[i]
-                x_ij = param_arr[idx] if param_arr.ndim > 0 else param_arr
-                # Shift the stencil base so all points [x_base ± k*eps] stay within prior limits.
-                # This mirrors the desilike_bak grid-shifting strategy: if x is near a hard
-                # boundary, the stencil is shifted inward rather than clipped asymmetrically.
-                x_base = x_ij
-                if _prior_lo is not None:
-                    x_base = jnp.maximum(x_base, _prior_lo + hsize * eps_max)
-                if _prior_hi is not None:
-                    x_base = jnp.minimum(x_base, _prior_hi - hsize * eps_max)
-                df = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
-                df_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
-                for off, coeff in zip(offsets, coeffs):
-                    # Use eps_below for negative offsets and eps_above for positive offsets.
-                    # This gives the correct non-uniform central difference for 1st order acc=2:
-                    #   (f(x+eps_above) - f(x-eps_below)) / (eps_below+eps_above).
-                    step = eps_below if off < 0 else eps_above
-                    shifted = list(fd_p)
-                    shifted[i] = param_arr.at[idx].set(x_base + off * step) if param_arr.ndim > 0 else x_base + off * step
-                    fi, fi_derived, _ = call_fn(tuple(shifted), jax_p)
-                    df = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df, fi)
-                    df_derived = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df_derived, fi_derived)
-                tangent_val = jax.tree_util.tree_map(lambda t, d, vv=v_ij, ee=eps_avg: t + vv * d / ee, tangent_val, df)
-                tangent_derived = jax.tree_util.tree_map(lambda a, b, vv=v_ij, ee=eps_avg: a + vv * b / ee, tangent_derived, df_derived)
+            primal_val, primal_derived, primal_ext = call_fn_in_context(constraint_settings, fd_p, jax_p)
 
-        # ── JAX tangent for jax_params ────────────────────────────────────────
-        # Forward-mode AD through the JAX sub-graph; External outputs frozen at
-        # primal_ext so their contribution is zero (treated as constants).
-        # Materialise symbolic-zero tangents to concrete zeros for jax.jvp; skip the
-        # sub-graph entirely when no jax_param is being differentiated.
-        if jax_names and any(not isinstance(v, SymbolicZero) for v in vjax):
-            vjax_concrete = tuple(jnp.zeros_like(jax_p[j]) if isinstance(vjax[j], SymbolicZero) else vjax[j]
-                                  for j in range(len(jax_p)))
+            # ── FD tangent for fd_params ──────────────────────────────────────────
+            # One full-graph call per stencil point per scalar element of each fd_param.
+            # return_val may be an arbitrary pytree (array, None for a side-effect-only
+            # root, or the node itself), so all arithmetic goes through tree_map.
+            # ``symbolic_zeros=True`` lets us skip params that are not being differentiated:
+            # this avoids needless graph re-evaluations and, crucially, never perturbs a
+            # fixed/constant param out of its valid domain (e.g. a negative neutrino mass).
+            tangent_val = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
+            tangent_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
+            for i, param in enumerate(fd_params):
+                if isinstance(vfd[i], SymbolicZero):
+                    continue
+                param_fd = param.fd
+                fd_eps_param = param_fd.eps
+                if fd_eps_param is None and getattr(param, 'ref', None) is not None:
+                    fd_eps_param = param.ref.std()
+                eps_below, eps_above, eps_avg = _fd_parse_eps(fd_eps_param)
+                eps_max = max(eps_below, eps_above)
+                offsets, coeffs = _fd_stencil(1, param_fd.acc)
+                param_arr = jnp.asarray(fd_p[i])
+                hsize = len(offsets) // 2  # half-width of stencil (= 1 for acc=2)
+                # Prior hard limits for boundary-safe stencil shifting.
+                _prior_lo = _prior_hi = None
+                if param.prior is not None:
+                    _lo, _hi = param.prior.limits
+                    if np.isfinite(_lo): _prior_lo = float(_lo)
+                    if np.isfinite(_hi): _prior_hi = float(_hi)
+                for idx in np.ndindex(param_arr.shape):
+                    v_ij = vfd[i][idx] if param_arr.ndim > 0 else vfd[i]
+                    x_ij = param_arr[idx] if param_arr.ndim > 0 else param_arr
+                    # Shift the stencil base so all points [x_base ± k*eps] stay within prior limits.
+                    # This mirrors the desilike_bak grid-shifting strategy: if x is near a hard
+                    # boundary, the stencil is shifted inward rather than clipped asymmetrically.
+                    x_base = x_ij
+                    if _prior_lo is not None:
+                        x_base = jnp.maximum(x_base, _prior_lo + hsize * eps_max)
+                    if _prior_hi is not None:
+                        x_base = jnp.minimum(x_base, _prior_hi - hsize * eps_max)
+                    df = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
+                    df_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
+                    for off, coeff in zip(offsets, coeffs):
+                        # Use eps_below for negative offsets and eps_above for positive offsets.
+                        # This gives the correct non-uniform central difference for 1st order acc=2:
+                        #   (f(x+eps_above) - f(x-eps_below)) / (eps_below+eps_above).
+                        step = eps_below if off < 0 else eps_above
+                        shifted = list(fd_p)
+                        shifted[i] = param_arr.at[idx].set(x_base + off * step) if param_arr.ndim > 0 else x_base + off * step
+                        fi, fi_derived, _ = call_fn_in_context(constraint_settings, tuple(shifted), jax_p)
+                        df = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df, fi)
+                        df_derived = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df_derived, fi_derived)
+                    tangent_val = jax.tree_util.tree_map(lambda t, d, vv=v_ij, ee=eps_avg: t + vv * d / ee, tangent_val, df)
+                    tangent_derived = jax.tree_util.tree_map(lambda a, b, vv=v_ij, ee=eps_avg: a + vv * b / ee, tangent_derived, df_derived)
 
-            def _jax_sub(jp):
-                params = {**dict(zip(fd_names, fd_p)), **dict(zip(jax_names, jp))}
-                return _run_graph(params, ext_flat=primal_ext)
-            _, (jax_tv, jax_tv_derived, _) = jax.jvp(_jax_sub, (jax_p,), (vjax_concrete,))
-            tangent_val = jax.tree_util.tree_map(lambda a, b: a + b, tangent_val, jax_tv)
-            tangent_derived = jax.tree_util.tree_map(lambda a, b: a + b, tangent_derived, jax_tv_derived)
+            # ── JAX tangent for jax_params ────────────────────────────────────────
+            # Forward-mode AD through the JAX sub-graph; External outputs frozen at
+            # primal_ext so their contribution is zero (treated as constants).
+            # Materialise symbolic-zero tangents to concrete zeros for jax.jvp; skip the
+            # sub-graph entirely when no jax_param is being differentiated.
+            if jax_names and any(not isinstance(v, SymbolicZero) for v in vjax):
+                vjax_concrete = tuple(jnp.zeros_like(jax_p[j]) if isinstance(vjax[j], SymbolicZero) else vjax[j]
+                                      for j in range(len(jax_p)))
 
-        tangent_out = (tangent_val, tangent_derived, tuple(jnp.zeros_like(e) for e in primal_ext))
-        return (primal_val, primal_derived, primal_ext), tangent_out
+                def _jax_sub(jp):
+                    params = {**dict(zip(fd_names, fd_p)), **dict(zip(jax_names, jp))}
+                    return _run_graph(params, ext_flat=primal_ext)
+                _, (jax_tv, jax_tv_derived, _) = jax.jvp(_jax_sub, (jax_p,), (vjax_concrete,))
+                tangent_val = jax.tree_util.tree_map(lambda a, b: a + b, tangent_val, jax_tv)
+                tangent_derived = jax.tree_util.tree_map(lambda a, b: a + b, tangent_derived, jax_tv_derived)
 
-    call_fn.defjvp(call_fn_jvp, symbolic_zeros=True)
+            tangent_out = (tangent_val, tangent_derived, tuple(jnp.zeros_like(e) for e in primal_ext))
+            return (primal_val, primal_derived, primal_ext), tangent_out
+
+    call_fn_in_context.defjvp(call_fn_jvp, symbolic_zeros=True)
 
     return call_fn
 

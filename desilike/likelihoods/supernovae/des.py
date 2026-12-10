@@ -30,7 +30,9 @@ class _BaseDESY5SNLikelihood(BaseSNLikelihood):
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(flatdata))
 
     def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zHD']}]})
+        # 'params.h' too: __call__ divides by cosmo['h'], which an emulated / ACE cosmology only serves
+        # if registered, and which is derived (stale outside the trace) when theta_MC_100 is sampled.
+        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zHD']}], 'params.h': None})
 
     def __call__(self):
         z = self.light_curve_params['zHD']

@@ -323,7 +323,8 @@ class TestLPTVelocileptors:
 
     @pytest.fixture(autouse=True)
     def skip_if_missing(self):
-        pytest.importorskip('velocileptors')
+        # the JAX LPT lives on velocileptors' refactor-jax, not in its released versions
+        pytest.importorskip('velocileptors.LPT.lpt_rsd_jax')
 
     # Dropped for now: LPTVelocileptorsPTSpectrum2Poles.table is now the stage-1 q-functions (lpt_rsd_jax), no longer (ells, k, 19).
     # def test_matter_spectrum(self):

@@ -51,6 +51,13 @@ class UniteSNLikelihood(_BaseDESY5SNLikelihood):
         return np.linalg.inv(precision)
 
     def __init__(self, data_dir=None, **kwargs):
+        if data_dir is None:
+            from desilike.install import Installer
+            data_dir = Installer().data_dir(self.installer_section)
+            # nothing downloads these files: say so, rather than fail on a missing file
+            if not os.path.isfile(os.path.join(data_dir, self.data_file)):
+                raise ValueError(f'{type(self).__name__} requires data_dir, the directory containing {self.data_file} and {self.covariance_file}; '
+                                 f'none was given, and they are not in the installed data directory {data_dir}')
         super().__init__(data_dir=data_dir, **kwargs)
         self.precision = jnp.linalg.inv(jnp.asarray(self.covariance))
 

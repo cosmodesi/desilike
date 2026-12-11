@@ -197,7 +197,7 @@ def test_tns_correlation_emulated():
 
 def test_lpt_spectrum_emulated():
     """LPTVelocileptorsPTSpectrum2Poles emulated as pt= in LPTVelocileptorsTracerSpectrum2Poles."""
-    pytest.importorskip('velocileptors')
+    pytest.importorskip('velocileptors.LPT.lpt_rsd_jax')   # velocileptors' refactor-jax only
     from desilike.theories.galaxy_clustering.full_shape import (LPTVelocileptorsPTSpectrum2Poles,
                                                                 LPTVelocileptorsTracerSpectrum2Poles)
 
@@ -213,7 +213,7 @@ def test_lpt_spectrum_emulated():
 
 def test_lpt_correlation_emulated():
     """LPTVelocileptorsPTSpectrum2Poles emulated inside LPTVelocileptorsTracerCorrelation2Poles."""
-    pytest.importorskip('velocileptors')
+    pytest.importorskip('velocileptors.LPT.lpt_rsd_jax')   # velocileptors' refactor-jax only
     from desilike.theories.galaxy_clustering.full_shape import LPTVelocileptorsTracerCorrelation2Poles
 
     pipe_exact = build(LPTVelocileptorsTracerCorrelation2Poles(s=_S, ells=_ELLS))

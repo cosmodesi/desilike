@@ -32,7 +32,7 @@ import interpax
 
 from ...base import Calculator, get_params
 from cosmoprimo.emulators.tools.utils import cardinal_cubic_weights, lagrange_weights
-from ...parameter import Parameter, Constraint, VariableCollection
+from ...parameter import Parameter, Constraint, VariableCollection, training_range_constraints, range_distance
 from ..primordial_cosmology import (CosmoprimoCosmology, ACECosmology, _get_fiducial, _interp_loglog,
                                    _sigma_tophat, _resample_dilated)
 from .bao import ProjectToPoles, SpectrumToCorrelation
@@ -4871,25 +4871,6 @@ class JAXEffortTracerSpectrum2Poles(Calculator):
         return obj
 
 
-def _comet_range_violation(md, params, xp=jnp):
-    """Distance outside comet's training domain, the value of the COMET calculators'
-    ``training_range`` :class:`~desilike.parameter.Constraint` (0 inside).
-
-    Each comet-space parameter with a declared range (``PTEmu.params_ranges``) contributes its
-    distance beyond it, in units of the range width; the derived GP inputs (``s12``, ``f``) add 1
-    when comet flags them out of range, since it records only in or out for those
-    (``PTEmu._range_nan_factor``: NaN when out, ``None`` on the numpy path).  By default PTEmu clips
-    its GP inputs, so the outputs stay finite (the prediction at the nearest edge); with the COMET
-    calculators' ``clip=False`` it extrapolates instead, the constraint reporting the same distance."""
-    violation = xp.zeros(())
-    for name, (low, high) in md.params_ranges.items():
-        if name in params:
-            violation = violation + (xp.maximum(low - params[name], 0.) + xp.maximum(params[name] - high, 0.)) / (high - low)
-    if md._range_nan_factor is not None:
-        violation = violation + xp.where(xp.isfinite(md._range_nan_factor), 0., 1.)
-    return violation
-
-
 def _training_constraint(emulator, tracers, stat):
     """The ``<emulator>_range_<stat>`` Constraint, in the tracer namespace (one per tracer and statistic):
     an emulator-backed theory's distance outside its training box, in units of the box width."""
@@ -4901,6 +4882,37 @@ def _training_constraint(emulator, tracers, stat):
         namespace = None
     return Constraint(f'{emulator}_range_{stat}', namespace=namespace, scale=0.01,
                       description=f'distance outside the {emulator} training box ({stat}), in units of the box width')
+
+
+def _comet_training_constraints(tracers, stat, model='VDG_infty'):
+    """The COMET calculators' ``training_range`` constraints, ``{comet input: Constraint}``.
+
+    One per ranged cosmological input, ``comet_range_<parameter>`` (``comet_range_omega_cdm``, ``comet_range_m_ncdm``, ...): the
+    input's distance outside its training range, in units of the range width. It depends on the cosmology only, so it carries no
+    namespace: the graph unifies the copies of every COMET calculator (tracer, statistic) into one constraint, applied once.
+    Plus ``'derived'``, ``<tracer>.comet_range_derived_<stat>``: 1 when comet flags its derived GP inputs (``s12``, ``f``) out of
+    range, which it records only as in or out.
+    The Posterior can then treat each input apart, e.g. a soft wall on the neutrino mass alone (:func:`~desilike.context.override`)."""
+    to_cosmo = dict(_CONVERSION_COMET, Mnu='m_ncdm')
+    comet_names = [name for name in _comet_training_ranges(model=model, basis='emulator') if name in to_cosmo]
+    constraints = training_range_constraints('comet', [to_cosmo[name] for name in comet_names])
+    constraints = {name: constraints[to_cosmo[name]] for name in comet_names}
+    constraints['derived'] = _training_constraint('comet', tracers, f'derived_{stat}')
+    return constraints
+
+
+def _comet_range_violation(md, constraints, params, xp=jnp):
+    """Set the COMET calculators' ``training_range`` constraints (:func:`_comet_training_constraints`) from comet's inputs
+    *params*, and return their sum, the distance outside comet's training domain (0 inside).
+
+    By default PTEmu clips its GP inputs, so the outputs stay finite (the prediction at the nearest edge); with the COMET
+    calculators' ``clip=False`` it extrapolates instead, the constraints reporting the same distances. comet flags the derived
+    GP inputs (``s12``, ``f``) out of range in ``PTEmu._range_nan_factor`` (NaN when out, ``None`` on the numpy path)."""
+    for name, constraint in constraints.items():
+        if name != 'derived':
+            constraint.value = range_distance(params[name], md.params_ranges[name], xp=xp)
+    constraints['derived'].value = xp.zeros(()) if md._range_nan_factor is None else xp.where(xp.isfinite(md._range_nan_factor), 0., 1.)
+    return sum(constraint.value for constraint in constraints.values())
 
 
 def _warn_prior_beyond_ranges(cosmo, ranges, emulator_label):
@@ -4953,7 +4965,7 @@ def _comet_training_ranges(model='VDG_infty', basis='cosmo'):
 
     These are the ranges enforced by the COMET calculators' out-of-range guard (see
     :func:`_comet_range_violation`): a parameter outside them violates the calculators'
-    ``training_range`` constraint.
+    ``training_range`` constraints.
 
     *basis*: ``'cosmo'`` for desilike cosmological parameter names (``'wc'`` →
     ``'omega_cdm'``, ``'Mnu'`` → ``'m_ncdm'``, comet ``'As'`` (1e-9 units) reported both as
@@ -5185,7 +5197,7 @@ class COMETPTSpectrum2Poles(Calculator):
             vc = vc + VariableCollection(params)
         assign_params(self, vc, tracers)
         # out-of-training-range violation, read by the Posterior (hard or soft wall)
-        self.training_range = _training_constraint('comet', tracers, 'spectrum2')
+        self.training_range = _comet_training_constraints(tracers, 'spectrum2', model=model)
         self.z = float(z)
         if k is None:
             k = np.linspace(0.01, 0.2, 101)
@@ -5251,9 +5263,9 @@ class COMETPTSpectrum2Poles(Calculator):
         self.A = _comet_amplitude(md, self._s_ratio, self.cosmo['h'], self._use_mpc, self._sigma_ref_fid)
         self.h = self.cosmo['h']
         # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
-        # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
+        # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
         # The numpy (external) path still masks to NaN.
-        self.training_range.value = violation = _comet_range_violation(md, params, xp=xp)
+        violation = _comet_range_violation(md, self.training_range, params, xp=xp)
         if not _use_jax:
             self.table, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
                                                                   for value in (self.table, self.qpar, self.qper, self.A, self.f)]
@@ -5530,7 +5542,7 @@ class COMETTracerSpectrum2Poles(Calculator):
             if len(avir_vc):
                 assign_params(self, avir_vc, tracers)
             # out-of-training-range violation, read by the Posterior (hard or soft wall)
-            self.training_range = _training_constraint('comet', tracers, 'spectrum2')
+            self.training_range = _comet_training_constraints(tracers, 'spectrum2', model=model)
             self.cosmo = _comet_setup_cosmo(cosmo, fiducial)  # Calculator dep; _trace_graph discovers it from __dict__
             self.pt = None
             if backend == 'numpy':
@@ -5630,9 +5642,9 @@ class COMETTracerSpectrum2Poles(Calculator):
         # Pell returns {'ell0': ndarray(nk,), 'ell2': ..., ...}; assemble (nell, nk).
         self.poles = xp.stack([xp.asarray(poles[f'ell{m}']) for m in self.ells], axis=0)
         # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
-        # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
+        # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
         # The numpy (external) path still masks to NaN.
-        self.training_range.value = violation = _comet_range_violation(md, cosmo_params, xp=xp)
+        violation = _comet_range_violation(md, self.training_range, cosmo_params, xp=xp)
         if not _use_jax:
             self.poles, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
                                                                   for value in (self.poles, self.qpar, self.qper, self.A, self.f)]
@@ -5859,7 +5871,7 @@ class COMETPTSpectrum3Poles(Calculator):
             vc = vc + VariableCollection(params)
         assign_params(self, vc, tracers)
         # out-of-training-range violation, read by the Posterior (hard or soft wall)
-        self.training_range = _training_constraint('comet', tracers, 'spectrum3')
+        self.training_range = _comet_training_constraints(tracers, 'spectrum3', model=model)
         self.z = float(z)
         if k is None:
             k = np.column_stack([np.linspace(0.01, 0.1, 11)] * 2)
@@ -5927,9 +5939,9 @@ class COMETPTSpectrum3Poles(Calculator):
         # 1 sigma in omega_cdm.
         self.A = _comet_amplitude(md, self._s_ratio, self.cosmo['h'], self._use_mpc, self._sigma_ref_fid)
         # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
-        # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
+        # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
         # The numpy (external) path still masks to NaN.
-        self.training_range.value = violation = _comet_range_violation(md, params, xp=xp)
+        violation = _comet_range_violation(md, self.training_range, params, xp=xp)
         if not _use_jax:
             self.table, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
                                                                   for value in (self.table, self.qpar, self.qper, self.A, self.f)]
@@ -6037,7 +6049,7 @@ class COMETTracerSpectrum3Poles(Calculator):
             if len(avir_vc):
                 assign_params(self, avir_vc, tracers)
             # out-of-training-range violation, read by the Posterior (hard or soft wall)
-            self.training_range = _training_constraint('comet', tracers, 'spectrum3')
+            self.training_range = _comet_training_constraints(tracers, 'spectrum3', model=model)
             self.cosmo = _comet_setup_cosmo(cosmo, fiducial)  # Calculator dep; _trace_graph discovers it from __dict__
             self.pt = None
             if backend == 'numpy':
@@ -6136,9 +6148,9 @@ class COMETTracerSpectrum3Poles(Calculator):
         # xp.squeeze handles both shapes uniformly.
         self.poles = xp.stack([xp.squeeze(xp.asarray(parts[ll])) for ll in self.ells], axis=0)
         # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
-        # distance outside is the `training_range` Constraint, a hard or soft wall in the Posterior.
+        # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
         # The numpy (external) path still masks to NaN.
-        self.training_range.value = violation = _comet_range_violation(md, cosmo_params, xp=xp)
+        violation = _comet_range_violation(md, self.training_range, cosmo_params, xp=xp)
         if not _use_jax:
             self.poles, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
                                                                   for value in (self.poles, self.qpar, self.qper, self.A, self.f)]

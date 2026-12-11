@@ -962,7 +962,7 @@ class TestCOMET:
                                **{param_name: value}, **comet_tol)
         # out of range the outputs stay finite and the violation is the calculator's Constraint
         assert np.isfinite(np.asarray(run(h=3.))).all(), 'COMETTracerSpectrum2Poles (h=3.0): expected finite (clipped) poles'
-        assert _training_violation(theory) > 0., 'COMETTracerSpectrum2Poles (h=3.0): expected a violation (derived f below its training range)'
+        assert _training_violation(theory, name='comet_range_derived_spectrum2') > 0., 'COMETTracerSpectrum2Poles (h=3.0): expected a violation (derived f below its training range)'
 
         k3 = np.column_stack([np.linspace(0.02, 0.1, 11)] * 2)
         theory3 = COMETTracerSpectrum3Poles(k=k3)
@@ -974,11 +974,11 @@ class TestCOMET:
             _check_sensitivity(run3, base3, f'COMETTracerSpectrum3Poles ({param_name}={value})',
                                **{param_name: value}, **comet_tol)
         assert np.isfinite(np.asarray(run3(h=3.))).all(), 'COMETTracerSpectrum3Poles (h=3.0): expected finite (clipped) poles'
-        assert _training_violation(theory3) > 0., 'COMETTracerSpectrum3Poles (h=3.0): expected a violation (derived f below its training range)'
+        assert _training_violation(theory3, name='comet_range_derived_spectrum3') > 0., 'COMETTracerSpectrum3Poles (h=3.0): expected a violation (derived f below its training range)'
 
     def test_out_of_training_range(self):
-        """Parameters outside comet's training ranges are reported by the ``comet_range_spectrum2``
-        Constraint (both the PT-split and pt=False direct paths), the poles staying finite; the
+        """Parameters outside comet's training ranges are reported by their own
+        Constraint (``comet_range_n_s`` here) (both the PT-split and pt=False direct paths), the poles staying finite; the
         priors are left untouched, and a build-time warning flags the effective prior truncation."""
         import warnings as _warnings
         from desilike.base import get_params
@@ -996,11 +996,11 @@ class TestCOMET:
             prior_limits = get_params(theory)['n_s'].prior.limits
             assert prior_limits[1] > 1.03, prior_limits
             assert np.isfinite(base).all()
-            assert _training_violation(theory) == 0.
+            assert _training_violation(theory, name='comet_range_n_s') == 0.
             result = run(n_s=1.08)  # outside comet's ns training range (0.9, 1.03)
             assert np.isfinite(np.asarray(result)).all(), f'expected finite (clipped) poles (pt={pt}): {result}'
             # distance beyond the box edge in units of the box width
-            assert np.allclose(_training_violation(theory), (1.08 - 1.03) / (1.03 - 0.9)), f'pt={pt}'
+            assert np.allclose(_training_violation(theory, name='comet_range_n_s'), (1.08 - 1.03) / (1.03 - 0.9)), f'pt={pt}'
 
     def test_tracer_spectrum(self):
         """COMETTracerSpectrum2Poles: shape, sensitivity, and all bias/counterterm basis variants."""

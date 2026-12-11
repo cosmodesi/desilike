@@ -199,7 +199,9 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
         if not isinstance(sample, dict):
             sample = dict(zip(self.varied_params, sample))
         log_post, derived = self._likelihood(sample, return_derived=True)
-        derived = np.concatenate([
+        # np.concatenate raises on an empty list, i.e., for a likelihood
+        # without derived parameters.
+        derived = np.concatenate([np.zeros(0)] + [
             np.asarray(derived[key]).flatten() for key in self.derived_params])
 
         return float(log_post), derived
@@ -506,7 +508,7 @@ class MarkovChainSampler(BaseSampler):
         """
         samples = [[chain[key][-1] for key in self.varied_params] for chain in
                    self.chains]
-        derived = [np.concatenate([
+        derived = [np.concatenate([np.zeros(0)] + [
             np.asarray(chain[key][-1]).flatten() for key in
             self.derived_params]) for chain in self.chains]
         log_post = [chain['log_posterior'][-1] for chain in self.chains]

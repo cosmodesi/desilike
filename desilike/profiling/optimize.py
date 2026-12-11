@@ -145,6 +145,8 @@ def minuit(f, x_0, rng):
         grad = None
     m = Minuit(f, x_0, grad=grad)
     m.errordef = Minuit.LIKELIHOOD
+    m.limits = [(0., 1.)] * n_dim  # The profiler works in the unit cube.
+    m.tol = 0.01  # Bounds cost precision; keep it at the unbounded level.
     m.migrad()
     return np.array([m.values[f'x{i}'] for i in range(n_dim)]), m.fval, m.valid
 

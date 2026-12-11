@@ -32,8 +32,22 @@ class Profiler(BaseClass):
         directory : str, Path, or None, optional
             Save samples to this folder. Default is ``None``.
 
+        Notes
+        -----
+        The likelihood is compiled with ``jax.jit`` here, if possible: as for
+        samplers, build the profiler after the last change to the likelihood
+        (e.g. to priors).
+
         """
         self.likelihood = likelihood
+        # JIT the likelihood with JAX, if possible, as the samplers do.
+        likelihood()  # initialize before jit
+        try:
+            import jax
+            self._likelihood = jax.jit(likelihood)
+            self._likelihood({param.name: param.value for param in likelihood.varied_params})
+        except Exception:
+            self._likelihood = likelihood
         if posterior:
             self.neg_cost_key = 'log_posterior'
         else:
@@ -246,10 +260,10 @@ class Profiler(BaseClass):
             param_dict = self._vector_to_params(theta_var, index)
 
         if self.neg_cost_key == 'log_likelihood':
-            return - (self.likelihood(param_dict) -
+            return - (self._likelihood(param_dict) -
                       self.likelihood.all_params.prior(**param_dict))
 
-        return - self.likelihood(param_dict)
+        return - self._likelihood(param_dict)
 
     def _get_start(self, n, warm_start=False, max_init_attempts=100):
         """Generate starting positions for all samples.

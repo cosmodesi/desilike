@@ -163,3 +163,25 @@ def test_save(likelihood, tmp_path):
 
     assert len(samples_1) == len(samples_2)
     assert np.allclose(samples_1['log_posterior'], samples_2['log_posterior'])
+
+
+@pytest.mark.mpi_skip
+def test_untraceable():
+    # A likelihood that JAX cannot trace is profiled without compilation.
+
+    class Likelihood(BaseGaussianLikelihood):
+
+        def calculate(self, a=0.5, b=0.5):
+            self.flattheory = np.array([float(a), float(b)])
+            super().calculate()
+
+    likelihood = Likelihood(np.array([0.4, 0.6]), covariance=np.eye(2) * 0.01)
+    likelihood.init.params = dict(a=dict(prior=dict(limits=[0, 1])),
+                                  b=dict(prior=dict(limits=[0, 1])))
+    profiler = Profiler(likelihood, rng=42)
+    assert profiler._likelihood is likelihood  # not compiled
+    assert np.isfinite(likelihood())  # still usable after the failed jit
+    profiler.add_optimize_all()
+    samples = profiler.run(optimize=optimize.scipy_minimize)
+    assert np.allclose([samples['a'][0], samples['b'][0]], [0.4, 0.6],
+                       atol=1e-3)

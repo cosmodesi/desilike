@@ -6,8 +6,46 @@ import lsstypes as types
 from desilike.jax import numpy as jnp
 from desilike.parameter import Parameter
 from desilike.base import BaseCalculator
-from desilike.samples import load_source
 from desilike.theories.galaxy_clustering.power_template import BAOExtractor, BAOPhaseShiftExtractor, StandardPowerSpectrumExtractor, ShapeFitPowerSpectrumExtractor, WiggleSplitPowerSpectrumExtractor, BandVelocityPowerSpectrumExtractor, TurnOverPowerSpectrumExtractor
+
+
+def load_source(source, params=None, choice=None, cov=None, return_type=None):
+    """Values or covariance of ``params``, given as an array.
+
+    Replaces ``desilike.samples.load_source``, removed with ``desilike.samples``;
+    files, chains and profiles are not supported.
+
+    Parameters
+    ----------
+    source : array
+        The values (1D) or the covariance (2D) of ``params``, in that order.
+    params : list
+        Names (or parameters) of the quantities.
+    choice : bool, default=None
+        Unused, kept for the old call signature.
+    cov : bool, default=None
+        If ``True``, ``source`` is the covariance.
+    return_type : str, default=None
+        Unused, kept for the old call signature.
+
+    Returns
+    -------
+    values : dict or array
+        Dictionary of values, or covariance array.
+    """
+    if params is None:
+        raise ValueError('Provide the quantities of the data.')
+    if not isinstance(source, (np.ndarray, list, tuple)):
+        raise NotImplementedError('Compressed data and covariance must be given as arrays; '
+                                  'files, chains and profiles of the removed desilike.samples are not supported.')
+    names = [str(param) for param in params]
+    value = np.asarray(source, dtype='f8')
+    shape = (len(names),) * 2 if cov else (len(names),)
+    if value.shape != shape:
+        raise ValueError('Expected an array of shape {} for {}, found {}.'.format(shape, names, value.shape))
+    if cov:
+        return value
+    return dict(zip(names, value))
 
 
 def get_quantities(conflict_names):
@@ -41,7 +79,7 @@ class BaseCompressionObservable(BaseCalculator):
             self.calculate()
             self.flatdata = self.flattheory
         else:
-            if meta:
+            if meta and not isinstance(data, (np.ndarray, list, tuple)):  # arrays have no names: no meta parameters
                 try:
                     source = load_source(data, params=meta, choice=True, return_type='dict')
                 except (ValueError, AttributeError, KeyError):

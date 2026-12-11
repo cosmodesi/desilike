@@ -24,6 +24,7 @@ from desilike.base import Calculator
 from desilike.emulators.api import CalculatorEmulator
 from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 from . import limber
+import itertools
 
 
 #: Redshift nodes per unit :math:`\ln(1 + z)` at which the non-linear power (Weyl potential, matter) is evaluated, :math:`\ln P` being then
@@ -1480,13 +1481,13 @@ class LimberPreconditionerCosmology(Calculator):
         chi, efunc = chi[1 + len(self._z_bases):], background.efunc(limber_z)
         offsets = np.cumsum([0] + limber_sizes)
         self.limber = [{'chi': chi[start:stop], 'efunc': efunc[start:stop], 'growth_ratio': limber_growth_ratio[start:stop]}
-                       for start, stop in zip(offsets[:-1], offsets[1:])]
+                       for start, stop in itertools.pairwise(offsets)]
         self.log_boosts = []
         if boost_z.size:
             log_boost = _preconditioner_log_boost(cosmo, self._smooth_fiducial, boost_z,
                                                   linear=boost_growth_ratio[:, None] ** 2 * boost_power[None, :])
             offsets = np.cumsum([0] + boost_sizes)
-            self.log_boosts = [log_boost[start:stop] for start, stop in zip(offsets[:-1], offsets[1:])]
+            self.log_boosts = [log_boost[start:stop] for start, stop in itertools.pairwise(offsets)]
         return self
 
     def tree_flatten(self):

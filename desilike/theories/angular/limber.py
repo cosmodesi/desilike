@@ -30,7 +30,7 @@ import jax.numpy as jnp
 H0_OVER_C = 100. / 299792.458
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def gauss_legendre(order):
     """
     Gauss-Legendre nodes and weights on [-1, 1].

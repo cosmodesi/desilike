@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import lsstypes as types
 
 from desilike.base import Calculator, build
+import itertools
 
 
 class PowerLawSpectrum(Calculator):
@@ -34,7 +35,7 @@ class PowerLawSpectrum(Calculator):
 def _bandpowers(ellin, edges):
     """Top-hat bandpower window from ``ellin`` to the bands ``edges``."""
     window = np.zeros((len(edges) - 1, ellin.size))
-    for index, (low, high) in enumerate(zip(edges[:-1], edges[1:])):
+    for index, (low, high) in enumerate(itertools.pairwise(edges)):
         mask = (ellin >= low) & (ellin < high)
         window[index, mask] = 1. / mask.sum()
     return window

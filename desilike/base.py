@@ -534,39 +534,43 @@ class BasePipeline(BaseClass):
 
         bak_input_values = dict(self.input_values)
         self.input_values.update(params)
-        params = self_params.eval(**self.input_values)
-        # Here we updated self.input_values as we need to access it (in e.g. BaseLikelihood._solve)
-        self.input_values.update(params)  # to update parameters with depends
-        result, self.derived = None, (Samples() if return_derived else None)
-        if self.derived is not None:
-            for param in self._params:
-                if param.depends:
-                    self.derived.set(ParameterArray(params[param.name], param=param))
-
-        for calculator in self.calculators:  # start by first calculator
-            runtime_info = calculator.runtime_info
-            derived = Samples()
-            try:
-                result = runtime_info.calculate(params, force=force)
-                if self.derived is not None:
-                    derived = runtime_info.derived
-            except Exception:  # we want to keep track of the Exception class, so do not raise PipelineError
-                self.log_debug('error in method calculate of {} with calculator parameters {} and pipeline parameters {}'.format(calculator, runtime_info.input_values, self.input_values))
-                raise
-            #print(calculator, derived)
+        try:
+            params = self_params.eval(**self.input_values)
+            # Here we updated self.input_values as we need to access it (in e.g. BaseLikelihood._solve)
+            self.input_values.update(params)  # to update parameters with depends
+            result, self.derived = None, (Samples() if return_derived else None)
             if self.derived is not None:
-                self.derived.update(derived)
-        if self.more_calculate:
-            toret = self.more_calculate()
-            if toret is not None: result = toret
-        if self.more_derived and self.derived is not None:
-            tmp = self.more_derived()
-            if tmp is not None: self.derived.update(tmp)
-        # Now we update self.input_values only with non-traced arrays
-        for name, value in self.input_values.items():
-            value = jax.to_nparray(value)
-            if value is not None: bak_input_values[name] = value
-        self.input_values = bak_input_values
+                for param in self._params:
+                    if param.depends:
+                        self.derived.set(ParameterArray(params[param.name], param=param))
+
+            for calculator in self.calculators:  # start by first calculator
+                runtime_info = calculator.runtime_info
+                derived = Samples()
+                try:
+                    result = runtime_info.calculate(params, force=force)
+                    if self.derived is not None:
+                        derived = runtime_info.derived
+                except Exception:  # we want to keep track of the Exception class, so do not raise PipelineError
+                    self.log_debug('error in method calculate of {} with calculator parameters {} and pipeline parameters {}'.format(calculator, runtime_info.input_values, self.input_values))
+                    raise
+                #print(calculator, derived)
+                if self.derived is not None:
+                    self.derived.update(derived)
+            if self.more_calculate:
+                toret = self.more_calculate()
+                if toret is not None: result = toret
+            if self.more_derived and self.derived is not None:
+                tmp = self.more_derived()
+                if tmp is not None: self.derived.update(tmp)
+        finally:
+            # Now we update self.input_values only with non-traced arrays,
+            # also when a calculation raised (e.g. while tracing):
+            # traced values left here break every later call
+            for name, value in self.input_values.items():
+                value = jax.to_nparray(value)
+                if value is not None: bak_input_values[name] = value
+            self.input_values = bak_input_values
         if return_derived:
             return result, self.derived
         return result

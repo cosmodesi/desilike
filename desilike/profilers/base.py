@@ -253,6 +253,11 @@ class Profiler:
             self.logger.info('Varied parameters: %s', self.varied_params.names())
             if self.output_fn is not None:
                 self.logger.info('Profiles will be written to: %s', self.output_fn)
+            marg_params = [param.name for param in likelihood.params.select(solved=True) if param.derived == 'marg']
+            if marg_params:
+                self.logger.warning("Parameters %s are analytically marginalized (derived='marg'): the profiler maximizes the marginal "
+                                    "posterior, which includes -1/2 log|F| of their Fisher matrix F; the maximum is not the best fit and "
+                                    "-2 logpdf is not the chi2. For the best fit, set derived='best'.", marg_params)
 
         # ── flat parameter layout ─────────────────────────────────────────
         flat_offset = 0
@@ -282,7 +287,14 @@ class Profiler:
         self.rng = np.random.default_rng(rng)
 
         # ── JAX compilation ───────────────────────────────────────────────
-        self._jit_chi2, self._grad_chi2 = _jit_and_grad(self._chi2_rescaled, with_gradient=kernel.with_gradient)
+        # The derived parameters come out of the chi2's own compiled function, as the samplers' do: they are what the chi2 computes anyway
+        # (the solved parameters' best fits, the likelihood's derived outputs), so returning them costs the optimiser nothing measurable,
+        # where evaluating them afterwards eagerly took minutes per run for a large pipeline (velocileptors LPT stage 2: ~6 min, 2026-12-02)
+        # and a separate compiled function would compile the pipeline a second time.
+        self._derived_params = [param for param in self.likelihood.params if param.derived]
+        self._jit_chi2_derived = jax.jit(self._chi2_derived_rescaled)
+        self._jit_chi2 = self._chi2_from_derived
+        self._grad_chi2 = jax.jit(jax.grad(self._chi2_rescaled)) if kernel.with_gradient else None
 
         # ── kernel setup ──────────────────────────────────────────────────
         kernel.init()
@@ -295,19 +307,34 @@ class Profiler:
         Unpacks the flat vector ``x`` into per-parameter arrays (handling
         non-trivial shapes) before calling the likelihood.
         """
+        with use_constraints(self.constraints):
+            logpost = self.likelihood(self._params_rescaled(x))
+        return -2.0 * logpost
+
+    def _params_rescaled(self, x):
+        """The flat conditioned vector ``x`` as a dict of per-parameter values in original space."""
         x_orig = self.conditioner.forward(x)
         params_dict = {}
         for name, param in zip(self.varied_params.names(), self.varied_params):
-            slc = self._param_slices[name]
-            val = x_orig[slc]
-            if param.shape:
-                val = val.reshape(param.shape)
-            else:
-                val = val[0]
-            params_dict[name] = val
+            val = x_orig[self._param_slices[name]]
+            params_dict[name] = val.reshape(param.shape) if param.shape else val[0]
+        return params_dict
+
+    def _chi2_derived_rescaled(self, x):
+        """``(χ², derived)`` in conditioned space, ``derived`` the flat values of the derived parameters (empty without any)."""
+        params_dict = self._params_rescaled(x)
         with use_constraints(self.constraints):
-            logpost = self.likelihood(params_dict)
-        return -2.0 * logpost
+            if not self._derived_params:
+                return -2.0 * self.likelihood(params_dict), jnp.zeros(0)
+            logpost, derived = self.likelihood(params_dict, return_derived=True)
+        derived = [jnp.asarray(derived[param.name], dtype='f8') for param in self._derived_params]
+        # the shapes, set at tracing (before any result is read), to unflatten the values in `_add_derived`
+        self._derived_shapes = [value.shape for value in derived]
+        return -2.0 * logpost, jnp.concatenate([jnp.ravel(value) for value in derived])
+
+    def _chi2_from_derived(self, x):
+        """χ² in conditioned space, from :meth:`_chi2_derived_rescaled` compiled (the function the optimiser calls)."""
+        return self._jit_chi2_derived(x)[0]
 
     # ── starting points ───────────────────────────────────────────────────────
 
@@ -490,11 +517,11 @@ class Profiler:
         the likelihood pipeline.  They are not varied during optimisation, but their
         values at the best-fit point are useful for downstream analysis.
 
-        The likelihood is called *eagerly* (not JIT) once per run.
+        Through the compiled function the optimiser called (:meth:`_chi2_derived_rescaled`), once per run.
         """
         if profiles is None:
             return profiles
-        derived_params = [p for p in self.likelihood.params if p.derived]
+        derived_params = self._derived_params
         # Attach parameter metadata (priors, latex, …) so downstream consumers
         # (to_stats, select, plotting) have access to it.
         profiles.params = self.likelihood.params
@@ -509,14 +536,13 @@ class Profiler:
         nruns   = profiles.nruns
         derived_arrays = {}
         for run_idx in range(nruns):
-            params_dict = {name: np.asarray(profiles.best[name][run_idx]) for name in names}
-            with use_constraints(self.constraints):
-                _, derived_dict = self.likelihood(params_dict, return_derived=True)
-            for dp in derived_params:
-                val = np.asarray(derived_dict[dp.name])
-                if dp.name not in derived_arrays:
-                    derived_arrays[dp.name] = np.empty((nruns,) + val.shape)
-                derived_arrays[dp.name][run_idx] = val
+            best = np.concatenate([np.ravel(profiles.best[name][run_idx]) for name in names])
+            _, derived_flat = self._jit_chi2_derived(jnp.asarray(self.conditioner.inverse(best)))
+            derived_flat, offset = np.asarray(derived_flat), 0
+            for param, shape in zip(derived_params, self._derived_shapes):
+                size = int(np.prod(shape, dtype='intp'))
+                derived_arrays.setdefault(param.name, np.empty((nruns,) + shape))[run_idx] = derived_flat[offset:offset + size].reshape(shape)
+                offset += size
         profiles.best.update(derived_arrays)
         return profiles
 

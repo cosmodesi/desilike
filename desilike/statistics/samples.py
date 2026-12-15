@@ -46,7 +46,11 @@ def _sort_into_grid(x, y):
     x_grid = []
     for i in range(x.shape[1]):
         x_grid.append(np.unique(x[:, i]))
-    y = y.reshape(tuple([len(x) for x in x_grid]))
+    shape = tuple([len(x) for x in x_grid])
+    if np.prod(shape) != len(y):
+        msg = f"The points do not fill a regular grid of shape {shape}."
+        raise ValueError(msg)
+    y = y.reshape(shape)
 
     return x_grid, y
 
@@ -76,7 +80,7 @@ def _merge_dictionaries(dict_1, dict_2):
     for key in dict_1.keys() & dict_2.keys():
         if dict_1[key] != dict_2[key]:
             msg = (f"Different values for key '{key}': "
-                   "{dict_1[key]} vs. {dict_2[key]}")
+                   f"{dict_1[key]} vs. {dict_2[key]}")
             raise ValueError(msg)
     dict_12 = dict_1.copy()
     dict_12.update(dict_2)
@@ -150,7 +154,7 @@ class Samples(BaseClass):
         if isinstance(key, str):
             for forbidden in [':', '/', ',']:
                 if forbidden in key:
-                    msg = "Keys cannot contain '{forbidden}'."
+                    msg = f"Keys cannot contain '{forbidden}'."
                     raise ValueError(msg)
             if isinstance(value, str) or not hasattr(value, '__len__'):
                 if self.n_samples is None:
@@ -202,7 +206,7 @@ class Samples(BaseClass):
                 latex=self.latex, meta=self.meta,
                 **{k: self[k][key] for k in self.keys})
         elif np.issubdtype(type(key), np.integer):
-            return {k: v[key] for k, v in self.data.items()}
+            return {k: self[k][key] for k in self.keys}
         else:
             raise TypeError(
                 "Data can only be accessed via strings, slices, or integers.")
@@ -251,7 +255,9 @@ class Samples(BaseClass):
         """Save samples to a file.
 
         This function supports ``csv``, and ``hdf5`` file endings. ``csv`` is
-        typically used for sharing results outside of ``desilike``.
+        typically used for sharing results outside of ``desilike``. In
+        ``csv`` files, structured data such as ``optimized`` in profiles is
+        written as one column per field, e.g., ``optimized.a``.
 
         Parameters
         ----------
@@ -275,15 +281,21 @@ class Samples(BaseClass):
         data = {key: self[key] for key in keys}
 
         if suffix == '.csv':
+            columns = {}
             for key, value in data.items():
                 if value.ndim != 1:
                     msg = f"Data for key '{key}' is multidimensional."
                     raise ValueError(msg)
-
-        if suffix == '.csv':
+                if value.dtype.names is None:
+                    columns[key] = value
+                else:
+                    # Structured data, e.g., 'optimized' in profiles, is
+                    # written as one column per field.
+                    for name in value.dtype.names:
+                        columns[f'{key}.{name}'] = value[name]
             np.savetxt(
-                filepath, np.column_stack(list(data.values())),
-                header=','.join(data.keys()), delimiter=',')
+                filepath, np.column_stack(list(columns.values())),
+                header=','.join(columns.keys()), delimiter=',')
         elif suffix in ['.hdf5', '.h5']:
             if not H5PY_INSTALLED:
                 msg = "`h5py` is required to save samples to HDF5 files."
@@ -358,6 +370,7 @@ class Samples(BaseClass):
 
         """
         params = params if params is not None else self.params
+        params = [params] if isinstance(params, str) else params
 
         means = [np.average(self[param], weights=self.weight, axis=0) for param
                  in params]
@@ -389,6 +402,7 @@ class Samples(BaseClass):
 
         """
         params = params if params is not None else self.params
+        params = [params] if isinstance(params, str) else params
 
         quantiles = [np.quantile(self[param], q, weights=self.weight, axis=0,
                                  method='inverted_cdf') for param in params]
@@ -435,13 +449,15 @@ class Samples(BaseClass):
 
         """
         params = params if params is not None else self.params
+        params = [params] if isinstance(params, str) else params
 
-        return np.cov(np.column_stack([self[key] for key in params]),
-                      aweights=self.weight, ddof=0, rowvar=False)
+        return np.atleast_2d(np.cov(
+            np.column_stack([self[key] for key in params]),
+            aweights=self.weight, ddof=0, rowvar=False))
 
     cov = covariance  # alias
 
-    def corrcoeff(self, params):
+    def corrcoeff(self, params=None):
         """Compute the correlation matrix of the sample.
 
         Parameters
@@ -462,9 +478,9 @@ class Samples(BaseClass):
 
     def copy(self):
         """Return a copy of the samples object."""
-        kwargs = {key: self.data[key].copy() for key in self.keys}
-        samples = self.__class__(latex=self.latex.copy(), meta=self.meta,
-                                 **kwargs)
+        kwargs = {key: self[key].copy() for key in self.keys}
+        samples = self.__class__(latex=self.latex.copy(),
+                                 meta=self.meta.copy(), **kwargs)
         return samples
 
     @classmethod
@@ -661,15 +677,20 @@ class Samples(BaseClass):
 
         interp = self.profile_interpolator(param)
 
-        # Find the maximum by setting the derivative to 0.
-        x = interp.derivative().roots()
-        y_max = np.amax(interp(x))
+        # Find the maximum among the grid points and where the derivative is 0.
+        x = np.concatenate([interp.x, interp.derivative().roots()])
+        y_max = np.nanmax(interp(x))
 
         roots = np.sort(interp.solve(y_max - delta))
         if np.any(np.isnan(roots)):
             msg = ("The likelihood/posterior is identical to the maximum plus "
                    "the threshold over some range.")
             raise RuntimeError(msg)
+        # A root on a grid point is found in both adjacent pieces.
+        roots = roots[np.diff(roots, prepend=-np.inf) >
+                      1e-9 * np.ptp(interp.x)]
+        if len(roots) == 0:
+            return [(np.nan, np.nan)]
 
         y_der = interp.derivative()(roots)
         if y_der[0] < 0:

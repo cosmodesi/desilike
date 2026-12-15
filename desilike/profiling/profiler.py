@@ -1,5 +1,4 @@
 """Base class for profiling."""
-# TODO: should fail if points added are outside limits
 
 import json
 from functools import partial
@@ -42,11 +41,14 @@ class Profiler(BaseClass):
         self.likelihood = likelihood
         # JIT the likelihood with JAX, if possible, as the samplers do.
         likelihood()  # initialize before jit
+        # Meaning of derived='.auto'; set after initializing, which resets it.
+        likelihood.solved_default = '.best'
         try:
             import jax
             self._likelihood = jax.jit(likelihood)
             self._likelihood({param.name: param.value for param in likelihood.varied_params})
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Any failure means that we run the likelihood uncompiled.
             self._likelihood = likelihood
         if posterior:
             self.neg_cost_key = 'log_posterior'
@@ -55,6 +57,10 @@ class Profiler(BaseClass):
         self.params = likelihood.varied_params.names()
         self.limits = {param.name: (param.limits[0], param.limits[1]) for param
                        in likelihood.varied_params}
+        for param, limits in self.limits.items():
+            if not np.all(np.isfinite(limits)):
+                msg = f"Parameter '{param}' needs finite prior limits."
+                raise ValueError(msg)
 
         self.pool = MPIPool()
         for name in ['_cost_function', '_run_optimize']:
@@ -80,7 +86,7 @@ class Profiler(BaseClass):
             self.samples = Samples(meta={'objective': self.neg_cost_key})
 
         if not hasattr(self, 'rng'):
-            if isinstance(rng, int) or rng is None:
+            if isinstance(rng, (int, np.integer)) or rng is None:
                 rng = np.random.default_rng(seed=rng)
             self.rng = rng
 
@@ -93,14 +99,22 @@ class Profiler(BaseClass):
 
     def _load(self):
         """Load internal calculations from disk."""
+        # All processes need the samples: workers run the optimizations.
+        self.samples = Samples.load(self.directory / 'samples.hdf5')
+        self._set_fixed_params()
         if self.pool.main:
-            self.samples = Samples.load(self.directory / 'samples.hdf5')
             with open(self.directory / 'rng.json', 'r') as fstream:
                 self.rng = np.random.default_rng()
                 self.rng.bit_generator.state = json.load(fstream)
 
     def _add_samples(self, samples):
         """Add samples to profile."""
+        for param in self.params:
+            values = samples[param][~samples['optimized'][param]]
+            if np.any((values < self.limits[param][0]) |
+                      (values > self.limits[param][1])):
+                msg = f"Values of '{param}' are outside its prior limits."
+                raise ValueError(msg)
         samples[self.neg_cost_key] = -np.inf
         self.samples.append(samples)
 
@@ -111,8 +125,10 @@ class Profiler(BaseClass):
             self.samples['optimized'][param], 1j,
             self.samples[param]) for param in self.params])
         self.samples = self.samples[np.unique(x, axis=0, return_index=True)[1]]
+        self._set_fixed_params()
 
-        # Get a list of dictionaries of fixed parameters.
+    def _set_fixed_params(self):
+        """Get a list of dictionaries of fixed parameters."""
         self.fixed_params = []
         for i in range(len(self.samples)):
             self.fixed_params.append({})
@@ -407,10 +423,9 @@ class Profiler(BaseClass):
             result = self.pool.map(
                 run_optimize, zip(theta_var, idx, self.rng.spawn(len(idx))))
 
-            impr = np.zeros(len(self.samples))
+            neg_cost_old = self.samples[self.neg_cost_key].copy()
             for i, (x_min, f_min, success) in zip(idx, result):
                 if f_min < -self.samples[self.neg_cost_key][i]:
-                    impr[i] = -self.samples[self.neg_cost_key][i] - f_min
                     params = self.samples[i]
                     params.update(self._vector_to_params(x_min, i))
                     params[self.neg_cost_key] = -f_min
@@ -419,6 +434,10 @@ class Profiler(BaseClass):
             if self.directory is not None:
                 self._save()
 
+            # Improvement of each sample over the whole iteration, not over
+            # the last of its starts.
+            impr = np.nan_to_num(  # 0 for samples still at -inf
+                self.samples[self.neg_cost_key] - neg_cost_old, nan=0.)
             if np.amax(impr) < tol:
                 break
 

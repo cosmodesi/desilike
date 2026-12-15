@@ -41,6 +41,7 @@ jobs:
         python -m pip install --upgrade pip
         python -m pip install ruff pytest pytest-cov pytest-mpi
         if [ "$RUNNER_OS" == "Linux" ]; then
+          sudo apt-get update
           sudo apt install libopenmpi-dev
         else
           brew install openmpi

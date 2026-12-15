@@ -200,9 +200,10 @@ def gelman_rubin(chains, n_splits=None, keys=None):
             "Cannot compute Gelman-Rubin statistic with a single sample.")
 
     if n_splits > 1:
-        chains = [split_chain for chain in chains for split_chain in
-                  np.array_split(chain, n_splits)]
-        l = n_steps / n_splits
+        # Drop the first steps so that all splits have the same length.
+        l = n_steps // n_splits
+        chains = chains[:, n_steps - l * n_splits:].reshape(
+            n_chains * n_splits, l, -1)
     else:
         l = n_steps
 

@@ -3,6 +3,7 @@ import warnings
 import numpy as np
 import lsstypes as types
 
+from desilike import Samples
 from desilike.jax import numpy as jnp
 from desilike.parameter import Parameter
 from desilike.base import BaseCalculator
@@ -10,15 +11,13 @@ from desilike.theories.galaxy_clustering.power_template import BAOExtractor, BAO
 
 
 def load_source(source, params=None, choice=None, cov=None, return_type=None):
-    """Values or covariance of ``params``, given as an array.
-
-    Replaces ``desilike.samples.load_source``, removed with ``desilike.samples``;
-    files, chains and profiles are not supported.
+    """Read the measured values or the covariance of ``params``.
 
     Parameters
     ----------
-    source : array
-        The values (1D) or the covariance (2D) of ``params``, in that order.
+    source : array or desilike.Samples
+        The values (1D) or the covariance (2D) of ``params``, in that order,
+        or samples, whose mean or covariance is used.
     params : list
         Names (or parameters) of the quantities.
     choice : bool, default=None
@@ -35,10 +34,11 @@ def load_source(source, params=None, choice=None, cov=None, return_type=None):
     """
     if params is None:
         raise ValueError('Provide the quantities of the data.')
-    if not isinstance(source, (np.ndarray, list, tuple)):
-        raise NotImplementedError('Compressed data and covariance must be given as arrays; '
-                                  'files, chains and profiles of the removed desilike.samples are not supported.')
     names = [str(param) for param in params]
+    if isinstance(source, Samples):
+        return source.covariance(names) if cov else dict(zip(names, source.mean(names)))
+    if not isinstance(source, (np.ndarray, list, tuple)):
+        raise NotImplementedError('Compressed data and covariance must be given as arrays or samples.')
     value = np.asarray(source, dtype='f8')
     shape = (len(names),) * 2 if cov else (len(names),)
     if value.shape != shape:

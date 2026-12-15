@@ -373,17 +373,20 @@ def one_dimensional_profile(
         if param_other != param:
             use = use & samples['optimized'][param_other]
 
+    # Relative to the maximum, so that the exponential does not underflow.
+    y_max = np.amax(samples[samples.meta['objective']][use])
+
     if interpolate:
         interp = samples.profile_interpolator(param)
         x = np.linspace(np.amin(samples[param][use]),
                         np.amax(samples[param][use]), 1000)
         kwargs = {} if plot_kwargs is None else plot_kwargs
-        ax.plot(x, np.exp(interp(x)), **kwargs)
+        ax.plot(x, np.exp(interp(x) - y_max), **kwargs)
 
     if scatter:
         kwargs = {} if scatter_kwargs is None else scatter_kwargs
         ax.scatter(samples[param][use], np.exp(samples[
-            samples.meta['objective']][use]), **kwargs)
+            samples.meta['objective']][use] - y_max), **kwargs)
 
     ax.set_xlabel(samples.latex.get(param, param))
     ax.set_yticks([])
@@ -438,7 +441,7 @@ def two_dimensional_profile(
         if param in params:
             use = use & ~samples['optimized'][param]
         else:
-            use = use & samples['flag_optimized'][param]
+            use = use & samples['optimized'][param]
 
     if len(levels) > 0:
         interp = samples.profile_interpolator(params)
@@ -509,12 +512,12 @@ def triangle_profile(
         params = samples.params
 
     if fig is not None:
-        axs = fig.axes
-        gs = axs.get_gridspec()
+        gs = fig.axes[0].get_gridspec()
         if gs.ncols != len(params) or gs.nrows != len(params):
             msg = (f"The provided figure must have exactly {len(params)} rows "
                    f"and {len(params)} columns.")
             raise ValueError(msg)
+        axs = np.reshape(fig.axes, (len(params), len(params)))
     else:
         fig, axs = plt.subplots(nrows=len(params), ncols=len(params),
                                 sharex='col')

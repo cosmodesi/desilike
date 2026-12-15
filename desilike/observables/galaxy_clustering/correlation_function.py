@@ -101,7 +101,10 @@ class TracerCorrelationFunctionMultipolesObservable(BaseCalculator):
             self.covariance = self.covariance.xmatch(x=x, projs=list(self.ells), method=method).view(projs=list(self.ells))
         elif isinstance(self.covariance, types.CovarianceMatrix):
             if 'observables' in self.covariance.observable.labels(return_type='keys'):
-                self.covariance = self.covariance.at.observable.get(observables=self.name)
+                labels = self.covariance.observable.labels()
+                # A single entry is used whatever its name, e.g. 'correlation2recon'.
+                name = labels[0]['observables'] if len(labels) == 1 else self.name
+                self.covariance = self.covariance.at.observable.get(observables=name)
             observable = self.to_lsstypes('data')
             self.covariance = self.covariance.at.observable.match(observable).value()
             self.nobs = getattr(self.covariance, 'nobs', None)
@@ -233,6 +236,11 @@ class TracerCorrelationFunctionMultipolesObservable(BaseCalculator):
     def plot(self, kw_theory=None, fig=None):
         """
         Plot data and theory correlation function multipoles.
+
+        The theory is the one last computed. It does not include analytically
+        solved parameters (``derived='.best'``, ``'.marg'`` or ``'.auto'``):
+        get them with ``likelihood(params, return_derived=True)``, then call
+        the likelihood with them before plotting.
 
         Parameters
         ----------

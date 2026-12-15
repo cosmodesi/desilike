@@ -191,9 +191,13 @@ class StandAloneMetropolisHastingsSampler:
             self.proposal_slow = []
 
         if cov is not None:
+            # Steps in a block of n parameters get a covariance of
+            # 2.38**2 / n times cov, optimal for Gaussian posteriors
+            # (Roberts, Gelman & Gilks 1997, Ann. Appl. Probab. 7, 110).
             self.proposer = FastSlowProposer(
-                cov * 2.38**2 / np.sqrt(len(cov)), fast=self.fast,
-                rng=self.rng)
+                cov * 2.38**2, fast=self.fast, rng=self.rng)
+            self.scale_fast = 1 / np.sqrt(max(self.proposer.n_fast, 1))
+            self.scale_slow = 1 / np.sqrt(max(self.proposer.n_slow, 1))
 
     def _compute_posterior(self, points):
         """Compute the natural logarithm of the posterior.
@@ -231,7 +235,7 @@ class StandAloneMetropolisHastingsSampler:
         """
         if len(self.proposal_fast) == 0:
             self.proposal_fast = list(np.transpose(self.proposer.propose_fast(
-                self.n_chains), axes=[1, 0, 2]))
+                self.n_chains), axes=[1, 0, 2]) * self.scale_fast)
         return self.proposal_fast.pop()
 
     def propose_slow(self):
@@ -245,11 +249,11 @@ class StandAloneMetropolisHastingsSampler:
         """
         if len(self.proposal_slow) == 0:
             self.proposal_slow = list(np.transpose(self.proposer.propose_slow(
-                self.n_chains), axes=[1, 0, 2]))
+                self.n_chains), axes=[1, 0, 2]) * self.scale_slow)
         proposal_drag = []
         for _ in range(self.f_drag):
             proposal_drag += list(np.transpose(self.proposer.propose_fast(
-                self.n_chains), axes=[1, 0, 2]))
+                self.n_chains), axes=[1, 0, 2]) * self.scale_fast)
         return self.proposal_slow.pop(), proposal_drag
 
     def make_one_step(self):
@@ -290,10 +294,11 @@ class StandAloneMetropolisHastingsSampler:
             x = [np.zeros(self.pos.shape)]
             log_p_new = [log_p_prop]
             log_p_old = [self.log_p]
+            blobs_new = blobs_prop
 
             # Run a mini MCMC chain on x, the fast parameter.
             for i, step in enumerate(steps_drag, start=1):
-                log_p_new_prop, blobs_prop = self._compute_posterior(
+                log_p_new_prop, blobs_new_prop = self._compute_posterior(
                     y_new + x[-1] + step)
                 log_p_old_prop = self._compute_posterior(
                     y_old + x[-1] + step)[0]
@@ -306,9 +311,12 @@ class StandAloneMetropolisHastingsSampler:
                     np.where(accept, log_p_new_prop, log_p_new[-1]))
                 log_p_old.append(
                     np.where(accept, log_p_old_prop, log_p_old[-1]))
+                blobs_new = np.where(
+                    accept[:, None], blobs_new_prop, blobs_new)
 
             pos_prop = y_new + x[-1]
             log_p_prop = log_p_new[-1]
+            blobs_prop = blobs_new
             p_accept = np.exp(np.mean(log_p_new, axis=0) -
                               np.mean(log_p_old, axis=0))
 
@@ -392,9 +400,7 @@ class MetropolisHastingsSampler(MarkovChainSampler):
             directory=directory)
 
         fast = [] if fast is None else fast
-
-        for i in range(len(fast)):
-            fast[i] = self.varied_params.index(fast[i])
+        fast = [self.varied_params.index(name) for name in fast]
 
         self.sampler = StandAloneMetropolisHastingsSampler(
             self._compute_posterior, fast=fast, f_fast=f_fast, f_drag=f_drag,
@@ -420,12 +426,13 @@ class MetropolisHastingsSampler(MarkovChainSampler):
             self.sampler.update(
                 pos=samples, log_p=log_post, blobs=derived)
 
-        self._extend(*self.sampler.make_n_steps(n_steps))
-
-        if len(self.chains[0]) < self.adaptation_steps:
+        # Adapt before the steps, so that continued chains start adapted.
+        if 1 < len(self.chains[0]) < self.adaptation_steps:
             cov = np.mean([chain.covariance(self.varied_params)
                            for chain in self.chains], axis=0)
             try:
                 self.sampler.update(cov=cov)
             except np.linalg.LinAlgError:
                 pass  # matrix was not positive definite
+
+        self._extend(*self.sampler.make_n_steps(n_steps))

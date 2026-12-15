@@ -9,7 +9,11 @@ from .base import StaticSampler
 
 
 class GridSampler(StaticSampler):
-    """A simple grid sampler."""
+    """A simple grid sampler.
+
+    The weights are the posterior at each grid point. For a non-uniform grid,
+    add the logarithm of the cell volumes to ``log_weight``.
+    """
 
     def get_samples(self, grid=11):
         """Get samples on the grid.

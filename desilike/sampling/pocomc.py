@@ -85,11 +85,18 @@ class PocoMCSampler(PopulationSampler):
 
         super().__init__(likelihood, rng=rng, directory=directory)
 
+        # pocoMC cannot handle empty blobs, i.e., no derived parameters.
+        log_likelihood = self._compute_likelihood
+        if self.n_derived == 0:
+            log_likelihood = self.pool.cache_function(
+                lambda sample: self._compute_likelihood(sample)[0],
+                '_compute_log_likelihood')
+
         if self.mpicomm.rank == 0:
             prior = Prior(self.likelihood.varied_params)
             kwargs = _update_parameters(
                 kwargs, 'pocoMC', prior=prior,
-                likelihood=self._compute_likelihood, n_dim=self.n_dim,
+                likelihood=log_likelihood, n_dim=self.n_dim,
                 pool=self.pool, output_dir=self.directory,
                 random_state=self.rng.integers(2**32 - 1))
             self.sampler = pocomc.Sampler(**kwargs)
@@ -137,9 +144,13 @@ class PocoMCSampler(PopulationSampler):
             save_every=1 if self.directory is not None else None)
 
         self.sampler.run(**kwargs)
-        samples, weights, logl, logp, blobs = self.sampler.posterior(
-            return_blobs=True)
-        extras = {'log_weight': np.log(weights), 'log_posterior': logp,
-                  'log_likelihood': logl}
+        if self.n_derived > 0:
+            samples, weights, logl, logp, blobs = self.sampler.posterior(
+                return_blobs=True)
+        else:
+            samples, weights, logl, logp = self.sampler.posterior()
+            blobs = np.zeros((len(samples), 0))
+        extras = {'log_weight': np.log(weights), 'log_likelihood': logl,
+                  'log_prior': logp}
 
-        return samples, blobs, extras
+        return samples, blobs.reshape(len(samples), -1), extras

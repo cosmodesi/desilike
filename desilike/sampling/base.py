@@ -73,6 +73,7 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
 
         """
         self.likelihood = likelihood
+        likelihood.solved_default = '.marg'  # meaning of derived='.auto'
         self.varied_params = self.likelihood.varied_params.names()
         self.n_dim = len(self.varied_params)
         params = (
@@ -109,7 +110,7 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
                 pass
 
         if not hasattr(self, 'rng'):
-            if isinstance(rng, int) or rng is None:
+            if isinstance(rng, (int, np.integer)) or rng is None:
                 rng = np.random.default_rng(seed=rng)
             self.rng = rng
 
@@ -119,14 +120,16 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
         """JIT the likelihood with JAX, if possible."""
         rng = np.random.default_rng(seed=42)
 
-        def get_start(size=1):
+        def get_start():
+            # Use scalars, as the samplers do, because arrays of shape (1,)
+            # do not broadcast through every theory.
             toret = {}
             for param in self.likelihood.varied_params:
                 if param.ref.is_proper():
-                    value = param.ref.sample(size=size, random_state=rng)
+                    value = param.ref.sample(random_state=rng)
                 else:
-                    value = np.full(size, param.value)
-                toret[param.name] = value
+                    value = param.value
+                toret[param.name] = np.float64(value)
             return toret
 
         self.likelihood()  # initialize before jit
@@ -140,7 +143,7 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
             if self.mpicomm.rank == 0:
                 self.log_info("Successfully jit input likelihood.")
         except:  # noqa: E722
-            self._likelihood = likelihood
+            self._likelihood = self.likelihood
             if self.mpicomm.rank == 0:
                 self.log_info("Could *not* jit input likelihood.")
 
@@ -159,7 +162,7 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
 
         """
         return np.array([param.prior.ppf(x) for param, x in zip(
-            self.likelihood.all_params, sample)])
+            self.likelihood.varied_params, sample)])
 
     def _compute_prior(self, sample):
         """
@@ -253,8 +256,10 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
         derived = [derived[i].reshape((-1, ) + shape) for i, shape in
                    enumerate(self.derived_shapes)]
         derived = dict(zip(self.derived_params, derived))
+        latex = {param.name: param.latex(inline=True) for param in
+                 self.likelihood.all_params if param.name in samples | derived}
 
-        samples = Samples(**(samples | derived))
+        samples = Samples(latex=latex, **(samples | derived))
         for key, value in kwargs.items():
             samples[key] = value
 
@@ -276,6 +281,9 @@ class BaseSampler(BaseClass, ABC, metaclass=BaseSamplerMeta):
 
 class StaticSampler(BaseSampler):
     """Class defining common functions used by static samplers."""
+
+    # Whether samples were read from disk.
+    _loaded = False
 
     @abstractmethod
     def get_samples(self, **kwargs):
@@ -308,7 +316,7 @@ class StaticSampler(BaseSampler):
             Posterior samples.
 
         """
-        if not hasattr(self, 'results'):
+        if not self._loaded:
             # Do the calculations.
             samples = self.get_samples(**kwargs)
             log_prior = np.array(self.pool.map(self._compute_prior, samples))
@@ -334,6 +342,7 @@ class StaticSampler(BaseSampler):
         """Read internal calculations from disk."""
         if self.pool.main:
             self.samples = Samples.load(self.directory / 'samples.hdf5')
+            self._loaded = True
 
 
 class PopulationSampler(BaseSampler):
@@ -375,7 +384,16 @@ class PopulationSampler(BaseSampler):
 
         """
         samples, derived, extras = self._run(**kwargs)
-        return self._array_to_samples(samples, derived, **extras)
+        log_evidence = extras.pop('log_evidence', None)
+        if 'log_prior' not in extras:
+            extras['log_prior'] = np.array(
+                self.pool.map(self._compute_prior, samples))
+        extras['log_posterior'] = (
+            extras['log_likelihood'] + extras['log_prior'])
+        samples = self._array_to_samples(samples, derived, **extras)
+        if log_evidence is not None:
+            samples.meta['log_evidence'] = float(log_evidence)
+        return samples
 
 
 class MarkovChainSampler(BaseSampler):
@@ -463,7 +481,7 @@ class MarkovChainSampler(BaseSampler):
         if max_init_attempts is None:
             max_init_attempts = sys.maxsize
 
-        for i in range(1, max_init_attempts + 1):
+        for attempt in range(1, max_init_attempts + 1):
 
             # Draw random samples.
             samples = np.zeros((self.n_chains, self.n_dim))
@@ -478,8 +496,10 @@ class MarkovChainSampler(BaseSampler):
             log_post = np.array([r[0] for r in results])
             derived = np.array([r[1] for r in results])
 
-            # Accept those with finite posterior.
+            # Accept those with finite posterior, up to the number of chains.
             for i in np.arange(self.n_chains)[np.isfinite(log_post)]:
+                if len(self.chains) == self.n_chains:
+                    break
                 chain = self._array_to_samples(
                     np.atleast_2d(samples[i]), np.atleast_2d(derived[i]),
                     log_posterior=np.atleast_1d(log_post[i]))
@@ -488,8 +508,9 @@ class MarkovChainSampler(BaseSampler):
             if len(self.chains) >= self.n_chains:
                 break
 
-            if i == max_init_attempts:
-                msg = f"Could not find finite posterior after {i} attempts."
+            if attempt == max_init_attempts:
+                msg = ("Could not find finite posterior after "
+                       f"{attempt} attempts.")
                 raise ValueError(msg)
 
     @property
@@ -558,8 +579,12 @@ class MarkovChainSampler(BaseSampler):
 
         """
         if isinstance(burn_in, float):
-            burn_in = int(burn_in) * len(self.chains[0])
+            burn_in = int(burn_in * len(self.chains[0]))
         chains = [chain[burn_in:] for chain in self.chains]
+        # Gelman-Rubin splits each chain in two, needing two steps per half.
+        if len(chains[0]) < 4:
+            self.log_info('Too few steps after burn-in to check convergence.')
+            return False
 
         self.log_info('Diagnostics:')
 
@@ -571,7 +596,8 @@ class MarkovChainSampler(BaseSampler):
         #else:
         #    nsplits = None
 
-        if gelman_rubin != float('inf') and getattr(self, 'ensemble', False):
+        if (gelman_rubin not in [None, float('inf')] and
+                getattr(self, 'ensemble', False)):
             msg = "Gelman-Rubin is not strictly valid for ensemble samplers."
             warnings.warn(msg)
 
@@ -649,6 +675,11 @@ class MarkovChainSampler(BaseSampler):
         """
         if len(self.chains) == 0:
             self._initialize(max_init_attempts=max_init_attempts)
+        elif self.checks:
+            # Earlier checks may have used other criteria: redo the last one,
+            # so that a stricter run continues and an identical one does not.
+            self.checks[-1] = self._check(
+                burn_in=burn_in, gelman_rubin=gelman_rubin, ess=ess)
 
         if self.directory is None:
             save_every = check_every  # Don't stop to save.
@@ -691,7 +722,7 @@ class MarkovChainSampler(BaseSampler):
             self._save()
 
         if isinstance(burn_in, float):
-            burn_in = int(burn_in) * len(self.chains[0])
+            burn_in = int(burn_in * len(self.chains[0]))
         chains = [chain[burn_in:] for chain in self.chains]
 
         if concatenate:

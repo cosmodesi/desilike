@@ -1,5 +1,6 @@
 """Module implementing the zeus sampler."""
 
+import logging
 import warnings
 
 import numpy as np
@@ -61,12 +62,24 @@ class ZeusSampler(MarkovChainSampler):
         super().__init__(likelihood, n_chains=n_walkers, chains=chains,
                          rng=rng, directory=directory)
 
+        # zeus cannot handle empty blobs, i.e., no derived parameters.
+        logprob_fn = self._compute_posterior
+        if self.n_derived == 0:
+            logprob_fn = self.pool.cache_function(
+                lambda sample: self._compute_posterior(sample)[0],
+                '_compute_log_posterior')
+
         if self.mpicomm.rank == 0:
             kwargs = _update_parameters(
-                kwargs, 'zeus', nwalkers=n_walkers, ndim=self.n_dim,
-                logprob_fn=self._compute_posterior, pool=self.pool, args=None,
+                kwargs, 'zeus', nwalkers=self.n_chains, ndim=self.n_dim,
+                logprob_fn=logprob_fn, pool=self.pool, args=None,
                 kwargs=None, vectorize=False)
+            # zeus resets the root logger: restore its handlers and level.
+            root = logging.getLogger()
+            handlers, level = root.handlers[:], root.level
             self.sampler = zeus.EnsembleSampler(**kwargs)
+            root.handlers = handlers
+            root.setLevel(level)
 
             if rng is not None:
                 warnings.warn("Zeus does not support random seeds. Results "
@@ -85,11 +98,13 @@ class ZeusSampler(MarkovChainSampler):
         samples = np.zeros((self.n_chains, n_steps, self.n_dim))
         derived = np.zeros((self.n_chains, n_steps, self.n_derived))
         log_post = np.zeros((self.n_chains, n_steps))
+        blobs0 = np.squeeze(blobs0) if self.n_derived > 0 else None
         for i, state in enumerate(self.sampler.sample(
-                start, log_prob0=log_prob0, blobs0=np.squeeze(blobs0),
+                start, log_prob0=log_prob0, blobs0=blobs0,
                 iterations=n_steps, progress=False)):
             samples[:, i, :] = state[0]
-            derived[:, i, :] = state[2].reshape(self.n_chains, -1)
+            if self.n_derived > 0:
+                derived[:, i, :] = state[2].reshape(self.n_chains, -1)
             log_post[:, i] = state[1]
 
         self._extend(samples, derived, log_post)

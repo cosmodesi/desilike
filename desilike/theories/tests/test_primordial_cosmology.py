@@ -636,7 +636,7 @@ class TestACECosmology:
 _Z_GRID = np.expm1(np.linspace(0., np.log1p(55.), 200))
 _K_GRID = np.geomspace(1e-4, 10., 200)
 _RANGES = {'z': (0., 3.), 'logA': (2.9, 3.2), 'n_s': (0.94, 1.), 'H0': (60., 78.), 'omega_b': (0.0215, 0.0235),
-           'omega_cdm': (0.03, 0.18), 'beta': (-0.5, 0.5)}
+           'omega_cdm': (0.03, 0.18), 'beta': (-0.5, 0.5), 'omega_cdm_early': (0.10, 0.14)}
 _BACKGROUND = ['background.efunc', 'background.comoving_transverse_distance', 'background.Omega_cdm', 'background.Omega_de', 'background.growth_rate']
 _TABLE_SOURCE = '''
 import jax.numpy as jnp
@@ -860,6 +860,53 @@ class TestACECosmologyCustomLeaves:
         for beta in (0.1, 0.4):
             cosmo, values = self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='cut', beta=beta)
             assert np.isclose(float(cosmo.training_range.value), max(beta - 2. * values['omega_cdm'], 0.))
+
+    # as generation writes it for IDEModel1 + w0 + wa: the fixed settings (m_ncdm, not desilike's 0.0599999), w0 / wa left to the parameters
+    _EARLY_CDM = {'dark_energy_model': 'IDEModel1', 'z_e': 1100., 'T_cmb': 2.7255, 'N_eff': 3.044, 'num_massive_neutrinos': 1, 'm_ncdm': 0.06}
+    _EARLY_SOURCE = 'import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n    return jnp.array([input_params[2]])\n'
+
+    def test_omega_cdm_early(self, jaxace, ide_emulator_dir):
+        """Option B: a network taking omega_cdm_early gets it computed from the sampled omega_cdm (also as a derived parameter), clipped
+        to its training range, whose excess is the ace_range violation; omega_cdm is not reported as an ignored parameter."""
+        import warnings
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter
+        from desilike.theories.ide_early_cdm import omega_cdm_early
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        _write_leaf(ide_emulator_dir / 'early' / 'rdrag', ['H0', 'omega_b', 'omega_cdm_early', 'beta'], ['thermodynamics.rs_drag'], 1,
+                    self._EARLY_SOURCE, early_cdm=self._EARLY_CDM)
+        cosmo = ACECosmology(engine={'background': 'early'}, base_dir=ide_emulator_dir, fiducial='DESI')
+        params = get_params(cosmo)
+        params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+        params.set(Parameter('omega_cdm_early', value=0., derived=True))
+        cosmo.update(params=params, requirements={'thermodynamics.rs_drag': None})
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            pipe = build(cosmo)
+        assert not [str(warning.message) for warning in caught if 'omega_cdm' in str(warning.message)]
+        values = {param.name: float(param._value) for param in get_params(cosmo)}
+        for omega_cdm in (0.12, 0.17):
+            _, deriveds = pipe({**values, 'omega_cdm': omega_cdm}, return_derived=True)
+            expected = float(omega_cdm_early(omega_cdm, values['omega_b'], values['h'], 0.1, w0=values['w0_fld'], wa=values['wa_fld'], **self._EARLY_CDM))
+            clipped = min(expected, _RANGES['omega_cdm_early'][1])
+            assert np.isclose(float(cosmo.get('thermodynamics.rs_drag')), clipped, rtol=1e-12)
+            assert np.isclose(float(deriveds['omega_cdm_early']), clipped, rtol=1e-12)
+            violation = max(expected - _RANGES['omega_cdm_early'][1], 0.) / np.diff(_RANGES['omega_cdm_early'])[0]
+            assert np.isclose(float(cosmo.training_range.value), violation, rtol=1e-10, atol=1e-14)
+        assert violation > 0.
+
+    def test_omega_cdm_early_metadata(self, jaxace, ide_emulator_dir):
+        """Option B: networks taking omega_cdm_early must all declare the same 'early_cdm' settings."""
+        inputs = ['H0', 'omega_b', 'omega_cdm_early', 'beta']
+        _write_leaf(ide_emulator_dir / 'early' / 'rdrag', inputs, ['thermodynamics.rs_drag'], 1, self._EARLY_SOURCE, early_cdm=self._EARLY_CDM)
+        _write_leaf(ide_emulator_dir / 'early' / 'sigma8', inputs, ['params.sigma8'], 1, self._EARLY_SOURCE,
+                    early_cdm=self._EARLY_CDM | {'dark_energy_model': 'IDEModel2'})
+        _write_leaf(ide_emulator_dir / 'missing' / 'rdrag', inputs, ['thermodynamics.rs_drag'], 1, self._EARLY_SOURCE)
+        with pytest.raises(ValueError, match="must declare the same 'early_cdm'"):
+            self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None, 'params.sigma8': None}, engine='early')
+        with pytest.raises(ValueError, match="must declare the same 'early_cdm'"):
+            self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='missing')
 
 
 def test_lensing_settings_camb_fork(monkeypatch):

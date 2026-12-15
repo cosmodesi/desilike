@@ -1282,8 +1282,12 @@ def _find_capse_metadata(emulator_dir):
         else:
             linear_constraints.append((parsed[0], parsed[1], (1.,) * len(parsed[0])))
     outputs = ['harmonic.lensed_cl'] + (['harmonic.lens_potential_cl'] if 'PP' in spectra else [])
+    # IDE MOD (option B): the omega_cdm_early settings (see _find_custom_metadata), the same for every spectrum
+    early_cdm = [json.loads((emulator_dir / name / 'nn_setup.json').read_text()).get('emulator_description', {}).get('early_cdm') for name in spectra]
+    if any(value != early_cdm[0] for value in early_cdm):
+        raise ValueError(f"Capse-style emulator {emulator_dir}: the spectra {spectra} declare different 'early_cdm' {early_cdm}")
     return dict(kind='jaxcapse', inputs=list(inputs), outputs=outputs, ranges=ranges,
-                ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints)
+                ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints, early_cdm=early_cdm[0])
 
 
 def _parse_linear_constraint(text):
@@ -1313,7 +1317,9 @@ def _find_custom_metadata(leaf_dir):
     units); 'network_input', the parameters behind the rows of inminmax.npy when a preprocessing drops some inputs
     (default 'input'), which give the training ranges; and 'growth', whether a pk postprocessing takes the growth factor
     (default True; False spares the w0wa growth ODE); 'linear_constraints', cuts of the training domain as
-    [{'coefficients': {name: c}, 'bound': b}] (sum of c * name < b). The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one
+    [{'coefficients': {name: c}, 'bound': b}] (sum of c * name < b); 'early_cdm', when 'omega_cdm_early' is an input, the keyword
+    arguments of :func:`~desilike.theories.ide_early_cdm.omega_cdm_early` the training held fixed (w0, wa and m_ncdm, if absent, are
+    the parameters w0_fld, wa_fld and m_ncdm). The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one
     evaluation gives every output on that z grid, flattened row by row) or 'scalar' (one value per output, at each z if 'z' is an input)."""
     import json
     with open(leaf_dir / 'nn_setup.json') as file:
@@ -1336,7 +1342,7 @@ def _find_custom_metadata(leaf_dir):
     else:
         leaf = 'scalar' if z_grid is None else 'table'
     return dict(kind=None, leaf=leaf, inputs=inputs, outputs=outputs, ranges=ranges, growth=bool(description.get('growth', True)), z_grid=z_grid,
-                z_range=z_range, linear_constraints=linear_constraints)
+                z_range=z_range, linear_constraints=linear_constraints, early_cdm=description.get('early_cdm'))
 
 
 # Requirement keys a leaf serves under another name: rs_drag does not depend on of= (the derived rs_drag asks it of delta_cb).
@@ -1549,6 +1555,7 @@ class ACECosmology(PrimordialCosmology):
         # computed at clipped inputs and stay finite.
         self.training_range = Constraint('ace_range', scale=0.01, description='distance outside the ACE emulators training domain')
         self._linear_constraints = []
+        self._early_cdm = None  # IDE MOD (option B): settings of an omega_cdm_early input, from the emulators
 
     @classmethod
     def propose_params(cls, *args, engine='isitgr', fiducial='DESI', **kwargs):
@@ -1818,6 +1825,8 @@ class ACECosmology(PrimordialCosmology):
         covered = set(metadata['inputs'])
         if 'H0' in covered:
             covered |= {'h', 'theta_MC_100'}
+        if 'omega_cdm_early' in covered:  # IDE MOD (option B): computed from omega_cdm
+            covered.add('omega_cdm')
         relevant = set(_PACKAGED_COSMO_PARAMS)
         if metadata.get('kind', None) is None:
             relevant |= set(self._model_params())
@@ -1876,7 +1885,7 @@ class ACECosmology(PrimordialCosmology):
                     name = method_key[len('params.'):]
                     model_params = self._model_params()
                     if model_params and (method_key.startswith('background.')
-                                         or (method_key.startswith('params.') and name not in self.params and name not in ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm'))):
+                                         or (method_key.startswith('params.') and name not in self.params and name not in ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early'))):
                         # these quantities are fixed by the inputs whatever the model; anything else comes out of cosmoprimo / jaxace
                         warnings.warn(f'{method_key} is not served by any emulator: it falls back on cosmoprimo / jaxace, '
                                       f'which ignore the varied parameter(s) {model_params}')
@@ -1913,6 +1922,12 @@ class ACECosmology(PrimordialCosmology):
             for constraint in self._emulator_metadata[emulator_key].get('linear_constraints', []):
                 if constraint not in self._linear_constraints:
                     self._linear_constraints.append(constraint)
+        # IDE MOD (option B): the settings of the omega_cdm_early input, which every network taking it must share
+        early_cdm = {emulator_key: self._emulator_metadata[emulator_key].get('early_cdm') for emulator_key in self._loaded_emulators
+                     if 'omega_cdm_early' in self._emulator_metadata[emulator_key]['inputs']}
+        if any(value is None or value != next(iter(early_cdm.values())) for value in early_cdm.values()):
+            raise ValueError(f"emulators taking omega_cdm_early must declare the same 'early_cdm' in their emulator_description, got {early_cdm}")
+        self._early_cdm = next(iter(early_cdm.values()), None)
         _warn_priors_beyond_ranges(self.params, self._param_clip_ranges)
 
     def __call__(self):
@@ -1955,6 +1970,22 @@ class ACECosmology(PrimordialCosmology):
                     omega_m = clipped_values.get('omega_cdm', 0.) + clipped_values.get('omega_b', 0.) + clipped_values.get('m_ncdm', 0.) / 93.14
                     return omega_m / clipped_values['h'] ** 2
                 raise KeyError(f'cannot resolve parameter {name!r}')
+
+        if self._early_cdm is not None:
+            # IDE MOD (option B): the networks' CDM input, the early dark matter, from the parameters and the settings the training held fixed
+            from .ide_early_cdm import omega_cdm_early
+            converted_get_param, early_cdm = get_param, []
+
+            def get_param(name):
+                if name != 'omega_cdm_early':
+                    return converted_get_param(name)
+                if not early_cdm:
+                    kwargs = dict(self._early_cdm)
+                    for kwarg, param_name in [('w0', 'w0_fld'), ('wa', 'wa_fld'), ('m_ncdm', 'm_ncdm')]:
+                        if kwarg not in kwargs:
+                            kwargs[kwarg] = converted_get_param(param_name)
+                    early_cdm.append(omega_cdm_early(*(converted_get_param(param_name) for param_name in ('omega_cdm', 'omega_b', 'h', 'beta')), **kwargs))
+                return early_cdm[0]
 
         if clip_ranges:
             unclipped_get_param = get_param

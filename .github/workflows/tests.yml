@@ -42,7 +42,7 @@ jobs:
         python -m pip install ruff pytest pytest-cov pytest-mpi
         if [ "$RUNNER_OS" == "Linux" ]; then
           sudo apt-get update
-          sudo apt install libopenmpi-dev
+          sudo apt install libopenmpi-dev libhdf5-dev
         else
           brew install openmpi
           brew install libomp

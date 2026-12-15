@@ -237,6 +237,11 @@ class TracerPowerSpectrumMultipolesObservable(BaseCalculator):
         """
         Plot data and theory power spectrum multipoles.
 
+        The theory is the one last computed. It does not include analytically
+        solved parameters (``derived='.best'``, ``'.marg'`` or ``'.auto'``):
+        get them with ``likelihood(params, return_derived=True)``, then call
+        the likelihood with them before plotting.
+
         Parameters
         ----------
         scaling : str, default='kpk'

@@ -91,10 +91,10 @@ class LINXBBNLikelihood(GaussianLikelihood):
         Abundance calculator. If ``None``, defaults to ``LINXAbundances(cosmo=cosmo)``.
     cosmo : PrimordialCosmology, default=None
         Cosmology calculator, used only when ``theory`` is ``None``.
-    measurements : list, default=('Aver2021', 'Cooke2018')
+    measurements : list, default=('Aver2026', 'Cooke2018')
         Keys of :data:`BBN_MEASUREMENTS` ('Aver2015', 'Aver2021', 'Aver2026', 'Cooke2018'), or ``(quantity, mean, std)`` tuples.
     """
-    def __init__(self, theory=None, cosmo=None, measurements=('Aver2021', 'Cooke2018')):
+    def __init__(self, theory=None, cosmo=None, measurements=('Aver2026', 'Cooke2018')):
         if theory is None:
             from desilike.theories.bbn import LINXAbundances
             theory = LINXAbundances(cosmo=cosmo)

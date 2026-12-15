@@ -59,7 +59,7 @@ class EmceeSampler(MarkovChainSampler):
 
         if self.mpicomm.rank == 0:
             kwargs = _update_parameters(
-                kwargs, 'emcee', nwalkers=n_walkers, ndim=self.n_dim,
+                kwargs, 'emcee', nwalkers=self.n_chains, ndim=self.n_dim,
                 log_prob_fn=self._compute_posterior, pool=self.pool, args=None,
                 kwargs=None, vectorize=False)
             self.sampler = emcee.EnsembleSampler(**kwargs)
@@ -74,6 +74,8 @@ class EmceeSampler(MarkovChainSampler):
 
         """
         samples, derived, log_post = self._state
+        if self.n_derived == 1:  # emcee squeezes single blobs.
+            derived = derived[:, 0]
 
         initial_state = emcee.State(
             samples, blobs=derived, log_prob=log_post,

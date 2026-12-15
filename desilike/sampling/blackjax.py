@@ -211,11 +211,17 @@ class BlackJAXSampler(MarkovChainSampler):
 
 
 class HMCSampler(BlackJAXSampler):
-    """Wrapper for Hamiltonian Monte-Carlo (HMC)."""
+    """Wrapper for Hamiltonian Monte-Carlo (HMC).
+
+    By default, ``run`` first adapts the step size and the inverse mass matrix
+    for 1000 steps, as ``blackjax.window_adaptation`` does, replacing the
+    values given at initialization. Pass ``adaptation_steps=0`` to keep them.
+    """
 
     kernel_type = 'hmc'
     adaptable_args = ('step_size', 'inverse_mass_matrix')
     adaptation_fn = 'window_adaptation'
+    default_adaptation_steps = 1000
 
     def __init__(self, likelihood, n_chains=1, chains=None, step_size=1e-3,
                  inverse_mass_matrix=None, num_integration_steps=60, rng=None,
@@ -265,6 +271,10 @@ class HMCSampler(BlackJAXSampler):
 class NoUTurnSampler(BlackJAXSampler):
     """Wrapper for No-U-Turn Sampler (NUTS).
 
+    By default, ``run`` first adapts the step size and the inverse mass matrix
+    for 1000 steps, as ``blackjax.window_adaptation`` does, replacing the
+    values given at initialization. Pass ``adaptation_steps=0`` to keep them.
+
     .. rubric:: References
 
     - `NUTS paper <https://www.jmlr.org/papers/volume15/hoffman14a/hoffman14a.
@@ -275,6 +285,7 @@ class NoUTurnSampler(BlackJAXSampler):
     kernel_type = 'nuts'
     adaptable_args = ('step_size', 'inverse_mass_matrix')
     adaptation_fn = 'window_adaptation'
+    default_adaptation_steps = 1000
 
     def __init__(self, likelihood, n_chains=1, chains=None, step_size=1e-3,
                  inverse_mass_matrix=None, rng=None, directory=None, **kwargs):
@@ -329,7 +340,7 @@ class MCLMCSampler(BlackJAXSampler):
     """
 
     kernel_type = 'mclmc'
-    adaptable_args = ('L', 'step_size')
+    adaptable_args = ('L', 'step_size', 'inverse_mass_matrix')
     adaptation_fn = 'mclmc_find_L_and_step_size'
 
     def __init__(self, likelihood, n_chains=1, chains=None, L=1.,
@@ -363,3 +374,40 @@ class MCLMCSampler(BlackJAXSampler):
 
         super().__init__(likelihood, n_chains=n_chains, chains=chains, rng=rng,
                          directory=directory)
+
+    def _adapt(self, steps):
+        """Tune ``L``, the step size and a diagonal mass matrix.
+
+        ``blackjax.mclmc_find_L_and_step_size`` does not follow the interface
+        of the HMC and NUTS adaptation: it takes a kernel builder and an
+        initial state.
+
+        Parameters
+        ----------
+        steps : int
+            How many steps to run for the adaptation.
+
+        """
+        logdensity_fn = self.compute_posterior_without_derived
+        initial_position = {key: self.chains[0][key][-1].astype(
+            jax.numpy.float64) for key in self.varied_params}
+        init_key, tune_key = jax.random.split(
+            jax.random.PRNGKey(self.rng.integers(2**32)))
+        state = blackjax.mcmc.mclmc.init(
+            position=initial_position, logdensity_fn=logdensity_fn,
+            rng_key=init_key)
+        kernel = blackjax.mcmc.mclmc.build_kernel(**{
+            key: value for key, value in self.kernel_args.items()
+            if key in ('integrator', 'desired_energy_var_max_ratio')})
+        # Three tuning stages; with diagonal preconditioning the second runs
+        # a third longer, so 0.3 + 0.4 + 0.3 of ``steps`` in total.
+        _, parameters, _ = self.adaptation_fn(
+            kernel, steps, state, tune_key, logdensity_fn=logdensity_fn,
+            frac_tune1=0.3, frac_tune2=0.3, frac_tune3=0.3,
+            diagonal_preconditioning=True)
+        self.kernel_args.update(
+            L=parameters.L, step_size=parameters.step_size,
+            inverse_mass_matrix=parameters.inverse_mass_matrix)
+        self.kernel = self.kernel_type(logdensity_fn, **self.kernel_args)
+        self.make_steps = self.pool.cache_function(
+            make_steps_factory(self.kernel.step), 'make_steps')

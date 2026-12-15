@@ -78,4 +78,5 @@ class NautilusSampler(PopulationSampler):
         samples, log_w, log_l, blobs = self.sampler.posterior(
             return_blobs=True)
         return samples, blobs.reshape(len(samples), -1), {
-            'log_weight': log_w, 'log_likelihood': log_l}
+            'log_weight': log_w, 'log_likelihood': log_l,
+            'log_evidence': self.sampler.log_z}

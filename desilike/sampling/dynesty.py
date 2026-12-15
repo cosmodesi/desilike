@@ -104,4 +104,5 @@ class DynestySampler(PopulationSampler):
         results = self.sampler.results
 
         return results.samples, results['blob'], {
-            'log_weight': results['logwt'], 'log_likelihood': results['logl']}
+            'log_weight': results['logwt'], 'log_likelihood': results['logl'],
+            'log_evidence': results['logz'][-1]}

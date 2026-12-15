@@ -183,3 +183,82 @@ def test_sort_into_grid():
     assert np.all(x2 == result[0][1])
     assert np.all(x3 == result[0][2])
     assert np.all(y == result[1])
+
+
+@pytest.mark.mpi_skip
+def test_gelman_rubin_uneven_splits():
+    # The Gelman-Rubin statistic works for chains whose length is not a
+    # multiple of the number of splits.
+
+    chain = np.random.default_rng(42).normal(size=301)
+    assert np.isclose(statistics.diagnostics.gelman_rubin(chain),
+                      statistics.diagnostics.gelman_rubin(chain[1:]))
+
+
+def get_profile(x, y):
+    # One-dimensional profile of a parameter 'a', as returned by a profiler.
+    return statistics.Samples(
+        a=x, log_posterior=y, optimized=np.zeros(len(x), dtype=[('a', bool)]),
+        meta=dict(objective='log_posterior'))
+
+
+@pytest.mark.mpi_skip
+def test_interval():
+    # Intervals of profiles: NaN for bounds outside the grid, a maximum at
+    # the edge of the grid, and one root on a grid point.
+
+    x = np.linspace(-1, 1, 5)
+    assert np.all(np.isnan(get_profile(x, -0.5 * x**2).interval('a', 2)))
+
+    x = np.linspace(0.1, 3, 11)
+    bounds = get_profile(x, -0.5 * x**2).interval('a', 0.5)
+    assert np.isnan(bounds[0][0])
+    assert np.isclose(bounds[0][1], np.sqrt(1.01))
+
+    m, s = 0.445183, 0.0862  # the threshold falls on a grid point
+    x = m + s * np.linspace(-4, 4, 9)
+    bounds = get_profile(x, -0.5 * ((x - m) / s)**2).interval('a', 0.5)
+    assert np.allclose(bounds, [(m - s, m + s)])
+
+
+@pytest.mark.mpi_skip
+def test_one_dimensional_profile():
+    # Profiles are plotted relative to their maximum, so that very low
+    # log-likelihoods do not underflow.
+
+    x = np.linspace(-3, 3, 7)
+    fig, ax = plt.subplots()
+    statistics.plotting.one_dimensional_profile(
+        get_profile(x, -2000 - 0.5 * x**2), 'a', ax=ax)
+    assert np.isclose(np.amax(ax.lines[0].get_ydata()), 1, atol=1e-3)
+
+
+@pytest.mark.mpi_skip
+def test_samples_access():
+    # Rows after concatenating, single parameters as strings, copies and
+    # the correlation of all parameters.
+
+    rng = np.random.default_rng(42)
+    samples = statistics.Samples(a=rng.normal(size=10),
+                                 b=rng.normal(size=10), meta=dict(k=1))
+    combined = statistics.Samples.concatenate([samples, samples])
+    assert combined[12] == samples[2]
+    assert np.isclose(samples.mean('a')[0], np.mean(samples['a']))
+    assert samples.covariance('a').shape == (1, 1)
+    assert samples.corrcoeff().shape == (2, 2)
+    copy = samples.copy()
+    copy.meta['k'] = 2
+    assert samples.meta['k'] == 1
+
+
+@pytest.mark.mpi_skip
+def test_incomplete_grid():
+    # Two-dimensional profiles need a complete grid.
+
+    a, b = [x.ravel()[:-1] for x in np.meshgrid(np.arange(4), np.arange(4))]
+    samples = statistics.Samples(
+        a=a, b=b, log_posterior=-a**2 - b**2,
+        optimized=np.zeros(len(a), dtype=[('a', bool), ('b', bool)]),
+        meta=dict(objective='log_posterior'))
+    with pytest.raises(ValueError, match='regular grid'):
+        samples.profile_interpolator(['a', 'b'])

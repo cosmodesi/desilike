@@ -87,7 +87,8 @@ class QMCSampler(StaticSampler):
             Engine to use. Choices are 'sobol', 'halton', 'lhs', 'kronecker'.
             Default is 'kronecker'.
         **kwargs
-            Extra keyword arguments passed to the engine.
+            Extra keyword arguments passed to the engine. Unless given, the
+            ``scipy`` engines use the sampler's random number generator.
 
         Returns
         -------
@@ -106,6 +107,8 @@ class QMCSampler(StaticSampler):
             raise ValueError(f"'engine' must be in {list(ENGINES.keys())}. "
                              f"Received {engine}.")
 
+        if engine != 'kronecker':
+            kwargs.setdefault('rng', self.rng)
         self.engine = ENGINES[engine](d=len(self.varied_params), **kwargs)
 
         return qmc.scale(self.engine.random(n=size), lower, upper)

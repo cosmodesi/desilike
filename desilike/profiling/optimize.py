@@ -82,6 +82,7 @@ def dual_annealing(f, x_0, rng, **kwargs):
         Random number generator.
     **kwargs
         Additional keyword arguments passed to ``scipy.dual_annealing``.
+        Unless given, ``maxiter`` is 1.
 
     Returns
     -------
@@ -93,7 +94,7 @@ def dual_annealing(f, x_0, rng, **kwargs):
         Whether the optimizer finished successfully.
 
     """
-    kwargs['maxiter'] = 1
+    kwargs.setdefault('maxiter', 1)
     res = scipy_dual_annealing(
         f, [(0, 1)] * len(x_0), x0=x_0, rng=rng, **kwargs)
     return res.x, res.fun, res.success
@@ -141,7 +142,9 @@ def minuit(f, x_0, rng):
     try:
         assert JAX_INSTALLED
         grad = jax.grad(f)
-    except (AssertionError, jax.errors.TracerArrayConversionError):
+        # jax.grad traces lazily, so evaluate it here to catch failures.
+        grad(np.asarray(x_0, dtype=float))
+    except (AssertionError, jax.errors.JAXTypeError):
         grad = None
     m = Minuit(f, x_0, grad=grad)
     m.errordef = Minuit.LIKELIHOOD
@@ -202,13 +205,17 @@ def optax(f, x_0, rng, optimizer=None, n_steps=1000, **kwargs):
 
     params = jax.numpy.array(x_0, dtype=float)
     opt_state = optimizer.init(params)
-    grad_f = jax.jit(jax.grad(f))
 
-    for _ in range(n_steps):
-        grads = grad_f(params)
-        updates, opt_state = optimizer.update(grads, opt_state, params)
+    def step(_, state):
+        params, opt_state = state
+        updates, opt_state = optimizer.update(
+            jax.grad(f)(params), opt_state, params)
         params = optax_lib.apply_updates(params, updates)
-        params = jax.numpy.clip(params, 0.0, 1.0)
+        return jax.numpy.clip(params, 0.0, 1.0), opt_state
+
+    # Compile the whole loop, not only the gradient.
+    params = jax.jit(lambda state: jax.lax.fori_loop(
+        0, n_steps, step, state))((params, opt_state))[0]
 
     x_min = np.array(params)
     f_min = float(f(x_min))

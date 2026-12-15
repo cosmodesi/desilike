@@ -1,7 +1,9 @@
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from jax import numpy as jnp
 
+from desilike import sampling, statistics
 from desilike.likelihoods import BaseGaussianLikelihood
 from desilike.profiling import optimize, Profiler
 
@@ -26,7 +28,7 @@ OPTIMIZE = dict(
     scipy=optimize.scipy_minimize)
 OPTIMIZE_KWARGS = dict(
     bobyqa=None,
-    dual_annealing=dict(maxiter=10),
+    dual_annealing=None,
     minuit=None,
     optax=None,
     scipy=None)
@@ -166,7 +168,15 @@ def test_save(likelihood, tmp_path):
 
 
 @pytest.mark.mpi_skip
-def test_untraceable():
+def test_compiled(likelihood):
+    # A likelihood that JAX can trace is compiled.
+
+    assert Profiler(likelihood)._likelihood is not likelihood
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize('key', ['minuit', 'scipy'])
+def test_untraceable(key):
     # A likelihood that JAX cannot trace is profiled without compilation.
 
     class Likelihood(BaseGaussianLikelihood):
@@ -182,6 +192,170 @@ def test_untraceable():
     assert profiler._likelihood is likelihood  # not compiled
     assert np.isfinite(likelihood())  # still usable after the failed jit
     profiler.add_optimize_all()
-    samples = profiler.run(optimize=optimize.scipy_minimize)
+    samples = profiler.run(optimize=OPTIMIZE[key])
     assert np.allclose([samples['a'][0], samples['b'][0]], [0.4, 0.6],
                        atol=1e-3)
+
+
+@pytest.mark.mpi_skip
+def test_tol(likelihood):
+    # The profiler stops once no sample improves by more than tol over a
+    # whole iteration, whatever the order of the starts.
+
+    # Two starts per iteration. Over iterations 2, 3 and 4, the best value
+    # improves by about 5, by 0.1 and not at all, so the run stops after 4.
+    values = iter([10, 10, 5, 4.99999, 4.9, 4.9, 4.9, 4.9])
+    n_calls = []
+
+    def optimize_fixed(f, x_0, rng):
+        n_calls.append(1)
+        return x_0, next(values), True
+
+    profiler = Profiler(likelihood, rng=42)
+    profiler.add_optimize_all()
+    profiler.run(n_per_iter=2, max_iter=10, tol=1e-3, optimize=optimize_fixed)
+    assert len(n_calls) == 8
+
+
+def test_load_and_run(likelihood, mpi_tmp_path):
+    # A profiler read from disk can be run again, also with MPI.
+
+    optimize_kwargs = dict(maxiter=1, no_local_search=True)
+
+    profiler = Profiler(likelihood, rng=42, directory=mpi_tmp_path)
+    profiler.add_manual_grid(dict(a=np.linspace(0, 1, 5)))
+    profiler.run(max_iter=1, optimize_kwargs=optimize_kwargs)
+
+    profiler = Profiler(likelihood, directory=mpi_tmp_path)
+    samples = profiler.run(max_iter=1, optimize_kwargs=optimize_kwargs)
+    assert len(samples) == 5
+
+
+@pytest.mark.mpi_skip
+def test_dual_annealing_maxiter():
+    # The maximum number of iterations of dual_annealing can be set.
+
+    def n_calls(**kwargs):
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return np.sum((x - 0.3)**2)
+
+        optimize.dual_annealing(f, np.full(2, 0.5), np.random.default_rng(42),
+                                no_local_search=True, **kwargs)
+        return len(calls)
+
+    assert n_calls(maxiter=10) > n_calls()
+
+
+@pytest.mark.mpi_skip
+def test_triangle_profile():
+    # Triangle plots of profiles work for three parameters and on a given
+    # figure.
+
+    class Likelihood(BaseGaussianLikelihood):
+
+        def calculate(self, a=0.0, b=0.0, c=0.0):
+            self.flattheory = jnp.array([a, b, c])
+            super().calculate()
+
+    likelihood = Likelihood(np.zeros(3), covariance=np.eye(3))
+    likelihood.init.params = {
+        param: dict(prior=dict(limits=[-10, 10])) for param in 'abc'}
+
+    profiler = Profiler(likelihood, rng=42)
+    grid = np.linspace(-6, 6, 5)
+    for param in 'abc':
+        profiler.add_manual_grid({param: grid})
+    for param_1, param_2 in [('a', 'b'), ('a', 'c'), ('b', 'c')]:
+        profiler.add_manual_grid({param_1: grid, param_2: grid})
+    samples = profiler.run(n_per_iter=1, max_iter=2,
+                           optimize=optimize.scipy_minimize)
+
+    statistics.plotting.triangle_profile(samples)
+    fig = plt.subplots(nrows=3, ncols=3)[0]
+    statistics.plotting.triangle_profile(samples, fig=fig)
+
+    axs = np.reshape(fig.axes, (3, 3))
+    for i in range(3):
+        # The profiles peak at 0 and span the interval for delta=5.
+        line = axs[i, i].lines[0]
+        assert np.isclose(line.get_xdata()[np.argmax(line.get_ydata())], 0,
+                          atol=0.05)
+        assert np.allclose(axs[i, i].get_xlim(), [-np.sqrt(10), np.sqrt(10)],
+                           atol=1e-3)
+        for k in range(i):
+            assert len(axs[i, k].collections) > 0  # contours and points
+        for k in range(i + 1, 3):
+            assert not axs[i, k].axison
+
+
+@pytest.mark.mpi_skip
+def test_save_csv(likelihood, tmp_path):
+    # Profiles can be written to csv files, with one column per parameter
+    # for the optimized flags.
+
+    profiler = Profiler(likelihood, rng=42)
+    profiler.add_manual_grid(dict(a=np.linspace(0, 1, 3)))
+    samples = profiler.run(n_per_iter=1, max_iter=1,
+                           optimize=optimize.scipy_minimize)
+    samples.save(tmp_path / 'profile.csv')
+
+    with open(tmp_path / 'profile.csv') as fstream:
+        keys = fstream.readline().strip('# \n').split(',')
+    data = dict(zip(keys, np.loadtxt(tmp_path / 'profile.csv',
+                                     delimiter=',').T))
+    assert np.allclose(data['a'], samples['a'])
+    assert np.all(data['optimized.a'] == 0)
+    assert np.all(data['optimized.b'] == 1)
+
+
+@pytest.mark.mpi_skip
+def test_solved_auto():
+    # Solved parameters with derived='.auto' take the best fit under a
+    # profiler and are marginalized under a sampler.
+
+    def get_likelihood(derived):
+
+        class Likelihood(BaseGaussianLikelihood):
+
+            def calculate(self, a=0.0, b=0.0):
+                self.flattheory = a * jnp.linspace(0, 1, 5) + b
+                super().calculate()
+
+        likelihood = Likelihood(np.linspace(0.1, 0.4, 5),
+                                covariance=np.eye(5) * 0.01)
+        likelihood.init.params = dict(
+            a=dict(prior=dict(limits=[-1, 1])),
+            b=dict(prior=dict(dist='norm', loc=0, scale=1), derived=derived))
+        return likelihood
+
+    params = dict(a=0.2)
+    likelihood = get_likelihood('.auto')
+    Profiler(likelihood)
+    assert np.isclose(likelihood(params), get_likelihood('.best')(params))
+    sampling.MetropolisHastingsSampler(likelihood)
+    assert np.isclose(likelihood(params), get_likelihood('.marg')(params))
+
+
+@pytest.mark.mpi_skip
+def test_limits(likelihood):
+    # The profiler needs finite prior limits, and grid points inside them.
+
+    profiler = Profiler(likelihood)
+    with pytest.raises(ValueError):
+        profiler.add_manual_grid(dict(a=[4.0]))
+
+    likelihood.init.params['a'].update(prior=None)
+    with pytest.raises(ValueError):
+        Profiler(likelihood)
+
+
+@pytest.mark.mpi_skip
+def test_rng_integer(likelihood):
+    # NumPy integers are accepted as seeds.
+
+    profiler = Profiler(likelihood, rng=np.int64(42))
+    profiler.add_optimize_all()
+    profiler.run(n_per_iter=1, max_iter=1, optimize=optimize.scipy_minimize)

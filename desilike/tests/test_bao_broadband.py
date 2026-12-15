@@ -28,7 +28,7 @@ def get_rows(theory):
 
 def test_symmetrized_parameters():
     """'pcs-sym' has the knots 0..9 only; 'pcs' keeps -2..9."""
-    for broadband, knots in [('pcs', range(-2, 10)), ('pcs-sym', range(0, 10))]:
+    for broadband, knots in [('pcs', range(-2, 10)), ('pcs-sym', range(10))]:
         basenames = {param.basename for param in get_theory(broadband).bb_params}
         assert basenames == {f'al{ell}_{knot}' for ell in (0, 2) for knot in knots}, broadband
 

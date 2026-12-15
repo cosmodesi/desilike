@@ -26,6 +26,7 @@ dependencies = [
 [project.optional-dependencies]
 tests = [
     "matplotlib",
+    "tabulate",
     "emcee",
     "pyclass @ git+https://github.com/adematti/pyclass",
     "folps @ git+https://github.com/cosmodesi/FolpsD",

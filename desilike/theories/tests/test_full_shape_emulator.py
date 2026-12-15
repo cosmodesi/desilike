@@ -256,7 +256,7 @@ def test_the_scalar_provider_is_emulated_automatically(tmp_path):
     pt = theory().pt
     emulator = Emulator(pt, Space(bounds=LIMITS))
     emulator.train(budget=0, scalars_budget=1)
-    assert emulator._state_scalars is not None, 'no provider was trained'
+    assert emulator._scalars_anchors is not None, 'no provider was set up at training'
 
     point = dict(CENTRE, w0_fld=-0.95)
     reference = emulator.predict(**point)['sigma8']
@@ -264,7 +264,7 @@ def test_the_scalar_provider_is_emulated_automatically(tmp_path):
     # the provider travels inside the emulator's state: without it a loaded emulator cannot
     # predict at all, since a Calculator is not part of any state
     loaded = Template.read(emulator.write(str(tmp_path / 'pt.h5')))
-    assert loaded._state_scalars is not None
+    assert loaded._scalars_anchors is not None
     assert np.allclose(np.asarray(loaded.predict(**point)['sigma8']),
                        np.asarray(reference), rtol=1e-12, atol=0.)
 
@@ -277,7 +277,7 @@ def test_a_supplied_provider_is_used_as_is():
     provider = ScalingScalars(z=Z)
     emulator = Emulator(pt, Space(bounds=LIMITS), scalars=provider)
     emulator.train(budget=0)
-    assert emulator._state_scalars is None, 'a supplied provider must not be re-fitted'
+    assert emulator._scalars_anchors is None, 'a supplied provider must not be replaced'
     assert emulator.input_scalars is provider
 
 
@@ -308,7 +308,7 @@ def test_a_shapefit_template_routes_its_own_parameters():
     # class value standing makes `emulator_namespace` a KeyError at the first prediction
     assert emulator.precondition == ()
     # closed-form scalars: nothing to emulate, so no provider is built or trained
-    assert emulator._emulator_cls_scalars is None
+    assert emulator._scalars_cls is None
 
 
 def test_the_shapefit_routing_is_exact():

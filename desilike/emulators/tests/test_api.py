@@ -92,7 +92,7 @@ def test_deployed_emulator_reports_its_box_as_a_constraint():
     listed = get_params(graph, filter='constraint')
     assert sorted(param.basename for param in listed) == ['box']   # a bounds-only space: the nodes fill the box
     assert all(param.namespace.startswith('emulator_Toy_') for param in listed)
-    name = [param.name for param in listed if param.basename == 'box'][0]
+    name = next(param.name for param in listed if param.basename == 'box')
 
     inside = {'h': 0.72, 'amplitude': 1.3}
     graph(inside)
@@ -512,8 +512,8 @@ def test_space_uses_ref_limits_when_no_fd_range_is_declared():
 def test_space_refuses_to_synthesise_a_range_from_a_step_size():
     """A step size is not a range.
 
-    `desi-clustering` synthesised `value +- nsigma * fd.eps` where nothing was declared, and that
-    box was measured 2-5x wider than the posterior it had to cover. Raise instead, naming the
+    A box synthesised as `value +- nsigma * fd.eps` where nothing was declared was
+    measured 2-5x wider than the posterior it had to cover. Raise instead, naming the
     parameter, rather than hand back a box nobody chose.
     """
     from desilike.parameter import Parameter

@@ -112,6 +112,28 @@ def test_jit_cache_follows_settings():
     assert version() == start + 2
 
 
+def test_gradient_of_jit_keeps_settings():
+    """The gradient of a jit of an objective that enters its own settings is taken with those settings.
+
+    The graph's JVP rule runs when the jit is differentiated, after the objective's trace has left its settings: the rule enters
+    the settings of the call again, else it builds the posterior with the default (hard) constraints and the soft penalty's
+    derivative is lost.
+    """
+    from desilike.context import use_constraints
+    posterior = make_posterior()
+
+    def logposterior(x):
+        with use_constraints('soft'):
+            return posterior({'x': x, 'y': MU_Y})
+
+    x = CUT + 0.02
+    expected = -(x - MU_X - 0.05) / SX**2 - (x - CUT) / SCALE**2
+    assert np.allclose(jax.grad(logposterior)(x), expected)
+    assert np.allclose(jax.jit(jax.grad(logposterior))(x), expected)
+    assert np.allclose(jax.grad(jax.jit(logposterior))(x), expected)
+    assert np.allclose(jax.jvp(jax.jit(logposterior), (x,), (1.,))[1], expected)
+
+
 def test_hard_value_soft_gradient():
     constraint = Constraint('box', scale=0.1)
     grad = jax.grad(lambda value: constraint_logpdf([constraint], {'box': value}, settings={'mode': 'hard', 'grad': 'soft'}))
@@ -165,13 +187,11 @@ def test_override():
     assert x.prior is old_prior and y.ref is old_ref and x.value == old_value
     assert np.isfinite(float(posterior({'x': 0.2, 'y': MU_Y})))
     assert current_constraints() is None
-    with pytest.raises(ValueError, match='unknown parameters'):
-        with override(posterior, value={'nope': 1.}):
-            pass
+    with pytest.raises(ValueError, match='unknown parameters'), override(posterior, value={'nope': 1.}):
+        pass
     # restored on error too
-    with pytest.raises(RuntimeError):
-        with override(posterior, prior={'x': {'limits': [0., 0.15]}}):
-            raise RuntimeError
+    with pytest.raises(RuntimeError), override(posterior, prior={'x': {'limits': [0., 0.15]}}):
+        raise RuntimeError
     assert x.prior is old_prior
 
 

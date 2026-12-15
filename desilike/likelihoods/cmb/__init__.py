@@ -11,3 +11,4 @@ from .candl import (CandlLikelihood, CandlLensLikelihood,
 from .planck_native import PlanckPR3LowlEESroll2NativeLikelihood
 from .act_dr6_spt_lensing import ACTDR6SPTLensingLikelihood
 from .spt3g_muse import SPT3G2yrMUSELikelihood
+from .acoustic_priors import CMBAcousticPriorsLikelihood

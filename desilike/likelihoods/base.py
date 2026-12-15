@@ -100,8 +100,9 @@ class ObservablesGaussianLikelihood(GaussianLikelihood):
         elif covariance is not None:
             covariance = check_matrix(covariance, 'covariance')
             self.covariance = types.CovarianceMatrix(observable=self.data.clone(value=0. * self.data.value()), value=covariance)
-        for observable in self.observables:
-            observable.covariance = self.covariance.at.observable.get(observables=observable.name)
+        if self.covariance is not None:  # none with a precision only
+            for observable in self.observables:
+                observable.covariance = self.covariance.at.observable.get(observables=observable.name)
 
         if self._precision is None and self.covariance is None:
             raise ValueError('if precision is not provided, provide covariance')

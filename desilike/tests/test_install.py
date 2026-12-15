@@ -266,6 +266,18 @@ class TestSource:
         source(str(fn))
         assert sys.path[0] == extra
 
+    def test_keeps_existing_sys_path_order(self, tmp_path, monkeypatch):
+        """A profile prepending a directory already on sys.path (the interpreter's site-packages, say) must not move it ahead of the
+        caller's entries: only the new ones go in front, in the profile's order."""
+        first, second, late = (str(tmp_path / name) for name in ['first', 'second', 'site-packages'])
+        new_one, new_two = str(tmp_path / 'new_one'), str(tmp_path / 'new_two')
+        original = [first, second, late]
+        monkeypatch.setattr(sys, 'path', list(original))
+        fn = tmp_path / 'profile.sh'
+        fn.write_text(f'export PYTHONPATH={new_one}:{late}:{new_two}:{first}\n')
+        source(str(fn))
+        assert sys.path == [new_one, new_two] + original
+
 
 # ── Installer ─────────────────────────────────────────────────────────────────
 

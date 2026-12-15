@@ -975,8 +975,8 @@ def test_fixed_solved_param_stays_fixed():
 def test_copy_does_not_share_parameters():
     """A Parameter updated on a copy leaves the original, and later copies, alone.
 
-    Regression test: desi-clustering's run_fit profiles a copy of the likelihood with its solved
-    parameters set to derived='best', then samples another copy.  With shared Parameters the
+    Regression test: a pipeline profiling a copy of the likelihood with its solved parameters set
+    to derived='best', then sampling another copy.  With shared Parameters the
     sampler's copy inherited 'best' and sampled the profile likelihood instead of the
     marginalised one.
     """
@@ -1937,6 +1937,35 @@ def test_graph_derived_expression_param():
     # evaluate off-centre (b1=1.8) so the gradient is non-zero
     grad = jax.grad(pipe_dot)({'LRG_ell0.b1': 1.8})
     assert jnp.isfinite(grad['LRG_ell0.b1']) and float(grad['LRG_ell0.b1']) != 0.
+
+
+def test_derived_expression_depends_in_posterior_prior():
+    """A calculator holding only a derived-expression parameter: get_params lists its depends (before it), and the Posterior includes
+    their priors. Regression test: get_params collected the node's own Variables only, so the Posterior (whose prior is built from
+    get_params) silently dropped the depends' priors, while the compiled graph still took them as inputs."""
+    class Half(GaussianLikelihood):
+        def __init__(self, bias):
+            self.bias = bias
+            self.flatdata = jnp.asarray([1.])
+            self.precision = jnp.eye(1)
+
+        def __call__(self):
+            self.flattheory = jnp.array([self.bias.value])
+            return super().__call__()
+
+    anchor = Parameter('A_planck', value=1., prior={'dist': 'norm', 'loc': 1., 'scale': 0.0025})
+    transfer = Parameter('a_act_planck_cal', value=1., prior={'dist': 'norm', 'loc': 1., 'scale': 0.002})
+    from desilike.base import get_params
+
+    product = Parameter('A_act', value=1., derived='A_planck * a_act_planck_cal', depends=[anchor, transfer])
+    likelihood = Half(product)
+    assert get_params(likelihood).names() == ['A_planck', 'a_act_planck_cal', 'A_act']
+    posterior = build(Posterior(likelihood))
+    reference = float(posterior())
+    for name, scale, other in [('A_planck', 0.0025, 'a_act_planck_cal'), ('a_act_planck_cal', 0.002, 'A_planck')]:
+        value = 1. + scale
+        expected = -0.5 * (value - 1.)**2 - 0.5  # the likelihood, and the depend's prior one sigma away
+        assert np.allclose(float(posterior({name: value, other: 1.})) - reference, expected, rtol=1e-10, atol=0.)
 
 
 def test_graph_derived_expression_param_other_node():

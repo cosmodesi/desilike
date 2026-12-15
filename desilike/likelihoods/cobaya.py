@@ -175,15 +175,17 @@ def _first_vars_pair(vars_pairs):
 
 
 def _apply_cl_units(cl, ells, ell_factor, units):
-    """Apply cobaya's ell-factor and CMB-unit conversion to a raw (dimensionless) Cl dict."""
+    """Apply cobaya's ell-factor and CMB-unit conversion to a raw (dimensionless) Cl dict; the spectra it serves only (an emulated
+    cosmology without a BB network serves no 'bb': a likelihood reading it fails, rather than reading zeros)."""
     result = {'ell': ells}
     for name in ('tt', 'ee', 'bb', 'te'):
-        result[name] = np.asarray(cl[name])
+        if name in cl:
+            result[name] = np.asarray(cl[name])
     result['et'] = result['te']
     units_factor = _CMB_UNIT_FACTORS[units]
     ells_factor = np.zeros_like(ells, dtype=float)
     ells_factor[1:] = ells[1:] * (ells[1:] + 1)
-    for name in ('tt', 'ee', 'bb', 'te', 'et'):
+    for name in [name for name in ('tt', 'ee', 'bb', 'te', 'et') if name in result]:
         if ell_factor:
             result[name] = result[name] * (ells_factor / (2 * np.pi)) * units_factor ** 2
         else:

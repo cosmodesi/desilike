@@ -35,8 +35,10 @@ Pipeline:
   __call__(params) compatible with jax.jit / jax.vmap / jax.grad.
 """
 
+import contextlib
 import difflib
 import functools
+import inspect
 import os
 import weakref
 import logging
@@ -693,11 +695,12 @@ class Posterior(Calculator):
             non_gaussian_comps = []
             for ng in non_gaussians:
                 # A view over the one context rather than a fresh build, which would reconfigure
-                # `ng`'s nodes under `self._likelihood`. A view's `.params` span the whole context,
-                # so the dependence check reads `ng`'s own transitive parameters instead.
+                # `ng`'s nodes under `self._likelihood`. The view runs `ng` and what it depends on
+                # (its `.params` are theirs); the dependence check reads `ng`'s own transitive
+                # parameters.
                 #
-                # `output` is what makes it `ng`'s value and not the context root's. A view spans
-                # the context in its RETURN VALUE too, so without this each non-Gaussian component
+                # `output` is what makes it `ng`'s value and not the context root's. A view used to
+                # span the context in its RETURN VALUE too, so without this each non-Gaussian component
                 # contributed the whole likelihood: with n of them `_marg_loglik` returned
                 # n * logL + (the Gaussian parts, correctly), i.e. exactly n+1 times the CMB
                 # information. Measured on LRG1 P+B x CMB-SPA, whose three non-Gaussian arms
@@ -1420,6 +1423,8 @@ def _build_graph_call_fn(pipeline):
     ext_n_children = pipeline._ext_n_children
     ext_call_kind = pipeline._ext_call_kind
     root = pipeline.root
+    # a graph over several roots (`build` with a list) returns the tuple of their return values, unless it has an output function
+    root_ids = frozenset(id(node) for node in root) if isinstance(root, (list, tuple)) else frozenset()
     output = pipeline.output
     all_params = list(pipeline.params)
     derived_params = pipeline._derived_params
@@ -1460,6 +1465,7 @@ def _build_graph_call_fn(pipeline):
 
         ext_collected = []
         result = None
+        root_results = {}
         ext_flat_offset = 0
         stage_i_offset = 0
 
@@ -1519,7 +1525,7 @@ def _build_graph_call_fn(pipeline):
                     proxy = node.__class__.tree_unflatten(tree_own_aux[i], children)
                     node.__dict__.update(proxy.__dict__)
                     ext_collected.extend(raw_dep)
-                    if node is root and output is None:
+                    if (node is root or id(node) in root_ids) and output is None:
                         kind = ext_call_kind[id(node)]
                         if kind == 'none':
                             result = None
@@ -1579,6 +1585,8 @@ def _build_graph_call_fn(pipeline):
                     else:
                         result = node_state['last_result']
                         node_state['was_called'] = False
+            if id(node) in root_ids:
+                root_results[id(node)] = result
 
         # Use the cached output value when available, so live attributes updated by
         # a different CompiledGraph sharing the same node are not incorrectly returned.
@@ -1588,7 +1596,12 @@ def _build_graph_call_fn(pipeline):
             return_val = root_state['last_output']
         else:
             effective_output = output_override if output_override is not None else output
-            return_val = effective_output() if effective_output is not None else result
+            if effective_output is not None:
+                return_val = effective_output()
+            elif root_ids:
+                return_val = tuple(root_results.get(id(node)) for node in root)
+            else:
+                return_val = result
         # Capture derived (incl. solved) values before the tracing restore below
         # overwrites _value back to the pre-call snapshot.
         derived_dict = {p.name: p._value for p in derived_params}
@@ -1620,90 +1633,102 @@ def _build_graph_call_fn(pipeline):
     # the @custom_jvp wrapper and let JAX trace through the Stage-ii sub-graph natively.
     pipeline._run_graph_fn = _run_graph
 
-    @jax.custom_jvp
-    def call_fn(fd_params_tuple, jax_params_tuple):
+    from .context import current_constraints, use_constraints
+
+    # The constraint settings (desilike.context) are read when the graph is traced, from a stack a kernel's objective pushes around its
+    # call. The JVP rule is not always traced within that call: differentiating a jit of the objective (jax.grad(jax.jit(f))) runs it
+    # once the jit's trace has returned and the stack is popped, and the rule then built the posterior with the default (hard)
+    # constraints, whose penalty has no derivative (measured: the soft emulator-box penalty's gradient lost). The settings active at the
+    # call are therefore passed along (a non-differentiable argument) and made active again in the rule.
+    @functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+    def call_fn_in_context(constraint_settings, fd_params_tuple, jax_params_tuple):
         params = {**dict(zip(fd_names, fd_params_tuple)), **dict(zip(jax_names, jax_params_tuple))}
-        return _run_graph(params)
+        with (use_constraints(constraint_settings) if constraint_settings is not None else contextlib.nullcontext()):
+            return _run_graph(params)
 
-    def call_fn_jvp(primals, tangents):
-        fd_p, jax_p = primals
-        vfd, vjax = tangents
+    def call_fn(fd_params_tuple, jax_params_tuple):
+        return call_fn_in_context(current_constraints(), fd_params_tuple, jax_params_tuple)
 
-        primal_val, primal_derived, primal_ext = call_fn(fd_p, jax_p)
+    def call_fn_jvp(constraint_settings, primals, tangents):
+        with (use_constraints(constraint_settings) if constraint_settings is not None else contextlib.nullcontext()):
+            fd_p, jax_p = primals
+            vfd, vjax = tangents
 
-        # ── FD tangent for fd_params ──────────────────────────────────────────
-        # One full-graph call per stencil point per scalar element of each fd_param.
-        # return_val may be an arbitrary pytree (array, None for a side-effect-only
-        # root, or the node itself), so all arithmetic goes through tree_map.
-        # ``symbolic_zeros=True`` lets us skip params that are not being differentiated:
-        # this avoids needless graph re-evaluations and, crucially, never perturbs a
-        # fixed/constant param out of its valid domain (e.g. a negative neutrino mass).
-        tangent_val = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
-        tangent_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
-        for i, param in enumerate(fd_params):
-            if isinstance(vfd[i], SymbolicZero):
-                continue
-            param_fd = param.fd
-            fd_eps_param = param_fd.eps
-            if fd_eps_param is None and getattr(param, 'ref', None) is not None:
-                fd_eps_param = param.ref.std()
-            eps_below, eps_above, eps_avg = _fd_parse_eps(fd_eps_param)
-            eps_max = max(eps_below, eps_above)
-            offsets, coeffs = _fd_stencil(1, param_fd.acc)
-            param_arr = jnp.asarray(fd_p[i])
-            hsize = len(offsets) // 2  # half-width of stencil (= 1 for acc=2)
-            # Prior hard limits for boundary-safe stencil shifting.
-            _prior_lo = _prior_hi = None
-            if param.prior is not None:
-                _lo, _hi = param.prior.limits
-                if np.isfinite(_lo): _prior_lo = float(_lo)
-                if np.isfinite(_hi): _prior_hi = float(_hi)
-            for idx in np.ndindex(param_arr.shape):
-                v_ij = vfd[i][idx] if param_arr.ndim > 0 else vfd[i]
-                x_ij = param_arr[idx] if param_arr.ndim > 0 else param_arr
-                # Shift the stencil base so all points [x_base ± k*eps] stay within prior limits.
-                # This mirrors the desilike_bak grid-shifting strategy: if x is near a hard
-                # boundary, the stencil is shifted inward rather than clipped asymmetrically.
-                x_base = x_ij
-                if _prior_lo is not None:
-                    x_base = jnp.maximum(x_base, _prior_lo + hsize * eps_max)
-                if _prior_hi is not None:
-                    x_base = jnp.minimum(x_base, _prior_hi - hsize * eps_max)
-                df = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
-                df_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
-                for off, coeff in zip(offsets, coeffs):
-                    # Use eps_below for negative offsets and eps_above for positive offsets.
-                    # This gives the correct non-uniform central difference for 1st order acc=2:
-                    #   (f(x+eps_above) - f(x-eps_below)) / (eps_below+eps_above).
-                    step = eps_below if off < 0 else eps_above
-                    shifted = list(fd_p)
-                    shifted[i] = param_arr.at[idx].set(x_base + off * step) if param_arr.ndim > 0 else x_base + off * step
-                    fi, fi_derived, _ = call_fn(tuple(shifted), jax_p)
-                    df = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df, fi)
-                    df_derived = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df_derived, fi_derived)
-                tangent_val = jax.tree_util.tree_map(lambda t, d, vv=v_ij, ee=eps_avg: t + vv * d / ee, tangent_val, df)
-                tangent_derived = jax.tree_util.tree_map(lambda a, b, vv=v_ij, ee=eps_avg: a + vv * b / ee, tangent_derived, df_derived)
+            primal_val, primal_derived, primal_ext = call_fn_in_context(constraint_settings, fd_p, jax_p)
 
-        # ── JAX tangent for jax_params ────────────────────────────────────────
-        # Forward-mode AD through the JAX sub-graph; External outputs frozen at
-        # primal_ext so their contribution is zero (treated as constants).
-        # Materialise symbolic-zero tangents to concrete zeros for jax.jvp; skip the
-        # sub-graph entirely when no jax_param is being differentiated.
-        if jax_names and any(not isinstance(v, SymbolicZero) for v in vjax):
-            vjax_concrete = tuple(jnp.zeros_like(jax_p[j]) if isinstance(vjax[j], SymbolicZero) else vjax[j]
-                                  for j in range(len(jax_p)))
+            # ── FD tangent for fd_params ──────────────────────────────────────────
+            # One full-graph call per stencil point per scalar element of each fd_param.
+            # return_val may be an arbitrary pytree (array, None for a side-effect-only
+            # root, or the node itself), so all arithmetic goes through tree_map.
+            # ``symbolic_zeros=True`` lets us skip params that are not being differentiated:
+            # this avoids needless graph re-evaluations and, crucially, never perturbs a
+            # fixed/constant param out of its valid domain (e.g. a negative neutrino mass).
+            tangent_val = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
+            tangent_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
+            for i, param in enumerate(fd_params):
+                if isinstance(vfd[i], SymbolicZero):
+                    continue
+                param_fd = param.fd
+                fd_eps_param = param_fd.eps
+                if fd_eps_param is None and getattr(param, 'ref', None) is not None:
+                    fd_eps_param = param.ref.std()
+                eps_below, eps_above, eps_avg = _fd_parse_eps(fd_eps_param)
+                eps_max = max(eps_below, eps_above)
+                offsets, coeffs = _fd_stencil(1, param_fd.acc)
+                param_arr = jnp.asarray(fd_p[i])
+                hsize = len(offsets) // 2  # half-width of stencil (= 1 for acc=2)
+                # Prior hard limits for boundary-safe stencil shifting.
+                _prior_lo = _prior_hi = None
+                if param.prior is not None:
+                    _lo, _hi = param.prior.limits
+                    if np.isfinite(_lo): _prior_lo = float(_lo)
+                    if np.isfinite(_hi): _prior_hi = float(_hi)
+                for idx in np.ndindex(param_arr.shape):
+                    v_ij = vfd[i][idx] if param_arr.ndim > 0 else vfd[i]
+                    x_ij = param_arr[idx] if param_arr.ndim > 0 else param_arr
+                    # Shift the stencil base so all points [x_base ± k*eps] stay within prior limits.
+                    # This mirrors the desilike_bak grid-shifting strategy: if x is near a hard
+                    # boundary, the stencil is shifted inward rather than clipped asymmetrically.
+                    x_base = x_ij
+                    if _prior_lo is not None:
+                        x_base = jnp.maximum(x_base, _prior_lo + hsize * eps_max)
+                    if _prior_hi is not None:
+                        x_base = jnp.minimum(x_base, _prior_hi - hsize * eps_max)
+                    df = jax.tree_util.tree_map(jnp.zeros_like, primal_val)
+                    df_derived = jax.tree_util.tree_map(jnp.zeros_like, primal_derived)
+                    for off, coeff in zip(offsets, coeffs):
+                        # Use eps_below for negative offsets and eps_above for positive offsets.
+                        # This gives the correct non-uniform central difference for 1st order acc=2:
+                        #   (f(x+eps_above) - f(x-eps_below)) / (eps_below+eps_above).
+                        step = eps_below if off < 0 else eps_above
+                        shifted = list(fd_p)
+                        shifted[i] = param_arr.at[idx].set(x_base + off * step) if param_arr.ndim > 0 else x_base + off * step
+                        fi, fi_derived, _ = call_fn_in_context(constraint_settings, tuple(shifted), jax_p)
+                        df = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df, fi)
+                        df_derived = jax.tree_util.tree_map(lambda a, b, c=coeff: a + c * b, df_derived, fi_derived)
+                    tangent_val = jax.tree_util.tree_map(lambda t, d, vv=v_ij, ee=eps_avg: t + vv * d / ee, tangent_val, df)
+                    tangent_derived = jax.tree_util.tree_map(lambda a, b, vv=v_ij, ee=eps_avg: a + vv * b / ee, tangent_derived, df_derived)
 
-            def _jax_sub(jp):
-                params = {**dict(zip(fd_names, fd_p)), **dict(zip(jax_names, jp))}
-                return _run_graph(params, ext_flat=primal_ext)
-            _, (jax_tv, jax_tv_derived, _) = jax.jvp(_jax_sub, (jax_p,), (vjax_concrete,))
-            tangent_val = jax.tree_util.tree_map(lambda a, b: a + b, tangent_val, jax_tv)
-            tangent_derived = jax.tree_util.tree_map(lambda a, b: a + b, tangent_derived, jax_tv_derived)
+            # ── JAX tangent for jax_params ────────────────────────────────────────
+            # Forward-mode AD through the JAX sub-graph; External outputs frozen at
+            # primal_ext so their contribution is zero (treated as constants).
+            # Materialise symbolic-zero tangents to concrete zeros for jax.jvp; skip the
+            # sub-graph entirely when no jax_param is being differentiated.
+            if jax_names and any(not isinstance(v, SymbolicZero) for v in vjax):
+                vjax_concrete = tuple(jnp.zeros_like(jax_p[j]) if isinstance(vjax[j], SymbolicZero) else vjax[j]
+                                      for j in range(len(jax_p)))
 
-        tangent_out = (tangent_val, tangent_derived, tuple(jnp.zeros_like(e) for e in primal_ext))
-        return (primal_val, primal_derived, primal_ext), tangent_out
+                def _jax_sub(jp):
+                    params = {**dict(zip(fd_names, fd_p)), **dict(zip(jax_names, jp))}
+                    return _run_graph(params, ext_flat=primal_ext)
+                _, (jax_tv, jax_tv_derived, _) = jax.jvp(_jax_sub, (jax_p,), (vjax_concrete,))
+                tangent_val = jax.tree_util.tree_map(lambda a, b: a + b, tangent_val, jax_tv)
+                tangent_derived = jax.tree_util.tree_map(lambda a, b: a + b, tangent_derived, jax_tv_derived)
 
-    call_fn.defjvp(call_fn_jvp, symbolic_zeros=True)
+            tangent_out = (tangent_val, tangent_derived, tuple(jnp.zeros_like(e) for e in primal_ext))
+            return (primal_val, primal_derived, primal_ext), tangent_out
+
+    call_fn_in_context.defjvp(call_fn_jvp, symbolic_zeros=True)
 
     return call_fn
 
@@ -1777,7 +1802,19 @@ class CompiledGraph:
         self.root = root
         self.output = output
         self.input = input
+        # A view rooted at a node of the context (a component of a likelihood: Posterior's components without solved parameters, its
+        # non-Gaussian arms) runs that node and what it depends on, not the whole context: it re-traced every other component's theory
+        # (measured, each of the 28 emulators of a C_ell x CMB-lensing posterior traced once more for its BBN component). The context's own
+        # root (the last node, the order being post-order) keeps them all, in the same order.
         self.nodes = ctx.node_order
+        if self.nodes and root is not self.nodes[-1] and any(node is root for node in self.nodes):
+            reachable, stack = {id(root)}, [root]
+            while stack:
+                for dep in ctx.node_deps.get(id(stack.pop()), []):
+                    if isinstance(dep, Calculator) and id(dep) not in reachable:
+                        reachable.add(id(dep))
+                        stack.append(dep)
+            self.nodes = [node for node in self.nodes if id(node) in reachable]
         # One concept for "is this graph still the current one for its nodes": it owns them until
         # something else claims them or they are reconfigured, and then carries the reason.
         self._context_id = id(ctx)
@@ -1805,6 +1842,29 @@ class CompiledGraph:
                     self.params.set(param)
 
         self._derived_params = [p for p in self.params if p.derived]  # True, 'marg', 'best'
+
+        # A derived parameter has one value, so one calculator writes it: its owner, the calculator that computes it (a cosmology,
+        # emulated or not), or, when the owner is not evaluated here, the first deployed emulator that carries it for a calculator it
+        # depends on (the cosmology under an emulated pt, see `CalculatorEmulator.to_calculator`); the other carriers skip it.
+        # Two owners is an error: the stored value would be that of whichever ran last.
+        owners, carriers = {}, {}
+        for node in self.nodes:
+            upstream = getattr(node, 'emulator_upstream_derived', {})
+            for param in self._node_var_deps[id(node)]:
+                if param.derived is True and not isinstance(param, Constraint):
+                    (carriers if param.name in upstream else owners).setdefault(param.name, []).append(node)
+        duplicates = {name: [type(node).__name__ for node in nodes] for name, nodes in owners.items() if len(nodes) > 1}
+        if duplicates:
+            raise ValueError(f'derived parameters computed by several calculators, whose stored value would be that of the last one '
+                             f'evaluated: {duplicates}')
+        for node in self.nodes:
+            if hasattr(node, 'emulator_upstream_derived'):
+                node._derived_skip = frozenset()
+        for name, nodes in carriers.items():
+            writer = None if name in owners else nodes[0]
+            for node in nodes:
+                if node is not writer:
+                    node._derived_skip = node._derived_skip | {name}
 
         # Per-node cache state for all nodes (keyed by node id).
         self._node_states = {id(node): {'last_params': None, 'was_called': False, 'last_result': None,
@@ -1901,7 +1961,7 @@ class CompiledGraph:
         """
         if self._invalid is not None:
             raise RuntimeError(
-                f'{type(self.root).__name__} graph is no longer valid: {self._invalid}. '
+                f'{_roots_name(self.root)} graph is no longer valid: {self._invalid}. '
                 f'Build it again, or build the other one on `copy(...)` of the tree to keep both.')
 
     def _check_names(self, names):
@@ -1927,7 +1987,7 @@ class CompiledGraph:
             detail.append(repr(name) + (f' (did you mean {close}?)' if close else ''))
         raise ValueError('{} pipeline has no parameter {}. It would otherwise be silently '
                          'ignored and the parameter left at its default. Available: {}'.format(
-                             type(self.root).__name__, '; '.join(detail), sorted(available)))
+                             _roots_name(self.root), '; '.join(detail), sorted(available)))
 
     def __call__(self, *args, return_derived=False, **kwargs):
         """
@@ -2012,8 +2072,18 @@ class CompiledGraph:
         return return_val
 
 
+def _as_roots(root):
+    """*root* as a list: the calculators a graph is built over (:func:`build` takes one, or a list)."""
+    return list(root) if isinstance(root, (list, tuple)) else [root]
+
+
+def _roots_name(root):
+    """The class name of *root*, or those of a list of roots joined, for messages."""
+    return ' + '.join(type(node).__name__ for node in _as_roots(root))
+
+
 def _iter_nodes(calc, level=None, exclude=None, filter=None):
-    """Yield the nodes reachable from *calc*, walking its transitive Calculator dependencies
+    """Yield the nodes reachable from *calc* (a Calculator, or a list of them), walking its transitive Calculator dependencies
     (depth-first, cycle-safe).
 
     Sub-calculators are discovered (via :func:`_iter_node`) in both the constructor args
@@ -2063,7 +2133,8 @@ def _iter_nodes(calc, level=None, exclude=None, filter=None):
                 elif match(dep):
                     yield dep
 
-    yield from _walk(calc, 0)
+    for root in _as_roots(calc):
+        yield from _walk(root, 0)
 
 
 def replace(node, old, new, level: int | None=None):
@@ -2077,14 +2148,17 @@ def replace(node, old, new, level: int | None=None):
     old : Node or callable
         Either a :class:`~desilike.parameter.Node` (matched by identity) or a predicate
         ``callable(Node) -> bool`` returning ``True`` for nodes that should be replaced.
-    new : Node
-        Replacement node.
+    new : Node or callable
+        Replacement node, or a callable ``callable(Node) -> Node`` giving the replacement of each matched node.
     level : int or None
         Maximal dependency depth to descend into (see :func:`_iter_nodes`);
         ``None`` (default) is unlimited.
 
     Walks both the stored constructor arguments (``_init``) and the public attributes
-    (``__dict__``), rebuilding nested containers.  Intended at construction time, before
+    (``__dict__``), rebuilding nested containers.  A replaced Calculator survives a rebuild
+    (:func:`build`, ``update()``): it is recorded in its parent's constructor arguments, and in
+    those of every ancestor that created the branch holding it itself, where that constructor
+    takes the branch as a keyword of the attribute's name.  Intended at construction time, before
     :func:`build` — e.g. to share a parameter across calculators::
 
         replace(bispectrum, bispectrum.b1, power_spectrum.b1)
@@ -2100,7 +2174,9 @@ def replace(node, old, new, level: int | None=None):
         match = old
     # Never descend into (or substitute inside) the freshly-inserted replacement.
     exclude = {id(new)} if isinstance(new, Node) else None
+    visited, holders = [], set()  # holders: ids of the calculators a Calculator was replaced in, directly or below a dependency
     for calc in _iter_nodes(node, level=level, exclude=exclude):
+        visited.append(calc)
         # Constructor args (so a later __post_init__ that reads _init stays consistent).
         args, kwargs = calc._init
         new_args = tuple(_replace_node(arg, match, new) for arg in args)
@@ -2122,7 +2198,30 @@ def replace(node, old, new, level: int | None=None):
                 # duplicate positional args already stored in _init.
                 if isinstance(val, Calculator) and (key not in new_kwargs or new_kwargs[key] is not new_val):
                     extra_init_kwargs[key] = new_val
+                if isinstance(val, Calculator):
+                    holders.add(id(calc))
         calc._init = (new_args, {**new_kwargs, **extra_init_kwargs})
+    # A calculator a constructor creates itself (an attribute, absent from its arguments) is created anew by a rebuild, and everything
+    # below it with it: a Calculator replaced in there would be lost, and the original silently restored. So each ancestor that created
+    # a holder of the replacement records that holder in its arguments, under the attribute's name, where its constructor takes it
+    # (e.g. a theory's ``basis=``); a rebuild then hands it the holder rather than create a fresh one. A constructor without such a
+    # keyword is left as it is. Up to the root, as a fixed point: a calculator holding a holder, by argument or attribute, is one.
+    grown = True
+    while grown:
+        grown = False
+        for calc in visited:
+            held = {key: val for key, val in calc.__dict__.items() if not key.startswith('_') and isinstance(val, Calculator) and id(val) in holders}
+            if not held:
+                continue
+            if id(calc) not in holders:
+                holders.add(id(calc))
+                grown = True
+            args, kwargs = calc._init
+            given = {id(dep) for value in list(args) + list(kwargs.values()) for dep in _iter_node(value)}
+            accepted = inspect.signature(type(calc).__init__).parameters
+            pins = {key: val for key, val in held.items() if id(val) not in given and key in accepted}
+            if pins:
+                calc._init = (args, {**kwargs, **pins})
     return node
 
 
@@ -2139,14 +2238,14 @@ def copy(node, level=None):
     by name to clones of the original's, so every prior, ``derived``, ``fixed`` or ``ref`` set on
     the original after construction carries over -- re-running ``__init__`` alone would reset them
     to the class defaults -- while ``get_params(copy)['b1'] is not get_params(original)['b1']``.
-    Updating one afterwards leaves the other alone: ``desi-clustering`` sets the solved
-    parameters of its profiler's copy to ``derived='best'``, and with shared Variables the
-    sampler's copy, made later from the same likelihood, sampled the profile likelihood instead
+    Updating one afterwards leaves the other alone: a pipeline that sets the solved parameters of
+    a profiler's copy to ``derived='best'`` would otherwise, with shared Variables, have the
+    sampler's copy, made later from the same likelihood, sample the profile likelihood instead
     of the marginalised one.  A derived parameter's ``depends`` are rewired to the clones too.
     To have two calculators read one Parameter object, use :func:`share_params`.
 
     The default is the whole tree because that is what every caller means by ``copy``.
-    ``desi-clustering`` copies a likelihood to get a profiler's, a sampler's and an emulated
+    A pipeline copies a likelihood to get a profiler's, a sampler's and an emulated
     one; with the old default of ``level=1`` those shared every theory, template and
     cosmology below the root and each build reconfigured the others' -- it only worked
     because the graphs were used one after another.  Pass *level* for a deliberately shallow
@@ -2158,15 +2257,15 @@ def copy(node, level=None):
 
     Parameters
     ----------
-    node : Calculator
-        Root calculator to copy.
+    node : Calculator or list of Calculator
+        Root calculator to copy; a list is copied together, a calculator they share staying one (the copies share its copy).
     level : int or None, default=None
         Maximum dependency depth to copy (``None`` = unlimited).
 
     Returns
     -------
-    Calculator
-        The newly-created root instance.
+    Calculator or list of Calculator
+        The newly-created root instance (instances, for a list).
     """
     return _init_graph(node, level=level, fresh=True, bind=_clone_variables(get_params(node)))
 
@@ -2333,7 +2432,7 @@ def _variables_agree(one, other):
 
 
 def _trace_graph(root: Calculator) -> _CompileContext:
-    """Traverse root and all reachable Calculators; return the compilation context.
+    """Traverse root (a Calculator, or a list of them) and all reachable Calculators; return the compilation context.
 
     All nodes were created in __init__ at construction, so this only discovers node
     dependencies (Variable, Parameter, Calculator) by scanning public attributes — without
@@ -2346,11 +2445,14 @@ def _trace_graph(root: Calculator) -> _CompileContext:
     """
     outer_ctx = getattr(_compile_context, 'ctx', None)
 
-    def _trace(r):
+    def _trace(root):
         c = _CompileContext()
         _compile_context.ctx = c
         try:
-            _trace_node(r, c)
+            # several roots go into one context: a node they share (a cosmology) is traced once, so it is one node of the graph
+            for node in _as_roots(root):
+                if id(node) not in c.traced:
+                    _trace_node(node, c)
         finally:
             _compile_context.ctx = outer_ctx
         return c
@@ -2385,22 +2487,23 @@ def _trace_graph(root: Calculator) -> _CompileContext:
         detail = '; '.join(f'{name!r} (differing copies, one of them owned by {sorted(set(owners))})'
                            for name, owners in sorted(disagreeing.items()))
         raise ValueError(
-            f'{type(root).__name__} graph has same-named Variables that are distinct objects and '
+            f'{_roots_name(root)} graph has same-named Variables that are distinct objects and '
             f'do not agree: {detail}. Merging them would silently drop one prior, value or '
             f'`fixed` flag in favour of the other. Pass the same instance to both, make them '
             f'agree, or call `share_params` to choose explicitly.')
 
     if needs_sharing:
-        _bind_variables(root, canonical.values())
+        for node in _as_roots(root):
+            _bind_variables(node, canonical.values())
         ctx = _trace(root)
 
     return ctx
 
 
 def _bind_variables(root, variables):
-    """Rewire every Variable in *root*'s tree to the same-named one in *variables*."""
-    for variable in variables:
-        replace(root, lambda node, _v=variable: isinstance(node, Variable) and node.name == _v.name and node is not _v, variable)
+    """Rewire every Variable in *root*'s tree to the same-named one in *variables*, in a single walk of the tree."""
+    by_name = {variable.name: variable for variable in variables}
+    replace(root, lambda node: isinstance(node, Variable) and by_name.get(node.name, node) is not node, lambda node: by_name[node.name])
 
 
 def _variable_filter(filter):
@@ -2423,7 +2526,9 @@ def get_params(node_or_graph, level=None, filter=None) -> VariableCollection:
 
     For a :class:`CompiledGraph`, returns the already-collected params (*level* is ignored).
     For a :class:`Calculator`, traverses the constructed graph (no ``__call__``) and collects
-    Variable deps up to depth *level* (``None`` = unlimited, ``1`` = root + direct deps only).
+    Variable deps up to depth *level* (``None`` = unlimited, ``1`` = root + direct deps only),
+    with, transitively, the depends of their derived expressions -- inputs of the graph as well,
+    whose priors a :class:`Posterior` must include.
 
     Parameters
     ----------
@@ -2456,8 +2561,8 @@ def get_params(node_or_graph, level=None, filter=None) -> VariableCollection:
     for node in ctx.node_order:
         if id(node) not in nodes_in_scope:
             continue
-        for dep in ctx.node_deps.get(id(node), []):
-            if isinstance(dep, Variable) and id(dep) not in seen_ids:
+        for dep in _with_depends([dep for dep in ctx.node_deps.get(id(node), []) if isinstance(dep, Variable)]):
+            if id(dep) not in seen_ids:
                 if dep.name in result:
                     raise ValueError(f'Variable {dep.name!r} appears as distinct objects in multiple nodes; pass the same instance')
                 seen_ids.add(id(dep))
@@ -2476,9 +2581,11 @@ def build(root: Calculator, output: Callable | None=None, input: Callable | None
 
     Parameters
     ----------
-    root : Calculator
+    root : Calculator or list of Calculator
+        A list builds one graph over all of them: a node they share (a cosmology) is one node, run once per call. The graph
+        returns the tuple of their return values, unless *output* is given.
     output : Callable, optional
-        Custom output extractor called after the root node to produce the
+        Custom output extractor called after the root node (all of them, for a list) to produce the
         pipeline's return value.
     input : Callable, optional
         Side-effect callable invoked with the first positional argument of the compiled
@@ -2582,7 +2689,7 @@ def _build_graph(root: Calculator) -> '_CompileContext':
             args, kwargs = node._init
             node.__post_init__(*args, **kwargs)
         ctx.phase = 'call'
-        ctx.call_activated.add(id(root))
+        ctx.call_activated.update(id(node) for node in _as_roots(root))
         # Seed solved parameters (derived='best'/'marg') with a zero placeholder so
         # that __call__ can be traced without a None-value error.  These parameters
         # have no prior and no explicit value, so _value is None at this point.

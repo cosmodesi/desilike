@@ -204,7 +204,8 @@ def _iter_node(value, _seen=None):
 
 
 def _replace_node(value, match, new):
-    """Return *value* with every Node satisfying ``match(node)`` replaced by *new*.
+    """Return *value* with every Node satisfying ``match(node)`` replaced by *new* (a Node, or a callable giving the replacement of the
+    matched node).
 
     Mutating, path-aware sibling of :func:`_iter_node`: rebuilds standard containers
     (``list``/``tuple``/``set``/``frozenset``/``dict``, keys and values) and
@@ -212,7 +213,9 @@ def _replace_node(value, match, new):
     is replaced.  Does not descend into Nodes (a Node is replaced as a whole when it matches).
     """
     if isinstance(value, Node):
-        return new if match(value) else value
+        if not match(value):
+            return value
+        return new if isinstance(new, Node) else new(value)
     if isinstance(value, dict):
         return {_replace_node(key, match, new): _replace_node(val, match, new) for key, val in value.items()}
     if isinstance(value, list):
@@ -570,6 +573,26 @@ class Constraint(Variable):
 
     def __repr__(self):
         return f'Constraint({self._name!r}, scale={self._scale!r})'
+
+
+def training_range_constraints(emulator, names, namespace=None, scale=0.01):
+    """One :class:`Constraint` per parameter of *names*, ``{name: Constraint('<emulator>_range_<name>')}``: the distance of that
+    parameter outside an emulator's training range, in units of the range width (see :func:`range_distance`).
+
+    Keyed by parameter, so the posterior can treat each one apart, e.g. a soft wall on one and none on the others, through the
+    ``scale`` of the constraint settings (:func:`~desilike.context.override`, wildcard keys allowed). A parameter of the cosmology
+    is best declared without *namespace*: every calculator of the emulator then declares the same constraint, which the graph
+    unifies into one, applied once."""
+    return {name: Constraint(f'{emulator}_range_{name}', namespace=namespace, scale=scale,
+                             description=f'distance of {name} outside the {emulator} training range, in units of the range width')
+            for name in names}
+
+
+def range_distance(value, limits, xp=jnp):
+    """Distance of *value* outside *limits* ``(low, high)``, in units of the range width (0 inside): the value of a
+    :func:`training_range_constraints` constraint."""
+    low, high = limits
+    return xp.abs(value - xp.clip(value, low, high)) / (high - low)
 
 
 class ParameterPrior:

@@ -17,14 +17,15 @@ from desilike.parameter import Parameter
 MU_X, MU_Y = 0.3, -0.7
 SX, SY     = 0.05, 0.1
 
-KERNEL_NAMES = ['scipy', 'minuit', 'bobyqa', 'optax']
-_VECTOR_PROFILER_NAMES = ['scipy', 'bobyqa']
+KERNEL_NAMES = ['scipy', 'minuit', 'bobyqa', 'optax', 'jaxmigrad']
+_VECTOR_PROFILER_NAMES = ['scipy', 'bobyqa', 'jaxmigrad']
 
 KERNELS = dict(
     scipy  = lambda: profilers.Scipy(),
     minuit = lambda: profilers.Minuit(),
     bobyqa = lambda: profilers.BOBYQA(),
     optax  = lambda: profilers.Optax(method='adam'),
+    jaxmigrad = lambda: profilers.JaxMigrad(),
 )
 
 
@@ -189,6 +190,10 @@ class TestMaximize:
         from desilike.conditioning import AffineConditioner
         self._check(make_profiler(profiler_name, likelihood,
                                   conditioner=AffineConditioner(rescale=True)).maximize(niterations=3))
+        # whitened with a full (non-diagonal) covariance: the best fit is mapped back through the Cholesky factor
+        covariance = np.array([[SX**2, 0.5 * SX * SY], [0.5 * SX * SY, SY**2]])
+        self._check(make_profiler(profiler_name, likelihood,
+                                  conditioner=AffineConditioner(covariance=covariance, rescale='full')).maximize(niterations=3))
 
     def test_maximize_fixed_start(self, likelihood, profiler_name):
         profiles = make_profiler(profiler_name, likelihood).maximize(start=np.array([[0.35, -0.65]]))

@@ -16,6 +16,7 @@ version, so a call under new settings retraces rather than reusing the old ones;
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import threading
 
 import numpy as np
@@ -102,7 +103,14 @@ def constraint_logpdf(constraints, values, settings=None):
     for constraint in constraints:
         value = jnp.maximum(jnp.ravel(jnp.asarray(values[constraint.name])), 0.)
         if isinstance(scale_setting, dict):
-            scale = scale_setting.get(constraint.name, constraint.scale)
+            # the constraint's name, else the longest wildcard pattern matching it, else the constraint's own scale
+            patterns = [pattern for pattern in scale_setting if fnmatch.fnmatchcase(constraint.name, pattern)]
+            if constraint.name in scale_setting:
+                scale = scale_setting[constraint.name]
+            elif patterns:
+                scale = scale_setting[max(patterns, key=len)]
+            else:
+                scale = constraint.scale
         elif scale_setting is not None:
             scale = scale_setting
         else:
@@ -180,7 +188,8 @@ def override(graph, value=None, prior=None, ref=None, constraints=_UNSET):
           is violated, the exact truncated posterior), ``'soft'`` (add ``-1/2 sum (value / scale)^2``,
           continuous at the boundary) or ``None`` (ignore constraints).
         - ``scale``: soft-penalty widths, one for all or ``{constraint name: scale}``; default each
-          constraint's own.
+          constraint's own.  Keys may be wildcard patterns (``fnmatch``, e.g. ``'*comet_range_*'``):
+          a constraint takes its exact name's entry, else that of the longest pattern matching it.
         - ``grad``: ``'soft'`` takes the derivative from the soft penalty while the value stays
           hard (with ``mode='hard'``).  No effect in NUTS (a step into the wall ends the trajectory
           before its gradient is used); meant for fixed-length HMC.

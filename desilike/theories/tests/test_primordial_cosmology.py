@@ -954,7 +954,8 @@ def test_lensing_settings_camb_fork(monkeypatch):
     cosmo = primordial_cosmology.CosmoprimoCosmology(engine='isitide', requirements={'harmonic.lens_potential_cl': [{'ellmax': 3000}]})
     with pytest.raises(Exception, match='captured'):
         build(cosmo)()
-    assert captured['lensing'] and captured['calc_params']['non_linear'] == 'mead2016' and captured['calc_params']['ellmax_cl'] >= 4000
+    assert captured['lensing'] and captured['calc_params']['non_linear'] == primordial_cosmology._LENSING_CALC_PARAMS['camb']['non_linear']
+    assert captured['calc_params']['ellmax_cl'] >= 4000
     assert captured['extra_params'] == primordial_cosmology._LENS_POTENTIAL_CL_EXTRA_PARAMS['camb']
 
 

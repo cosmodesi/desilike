@@ -4570,7 +4570,7 @@ class FKPTJAXIDEPTSpectrum2Poles(FKPTJAXPTSpectrum2Poles):
         jac, kap, muap = template.ap_k_mu(self.k[:, None], self._to_poles.mu)
         background = cosmo.get_background()
         values = [np.asarray(getattr(background, name)(self._ide_z)) for name in self._IDE_BACKGROUND]
-        bg = ide_background(self._ide_model, float(cosmo['beta']), self._ide_N, *values)
+        bg = ide_background(self._ide_model, float(cosmo.get('params.beta')), self._ide_N, *values)  # clipped, as the emulated background
         z = float(template.z)
         ide = ide_kernel_coeffs(z, bg, z_ini=self._ide_z_ini, ic=self._ide_ic)
 
@@ -4737,7 +4737,7 @@ class IDEKernelCoefficients(Calculator):
     r"""
     The IDE kernel coefficients at one redshift (``fkptjax.ide.IDEKernelCoeffs``), as their own node.
 
-    This is the cosmology-dependent, non-JAX part of :class:`FKPTJAXIDEPTSpectrum2Poles`: the ISiTIDE
+    This is the cosmology-dependent part of :class:`FKPTJAXIDEPTSpectrum2Poles`, in JAX: the ISiTIDE
     background (``background.efunc/Omega_cdm/Omega_b/Omega_de`` on a uniform :math:`N = \ln a` grid and
     ``params.beta``) turned into the scale-independent kernel amplitudes (:math:`\Gamma_1, L, W_L, F, W_F,
     S, W_S`, primes, :math:`f, f_Q, f_\Psi`) by ``fkptjax.ide.ide_kernel_coeffs``. On its own node it can
@@ -4775,14 +4775,14 @@ class IDEKernelCoefficients(Calculator):
         requirements['params.beta'] = None
         requirements['params.Omega_m'] = None
         self.cosmo.add_requirements(requirements)
-        self._is_external = True
+        self._is_external = False  # IDE MOD (B-048): ide_background is JAX, so gradients are autodiff
 
     def __call__(self):
         from fkptjax.ide import ide_kernel_coeffs
         from fkptjax.ide_isitide import ide_background
         background = self.cosmo.get_background()
-        values = [np.asarray(getattr(background, name)(self._ide_z)) for name in self._IDE_BACKGROUND]
-        bg = ide_background(self._ide_model, float(self.cosmo['beta']), self._ide_N, *values)
+        values = [getattr(background, name)(self._ide_z) for name in self._IDE_BACKGROUND]
+        bg = ide_background(self._ide_model, self.cosmo.get('params.beta'), self._ide_N, *values)  # clipped, as the emulated background
         self.ide = ide_kernel_coeffs(self.z, bg, z_ini=self._ide_z_ini, ic=self._ide_ic)
         self.Omega_m = jnp.asarray(self.cosmo['Omega_m'], dtype='f8')
 

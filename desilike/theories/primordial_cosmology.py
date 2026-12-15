@@ -1280,7 +1280,7 @@ def _find_capse_metadata(emulator_dir):
                           'which could not be parsed as a linear cut (sum of parameters < bound) and is not enforced: '
                           'parameters satisfying every range but violating it are extrapolations')
         else:
-            linear_constraints.append(parsed)
+            linear_constraints.append((parsed[0], parsed[1], (1.,) * len(parsed[0])))
     outputs = ['harmonic.lensed_cl'] + (['harmonic.lens_potential_cl'] if 'PP' in spectra else [])
     return dict(kind='jaxcapse', inputs=list(inputs), outputs=outputs, ranges=ranges,
                 ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints)
@@ -1312,26 +1312,50 @@ def _find_custom_metadata(leaf_dir):
     'input' (desilike parameter names, 'z' included where it is an input) and 'output' (requirement keys, in desilike
     units); 'network_input', the parameters behind the rows of inminmax.npy when a preprocessing drops some inputs
     (default 'input'), which give the training ranges; and 'growth', whether a pk postprocessing takes the growth factor
-    (default True; False spares the w0wa growth ODE). The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one evaluation
-    gives every output on that z grid, flattened row by row) or 'scalar' (one value per output, at each z if 'z' is an input)."""
+    (default True; False spares the w0wa growth ODE); 'linear_constraints', cuts of the training domain as
+    [{'coefficients': {name: c}, 'bound': b}] (sum of c * name < b). The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one
+    evaluation gives every output on that z grid, flattened row by row) or 'scalar' (one value per output, at each z if 'z' is an input)."""
     import json
     with open(leaf_dir / 'nn_setup.json') as file:
         description = json.load(file).get('emulator_description', {})
     inputs, outputs = list(description.get('input')), list(description.get('output'))
     network_inputs = list(description.get('network_input', inputs))
-    ranges = {}
+    ranges, z_range = {}, None
     if (leaf_dir / 'inminmax.npy').is_file():
         in_minmax = np.load(leaf_dir / 'inminmax.npy')
         if len(in_minmax) != len(network_inputs):
             raise ValueError(f'custom emulator {leaf_dir}: {len(network_inputs)} parameter names for {len(in_minmax)} rows of inminmax.npy; '
                              "name the rows with 'network_input' in nn_setup.json's emulator_description")
         ranges = {name: (float(low), float(high)) for name, (low, high) in zip(network_inputs, in_minmax) if name != 'z'}
+        z_range = next(((float(low), float(high)) for name, (low, high) in zip(network_inputs, in_minmax) if name == 'z'), None)
+    linear_constraints = [(list(cut['coefficients']), float(cut['bound']), tuple(float(value) for value in cut['coefficients'].values()))
+                          for cut in description.get('linear_constraints', [])]
     z_grid = np.load(leaf_dir / 'z.npy') if (leaf_dir / 'z.npy').is_file() else None
     if any(output.startswith('fourier.pk') for output in outputs):
         leaf = 'pk'
     else:
         leaf = 'scalar' if z_grid is None else 'table'
-    return dict(kind=None, leaf=leaf, inputs=inputs, outputs=outputs, ranges=ranges, growth=bool(description.get('growth', True)), z_grid=z_grid)
+    return dict(kind=None, leaf=leaf, inputs=inputs, outputs=outputs, ranges=ranges, growth=bool(description.get('growth', True)), z_grid=z_grid,
+                z_range=z_range, linear_constraints=linear_constraints)
+
+
+# Requirement keys a leaf serves under another name: rs_drag does not depend on of= (the derived rs_drag asks it of delta_cb).
+_OUTPUT_ALIASES = {'thermodynamics.rs_drag.delta_cb.delta_cb': 'thermodynamics.rs_drag'}
+
+
+def _served_output(method_key, outputs):
+    """The output among *outputs* serving *method_key*: itself or its alias; ``None`` if neither."""
+    if method_key in outputs:
+        return method_key
+    alias = _OUTPUT_ALIASES.get(method_key, None)
+    return alias if alias in outputs else None
+
+
+def _check_leaf_z(method_key, z, z_range):
+    """Raise if *z* (a requirement coordinate, so concrete) lies outside the redshifts a leaf was trained on."""
+    z = np.asarray(z, dtype='f8')
+    if z_range is not None and (np.any(z < z_range[0] - 1e-10) or np.any(z > z_range[1] + 1e-10)):
+        raise ValueError(f'{method_key} requested at z in [{z.min()}, {z.max()}], beyond the emulator training range [{z_range[0]}, {z_range[1]}]')
 
 
 def _table_value(method_key, outputs, z_grid, rows, z, get_param):
@@ -1717,6 +1741,8 @@ class ACECosmology(PrimordialCosmology):
                         self._emulator_metadata[str(leaf_dir)] = _find_custom_metadata(leaf_dir)
             elif engine_name in _PACKAGED_EMULATORS:
                 self._emulator_metadata[engine_name] = dict(_PACKAGED_EMULATORS[engine_name])
+            else:  # IDE MOD (B-049): a missing directory or a typo used to fall back silently on cosmoprimo / jaxace
+                raise ValueError(f'{section} engine {engine_name!r} is neither a directory under {base_emulator_dir} nor a packaged emulator')
         # Packaged jaxace (ACE) emulator, if any: beyond its own matched requirements, it also
         # provides f_z for fourier.pk of='theta_cb' (see _load_emulators_for_new_requirements).
         self._ace_emulator_key = next((key for key, metadata in self._emulator_metadata.items() if metadata.get('kind') == 'jaxace'), None)
@@ -1813,7 +1839,7 @@ class ACECosmology(PrimordialCosmology):
             if method_key not in self._method_emulator_matching:
                 found = False
                 for emulator_key, metadata in self._emulator_metadata.items():
-                    if method_key in metadata['outputs']:
+                    if _served_output(method_key, metadata['outputs']) is not None:
                         if emulator_key not in self._loaded_emulators:
                             self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
                         self._method_emulator_matching[method_key] = emulator_key
@@ -1884,9 +1910,9 @@ class ACECosmology(PrimordialCosmology):
         # declared linear cuts of the training domain (e.g. w0 + wa < -0.5), kept once each
         self._linear_constraints = []
         for emulator_key in self._loaded_emulators:
-            for names, bound in self._emulator_metadata[emulator_key].get('linear_constraints', []):
-                if (names, bound) not in self._linear_constraints:
-                    self._linear_constraints.append((names, bound))
+            for constraint in self._emulator_metadata[emulator_key].get('linear_constraints', []):
+                if constraint not in self._linear_constraints:
+                    self._linear_constraints.append(constraint)
         _warn_priors_beyond_ranges(self.params, self._param_clip_ranges)
 
     def __call__(self):
@@ -2101,6 +2127,7 @@ class ACECosmology(PrimordialCosmology):
             elif leaf == 'pk':
                 emulator_params = jnp.array([get_param(name) for name in input_names if name != 'z'])
                 z = spec['z']
+                _check_leaf_z(method_key, z, self._emulator_metadata[emulator_key].get('z_range', None))
                 # a leaf whose postprocessing ignores the growth factor declares 'growth': false, sparing the w0wa ODE
                 growth = jaxace_cosmo.D_z(z) if self._emulator_metadata[emulator_key]['growth'] else None
                 pk = emulator.get_Pk(emulator_params, z, growth)
@@ -2123,8 +2150,10 @@ class ACECosmology(PrimordialCosmology):
             else:
                 # Scalar leaf, e.g. sigma8_z or thermodynamics.rs_drag. One sample per network call (vmapped over z), as a
                 # postprocessing may assume one; then the requested output.
-                output_index = self._emulator_metadata[emulator_key]['outputs'].index(method_key)
+                outputs = self._emulator_metadata[emulator_key]['outputs']
+                output_index = outputs.index(_served_output(method_key, outputs))
                 if 'z' in input_names:
+                    _check_leaf_z(method_key, spec['z'], self._emulator_metadata[emulator_key].get('z_range', None))
                     z = jnp.asarray(spec['z'])
                     flat_z = jnp.ravel(z)
                     emulator_params = jnp.stack([flat_z if name == 'z' else jnp.full(flat_z.shape, get_param(name)) for name in input_names], axis=-1)
@@ -2138,9 +2167,9 @@ class ACECosmology(PrimordialCosmology):
         # outside the training domain -- box ranges in units of their width, plus the excess over
         # any declared linear cut -- is the `ace_range` Constraint, a hard or soft wall in the Posterior.
         violation = sum(range_violations.values(), jnp.zeros(()))
-        for names, bound in self._linear_constraints:
+        for names, bound, coefficients in self._linear_constraints:
             if all(name in self.params for name in names):
-                violation = violation + jnp.maximum(sum(unclipped_get_param(name) for name in names) - bound, 0.)
+                violation = violation + jnp.maximum(sum(coefficient * unclipped_get_param(name) for name, coefficient in zip(names, coefficients)) - bound, 0.)
         self.training_range.value = violation
         # Here set derived_params
         for param, getter in self._get_derived.items():

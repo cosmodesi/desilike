@@ -318,7 +318,8 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
             cl_tt = unit * cl_lensed['tt'][:self._nlen_act]
             cl_te = unit * cl_lensed['te'][:self._nlen_act]
             cl_ee = unit * cl_lensed['ee'][:self._nlen_act]
-            cl_bb = unit * cl_lensed['bb'][:self._nlen_act]
+            # IDE MOD: an emulated Cl set without a BB network serves no 'bb': take the fiducial BB, so the BB correction term vanishes
+            cl_bb = unit * cl_lensed['bb'][:self._nlen_act] if 'bb' in cl_lensed else self._cl_fids[2]
 
             cl_kk_corr_act = self._apply_corrections(
                 cl_kk_act, cl_tt, cl_ee, cl_bb, cl_te,

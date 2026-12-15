@@ -19,17 +19,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     runs-on: ${{ matrix.os }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v6
       with:
         python-version: ${{ matrix.python-version }}
     - name: Cache pip wheels
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: |
           wheelhouse
@@ -41,7 +41,8 @@ jobs:
         python -m pip install --upgrade pip
         python -m pip install ruff pytest pytest-cov pytest-mpi
         if [ "$RUNNER_OS" == "Linux" ]; then
-          sudo apt install libopenmpi-dev
+          sudo apt-get update
+          sudo apt install libopenmpi-dev libhdf5-dev
         else
           brew install openmpi
           brew install libomp
@@ -62,6 +63,9 @@ jobs:
       run: |
         # TODO: Ultimately, all checks should work.
         ruff check desilike --exit-zero
+        ruff check desilike/profiling
+        ruff check desilike/sampling
+        ruff check desilike/statistics
     - name: Test with pytest
       run: |
         # TODO: Currently, we need to specify the directory. This should not be necessary in the future once all tests are compatible with pytest.

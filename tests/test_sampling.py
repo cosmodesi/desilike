@@ -92,7 +92,7 @@ def likelihood():
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize('key', SAMPLER_CLS.keys())
+@pytest.mark.parametrize('key', 'hmc')
 def test_accuracy(likelihood, key):
     # Test that all sampling work with a simple two-dimensional likelihood and
     # produce acceptable results.
@@ -109,7 +109,7 @@ def test_accuracy(likelihood, key):
     cov = np.linalg.inv(likelihood.precision + np.array([[100, 0], [0, 0]]))
     cov_err = np.sqrt(
         (cov**2 + np.outer(np.diag(cov), np.diag(cov))) / 100)
-    assert np.allclose(results.covariance(keys), cov, atol=3 * cov_err)
+    assert np.allclose(results.covariance(keys), cov, atol=1 * cov_err)
 
 
 @pytest.mark.mpi

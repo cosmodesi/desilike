@@ -2887,8 +2887,14 @@ class _RoutedSectionEmulator(_SectionEmulator):
         k = 1e-3 h/Mpc for ``wa_fld`` moved by 0.5 -- below 1.4e-4 from k = 3e-3 up -- which
         an analysis reaching such scales may not want to leave uninterpolated.
         """
+        from .galaxy_clustering.template import _IDE_ENGINES, _cosmo_engine_name
+        # IDE MOD: an IDE cosmology, told as the template's growth mode tells it (engine, or a coupling beta)
+        is_ide = _cosmo_engine_name(calculator) in _IDE_ENGINES or any(param.basename == 'beta' for param in getattr(calculator, 'params', ()))
         if exact is not None:
             self.exact = tuple(exact)
+        elif is_ide:
+            # IDE MOD: the analytic core is uncoupled w0waCDM, so h, w0_fld, wa_fld stay on the grid (still divided out)
+            self.exact = ('A_s', 'n_s', 'tau_reio')
         super().__init__(calculator, space, **options)
         self._anchors = {
             # the eisenstein_hu clone, not the fiducial itself: its state names an engine, and
@@ -2903,6 +2909,9 @@ class _RoutedSectionEmulator(_SectionEmulator):
             'age_divisor': 'age_analytic',
             # what sigma_R is divided by, beyond the growth: absent from the files trained with the amplitude alone
             'sigma_divisor': 'sigma_r_analytic'}
+        if is_ide:
+            # IDE MOD: dark-energy names the analytic core holds at the fiducial (they stay on the grid); a file without this key moves them, as before
+            self._anchors['frozen'] = tuple(name for name in ('w0_fld', 'wa_fld') if name not in self.exact)
         self.set_ref_fiducial()
 
     def set_ref_fiducial(self):
@@ -2969,7 +2978,9 @@ class _RoutedSectionEmulator(_SectionEmulator):
         given = {self.graph_params[name].basename if name in self.graph_params else name: value
                  for name, value in params.items()}
         fid, zs = self._fiducial, self._anchors['zs']
-        cosmo = fid.clone(**{name: given.get(name, value) for name, value in self._anchors['defaults'].items()})
+        # IDE MOD: a frozen name keeps the fiducial's value, in the growth/distance core and the analytic age alike
+        frozen = self._anchors.get('frozen', ())
+        cosmo = fid.clone(**{name: given.get(name, value) for name, value in self._anchors['defaults'].items() if name not in frozen})
         # the analytic core, at the canonical values the clone resolved. `m_ncdm` goes back as the
         # TOTAL: `cosmo['m_ncdm']` is per-species -- three entries under a degenerate hierarchy --
         # while a fiducial that declares one takes the sum and re-splits it, and handing it the

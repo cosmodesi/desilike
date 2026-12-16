@@ -1266,6 +1266,86 @@ class TestCosmologyEmulator:
         assert np.all(np.isfinite(pk)) and pk.shape == (len(K),)
 
 
+class TestIDERouting:
+    """IDE MOD: the analytic core is uncoupled w0waCDM, so an IDE cosmology keeps h, w0_fld and wa_fld on the grid, and the core
+    does not move with the dark energy (measured on isitide: r_d off by 5% with h routed, P(k) by orders of magnitude with w0)."""
+
+    @pytest.fixture
+    def as_ide(self, monkeypatch):
+        """eisenstein_hu stands in for isitide: a JAX engine, so no Boltzmann run, and the routing decisions are the same."""
+        from desilike.theories.galaxy_clustering import template
+
+        monkeypatch.setattr(template, '_IDE_ENGINES', frozenset({'eisenstein_hu'}))
+
+    def test_h_and_the_dark_energy_stay_on_the_grid(self, as_ide):
+        from desilike.emulators import Emulator
+
+        sectors = Emulator(_fourier_cosmology(background=True, age=True), _space(*BOUNDS))._sectors
+        assert sectors['fourier'].params == sectors['thermodynamics'].params == ['h', 'omega_cdm', 'omega_b', 'w0_fld', 'wa_fld']
+        assert sectors['background'].params == ['h', 'Omega_cdm', 'Omega_b', 'w0_fld', 'w0pwa']
+        for sub in sectors.values():
+            assert set(sub.exact_params) == {'logA', 'n_s'} and sub._anchors['frozen'] == ('w0_fld', 'wa_fld')
+        # an explicit `exact` still overrides, and what it routes is not frozen
+        emulator = Emulator(_fourier_cosmology(), _space(*BOUNDS), exact=('A_s', 'n_s', 'h', 'tau_reio', 'w0_fld', 'wa_fld'))
+        assert emulator.params == ['omega_cdm', 'omega_b'] and emulator._anchors['frozen'] == ()
+
+    def test_the_core_moves_with_h_and_not_with_the_dark_energy(self, as_ide):
+        from desilike.emulators import Emulator
+
+        emulator = Emulator(_fourier_cosmology(background=True, age=True), _space(*BOUNDS))
+        centre = dict(emulator.space.center)
+        for name, sub in emulator._sectors.items():
+            reference, dark, hubble = (sub.routing(dict(sub.to_training({**centre, **moved})))[0]
+                                       for moved in ({}, {'w0_fld': -0.9, 'wa_fld': 0.3}, {'h': 0.7}))
+            for leaf in reference:
+                np.testing.assert_array_equal(dark[leaf], reference[leaf])
+            assert any(not np.allclose(hubble[leaf], reference[leaf]) for leaf in reference), name
+
+    def test_a_saved_emulator_keeps_the_frozen_names(self, as_ide, tmp_path):
+        """A file rebuilds the same core; one written before the anchor existed moves it with (w0, wa), as it was trained."""
+        from desilike.emulators import Emulator
+        from desilike.theories.primordial_cosmology import FourierEmulator
+
+        space = _space('omega_cdm', 'h', 'w0_fld', 'logA')
+        emulator = Emulator(_fourier_cosmology(free=('w0_fld',)), space).train(budget=1)
+        reloaded = Emulator.read(emulator.write(str(tmp_path / 'ide.h5')))
+        assert reloaded._anchors['frozen'] == ('w0_fld', 'wa_fld')
+        point = {**space.center, 'w0_fld': -0.9, 'h': 0.7}
+        before, after = emulator.predict(**point), reloaded.predict(**point)
+        for key in before:
+            np.testing.assert_allclose(np.asarray(after[key]), np.asarray(before[key]), rtol=1e-12, atol=0.)
+        state = emulator.__getstate__()
+        state['anchors'] = {key: value for key, value in state['anchors'].items() if key != 'frozen'}
+        old, leaf, training = FourierEmulator.from_state(state), 'fourier.pk|of=delta_cb,delta_cb', dict(emulator.to_training(point))
+        assert not np.allclose(old.routing(training)[0][leaf], reloaded.routing(training)[0][leaf])
+
+    def test_a_non_ide_cosmology_is_unchanged(self):
+        from desilike.emulators import Emulator
+
+        emulator = Emulator(_fourier_cosmology(), _space(*BOUNDS))
+        assert 'frozen' not in emulator._anchors and set(emulator.exact_params) == {'h', 'logA', 'n_s', 'w0_fld', 'wa_fld'}
+        centre, leaf = dict(emulator.space.center), 'fourier.pk|of=delta_cb,delta_cb'
+        reference, dark = (emulator.routing(dict(emulator.to_training({**centre, **moved})))[0][leaf] for moved in ({}, {'w0_fld': -0.9}))
+        assert not np.allclose(dark, reference)
+
+    def test_an_isitide_cosmology_is_ide(self):
+        """The engine itself, not the stand-in: one background run at construction, no training."""
+        pytest.importorskip('isitide')
+        from desilike.emulators import Emulator
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        params = CosmoprimoCosmology.propose_params(fiducial='DESI')
+        for param in params:
+            if param.basename in ('w0_fld', 'wa_fld'):
+                param.update(fixed=False)
+        cosmo = CosmoprimoCosmology(engine='isitide', fiducial='DESI', params=params,
+                                    requirements={'background.efunc': [{'z': Z}], 'thermodynamics.rs_drag': None})
+        sectors = Emulator(cosmo, _space('h', 'omega_cdm', 'w0_fld', 'wa_fld', 'logA'))._sectors
+        assert sectors['thermodynamics'].params == ['h', 'omega_cdm', 'w0_fld', 'wa_fld']
+        assert sectors['background'].params == ['h', 'Omega_cdm', 'w0_fld', 'w0pwa']
+        assert all(sub._anchors['frozen'] == ('w0_fld', 'wa_fld') for sub in sectors.values())
+
+
 def test_a_derived_leaf_keeps_its_own_redshift():
     """A derived sigma8 is one number at one redshift, and the requirement it reads may serve
     several: a template asks `fourier.sigma8_z` at z = 0.8 and the derived parameter at z = 0, so

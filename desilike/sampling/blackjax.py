@@ -221,7 +221,7 @@ class HMCSampler(BlackJAXSampler):
     kernel_type = 'hmc'
     adaptable_args = ('step_size', 'inverse_mass_matrix')
     adaptation_fn = 'window_adaptation'
-    default_adaptation_steps = 1000
+    default_adaptation_steps = 0
 
     def __init__(self, likelihood, n_chains=1, chains=None, step_size=1e-3,
                  inverse_mass_matrix=None, num_integration_steps=60, rng=None,

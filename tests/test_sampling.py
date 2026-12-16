@@ -92,7 +92,7 @@ def likelihood():
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize('key', 'hmc')
+@pytest.mark.parametrize('key', ['hmc'])
 def test_accuracy(likelihood, key):
     # Test that all sampling work with a simple two-dimensional likelihood and
     # produce acceptable results.

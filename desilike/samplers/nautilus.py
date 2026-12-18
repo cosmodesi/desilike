@@ -52,6 +52,8 @@ class _LocalProcessPool:
 class Nautilus(PopulationKernel):
     """Importance nested sampler via ``nautilus``.
 
+    ``samples.attrs`` carries the evidence estimate ``logevidence`` and the effective sample size ``ess``.
+
     Requires two pools: one for likelihood evaluations and one for internal sampler tasks (network training, drawing points from the
     bounds). The secondary pool is created lazily on the first :meth:`run` call: over MPI it spans the ranks; on a single rank it is a
     pool of local processes (see ``sampler_processes``).
@@ -178,7 +180,9 @@ class Nautilus(PopulationKernel):
             self._pool.stop_wait()
             self._pool_sampler.stop_wait()
             self.logger.info('Finished sampling.')
-            return samples, blobs, dict(aweight=np.exp(log_w), logposterior=log_l + log_prior)
+            # nautilus gives no error on its evidence estimate.
+            return samples, blobs, dict(aweight=np.exp(log_w), logposterior=log_l + log_prior,
+                                        attrs=dict(logevidence=float(self._sampler.log_z), ess=float(self._sampler.n_eff)))
         else:
             if not self._initialized:
                 self._initialized = True

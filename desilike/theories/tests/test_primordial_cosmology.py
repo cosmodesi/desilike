@@ -955,6 +955,35 @@ class TestACECosmologyCustomLeaves:
         with pytest.raises(ValueError, match="must declare the same 'early_cdm'"):
             self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='missing')
 
+    # as finalize writes it: the band 100 theta_* was drawn in, in radians
+    _THETA_STAR_RANGE = [0.01035, 0.01045]
+    _THETA_STAR_SOURCE = 'import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n    return jnp.array([0.0104 + 0.001 * input_params[3]])\n'
+
+    def test_theta_star_band(self, jaxace, ide_emulator_dir):
+        """theta_* band: the theta_* network runs even when nothing asks for theta_*, and its distance outside the band the training was
+        drawn in, in units of the band width, is the ace_range violation."""
+        background = ['H0', 'omega_b', 'omega_cdm', 'beta']
+        _write_leaf(ide_emulator_dir / 'band' / 'rdrag', background, ['thermodynamics.rs_drag'], 1,
+                    'def postprocessing(input_params, output, emu):\n    return output\n', theta_star_range=self._THETA_STAR_RANGE)
+        _write_leaf(ide_emulator_dir / 'band' / 'thetastar', background, ['params.theta_star'], 1, self._THETA_STAR_SOURCE,
+                    theta_star_range=self._THETA_STAR_RANGE)
+        for beta, violation in [(0.02, 0.), (-0.04, 0.), (0.2, 1.5), (-0.1, 0.5)]:
+            cosmo, values = self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='band', beta=beta)
+            assert np.isclose(float(cosmo.training_range.value), violation, rtol=1e-8, atol=1e-12), beta
+
+    def test_theta_star_band_metadata(self, jaxace, ide_emulator_dir):
+        """theta_* band: networks declaring it must agree, and one of them must give theta_*."""
+        background = ['H0', 'omega_b', 'omega_cdm', 'beta']
+        rdrag = 'def postprocessing(input_params, output, emu):\n    return output\n'
+        _write_leaf(ide_emulator_dir / 'band' / 'rdrag', background, ['thermodynamics.rs_drag'], 1, rdrag, theta_star_range=self._THETA_STAR_RANGE)
+        _write_leaf(ide_emulator_dir / 'band' / 'thetastar', background, ['params.theta_star'], 1, self._THETA_STAR_SOURCE,
+                    theta_star_range=[0.0103, 0.0105])
+        _write_leaf(ide_emulator_dir / 'nothetastar' / 'rdrag', background, ['thermodynamics.rs_drag'], 1, rdrag, theta_star_range=self._THETA_STAR_RANGE)
+        with pytest.raises(ValueError, match="must declare the same 'theta_star_range'"):
+            self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='band')
+        with pytest.raises(ValueError, match="no emulator gives params.theta_star"):
+            self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='nothetastar')
+
 
 def test_lensing_settings_camb_fork(monkeypatch):
     """B-030: a CAMB fork (isitide) gets CAMB's lensing settings, rather than none (linear lensing)."""

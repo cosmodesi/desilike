@@ -1392,7 +1392,8 @@ def _find_capse_metadata(emulator_dir):
     if any(value != early_cdm[0] for value in early_cdm):
         raise ValueError(f"Capse-style emulator {emulator_dir}: the spectra {spectra} declare different 'early_cdm' {early_cdm}")
     return dict(kind='jaxcapse', inputs=list(inputs), outputs=outputs, ranges=ranges,
-                ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints, early_cdm=early_cdm[0])
+                ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints, early_cdm=early_cdm[0],
+                theta_star_range=description.get('theta_star_range'))  # IDE MOD (theta_* band)
 
 
 def _parse_linear_constraint(text):
@@ -1424,7 +1425,8 @@ def _find_custom_metadata(leaf_dir):
     (default True; False spares the w0wa growth ODE); 'linear_constraints', cuts of the training domain as
     [{'coefficients': {name: c}, 'bound': b}] (sum of c * name < b); 'early_cdm', when 'omega_cdm_early' is an input, the keyword
     arguments of :func:`~desilike.theories.ide_early_cdm.omega_cdm_early` the training held fixed (w0, wa and m_ncdm, if absent, are
-    the parameters w0_fld, wa_fld and m_ncdm). The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one
+    the parameters w0_fld, wa_fld and m_ncdm); IDE MOD: 'theta_star_range', the band [low, high] of theta_* (radians) in which the training
+    drew its samples instead of H0, whose excess the ace_range constraint adds. The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one
     evaluation gives every output on that z grid, flattened row by row) or 'scalar' (one value per output, at each z if 'z' is an input)."""
     import json
     with open(leaf_dir / 'nn_setup.json') as file:
@@ -1447,7 +1449,8 @@ def _find_custom_metadata(leaf_dir):
     else:
         leaf = 'scalar' if z_grid is None else 'table'
     return dict(kind=None, leaf=leaf, inputs=inputs, outputs=outputs, ranges=ranges, growth=bool(description.get('growth', True)), z_grid=z_grid,
-                z_range=z_range, linear_constraints=linear_constraints, early_cdm=description.get('early_cdm'))
+                z_range=z_range, linear_constraints=linear_constraints, early_cdm=description.get('early_cdm'),
+                theta_star_range=description.get('theta_star_range'))  # IDE MOD (theta_* band)
 
 
 # Requirement keys a leaf serves under another name: rs_drag does not depend on of= (the derived rs_drag asks it of delta_cb);
@@ -1669,6 +1672,7 @@ class ACECosmology(PrimordialCosmology):
         self.training_range = Constraint('ace_range', scale=0.01, description='distance outside the ACE emulators training domain')
         self._linear_constraints = []
         self._early_cdm = None  # IDE MOD (option B): settings of an omega_cdm_early input, from the emulators
+        self._theta_star_band = None  # IDE MOD (theta_* band): (theta_* emulator, (low, high)) when the training drew theta_* in a band
 
     @classmethod
     def propose_params(cls, *args, engine='isitgr', fiducial='DESI', **kwargs):
@@ -2038,6 +2042,20 @@ class ACECosmology(PrimordialCosmology):
                                      "(engine['background'], e.g. 'ACE_mnuw0wacdm_ln10As_basis') providing f_z")
                 if self._ace_emulator_key is not None and self._ace_emulator_key not in self._loaded_emulators:
                     self._loaded_emulators[self._ace_emulator_key] = self._load_emulator(self._ace_emulator_key)
+        # IDE MOD (theta_* band): the band the training drew theta_* in, the same in every network declaring it; the theta_* network then always runs (see __call__)
+        bands = {emulator_key: self._emulator_metadata[emulator_key]['theta_star_range'] for emulator_key in self._loaded_emulators
+                 if self._emulator_metadata[emulator_key].get('theta_star_range') is not None}
+        self._theta_star_band = None
+        if bands:
+            theta_star_key = next((emulator_key for emulator_key, metadata in self._emulator_metadata.items() if 'params.theta_star' in metadata['outputs']), None)
+            if theta_star_key is None:
+                raise ValueError(f"emulators {list(bands)} declare a 'theta_star_range', but no emulator gives params.theta_star")
+            if theta_star_key not in self._loaded_emulators:
+                self._loaded_emulators[theta_star_key] = self._load_emulator(theta_star_key)
+            bands[theta_star_key] = self._emulator_metadata[theta_star_key].get('theta_star_range')
+            if any(band != next(iter(bands.values())) for band in bands.values()):
+                raise ValueError(f"emulators must declare the same 'theta_star_range' in their emulator_description, got {bands}")
+            self._theta_star_band = (theta_star_key, tuple(bands[theta_star_key]))
         # The ranges the out-of-range guard enforces: intersected over the emulators actually
         # loaded, keyed by parameter name.  `replace=False` keeps `H0` alongside `h`, since the
         # guard is asked for whichever name the caller uses.
@@ -2344,6 +2362,13 @@ class ACECosmology(PrimordialCosmology):
                     if 'z' in spec:
                         result = jnp.full(jnp.shape(spec['z']), result)  # z-independent (e.g. rs_drag), as for the packaged ACE
             self._results[spec_key] = result
+        if self._theta_star_band is not None:
+            # IDE MOD (theta_* band): theta_* outside the band the training drew it in, in units of the band width, as an input outside its range
+            theta_star_key, (low, high) = self._theta_star_band
+            metadata = self._emulator_metadata[theta_star_key]
+            theta_star = self._loaded_emulators[theta_star_key].run_emulator(jnp.array([get_param(name) for name in metadata['inputs']]))
+            theta_star = theta_star[metadata['outputs'].index('params.theta_star')]
+            range_violations['theta_star'] = (jnp.maximum(low - theta_star, 0.) + jnp.maximum(theta_star - high, 0.)) / (high - low)
         # Out-of-range guard: every result was computed from clipped (finite) inputs; the distance
         # outside the training domain -- box ranges in units of their width, plus the excess over
         # any declared linear cut -- is the `ace_range` Constraint, a hard or soft wall in the Posterior.

@@ -39,7 +39,7 @@ _DATASETS = {
 class CMBAcousticPriorsLikelihood(GaussianLikelihood):
     r"""
     Gaussian CMB acoustic prior on :math:`(\theta_\star, \omega_b, \omega_{bc})`, with :math:`\omega_{bc} = \omega_b + \omega_{cdm}`.
-    With an IDE coupling, :math:`\omega_{cdm}` is the dark matter at recombination scaled as :math:`a^{-3}` (``omega_cdm_early``).
+    IDE MOD: with an IDE coupling, :math:`\omega_{cdm}` is the dark matter at recombination scaled as :math:`a^{-3}` (``omega_cdm_early``).
 
     The priors are measured from the CMB without assuming a late-time cosmology. Means and covariances are from
     ``data/<name>.txt`` of https://github.com/JiangJQ2000/CMBAcousticPrior (commit c189ced). The measured
@@ -73,9 +73,10 @@ class CMBAcousticPriorsLikelihood(GaussianLikelihood):
         self.precision = jnp.linalg.inv(jnp.asarray(covariance))
 
     def __post_init__(self, *args, **kwargs):
+        # IDE MOD (option B): omega_bc from the early dark matter, which is omega_cdm without a coupling
         self.cosmo.add_requirements({'thermodynamics.theta_star_noreion': None, 'params.omega_b': None, 'params.omega_cdm_early': None})
 
     def __call__(self):
         omega_b = self.cosmo['omega_b']
-        self.flattheory = jnp.array([self.cosmo.get_thermodynamics().theta_star_noreion, omega_b, omega_b + self.cosmo['omega_cdm_early']])
+        self.flattheory = jnp.array([self.cosmo.get_thermodynamics().theta_star_noreion, omega_b, omega_b + self.cosmo['omega_cdm_early']])  # IDE MOD (option B)
         return super().__call__()

@@ -1108,6 +1108,12 @@ class CosmoprimoCosmology(PrimordialCosmology):
                 result = cosmo.get_thermodynamics().theta_star_noreion
             elif method_key == 'background.age':
                 result = cosmo.get_background().age
+            elif method_key == 'params.omega_cdm_early' and cosmo.engine.name == 'isitide':
+                # IDE MOD: dark matter at z = 1100 scaled as a^-3 (as ide_early_cdm); without a coupling it is omega_cdm
+                background = cosmo.get_background()
+                result = jnp.asarray(background.Omega_cdm(1100.) * background.efunc(1100.)**2 / 1101.**3 * cosmo['h']**2)
+            elif method_key == 'params.omega_cdm_early':
+                result = jnp.asarray(cosmo['omega_cdm'])
             elif method_key.startswith('params.'):
                 # Raw parameter/derived-quantity value, exposed as a tree_flatten leaf so
                 # external (pure_callback) consumers see the live, per-call value instead
@@ -1444,8 +1450,10 @@ def _find_custom_metadata(leaf_dir):
                 z_range=z_range, linear_constraints=linear_constraints, early_cdm=description.get('early_cdm'))
 
 
-# Requirement keys a leaf serves under another name: rs_drag does not depend on of= (the derived rs_drag asks it of delta_cb).
-_OUTPUT_ALIASES = {'thermodynamics.rs_drag.delta_cb.delta_cb': 'thermodynamics.rs_drag'}
+# Requirement keys a leaf serves under another name: rs_drag does not depend on of= (the derived rs_drag asks it of delta_cb);
+# IDE MOD: a 'params.theta_star' leaf (CAMB's thetastar) serves theta_star_noreion, which matches it.
+_OUTPUT_ALIASES = {'thermodynamics.rs_drag.delta_cb.delta_cb': 'thermodynamics.rs_drag',
+                   'thermodynamics.theta_star_noreion': 'params.theta_star'}
 
 
 def _served_output(method_key, outputs):

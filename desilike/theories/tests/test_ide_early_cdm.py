@@ -94,7 +94,8 @@ def test_vmap():
 def test_omega_cdm_today():
     """Brent inverse: today's omega_cdm gives back the early one; no root when the early value cannot be reached."""
     from desilike.theories.ide_early_cdm import omega_cdm_early, omega_cdm_today
-    for model, beta, kwargs in [('IDEModel1', -0.8, {}), ('IDEModel2', 0.05, dict(w0=-0.8, wa=-0.6)), ('IDEModel4thaw', 0.2, dict(w0=-0.5, wp=1., wb=0.5))]:
+    assert not np.isfinite(omega_cdm_early(0., 0.0224, 0.70, 0.5, dark_energy_model='IDEModel3'))  # H^2 < 0 on the way back: bracket must start above 0
+    for model, beta, kwargs in [('IDEModel1', -0.8, {}), ('IDEModel2', 0.05, dict(w0=-0.8, wa=-0.6)), ('IDEModel4thaw', 0.2, dict(w0=-0.5, wp=1., wb=0.5)), ('IDEModel3', 0.5, {})]:
         kwargs = kwargs | dict(dark_energy_model=model)
         omega_cdm = omega_cdm_today(0.12, 0.0224, 0.70, beta, **kwargs)
         assert np.isclose(omega_cdm_early(omega_cdm, 0.0224, 0.70, beta, **kwargs), 0.12, rtol=1e-11, atol=0.)

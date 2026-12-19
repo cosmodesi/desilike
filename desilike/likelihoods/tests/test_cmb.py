@@ -121,6 +121,24 @@ def test_cmb_acoustic_priors(engine):
     assert np.isclose(float(logpdf), float(jit_logpdf))
 
 
+def test_cmb_acoustic_priors_ide():
+    """With an IDE coupling, omega_bc takes the dark matter at recombination scaled as a^-3 (isitide's), not today's."""
+    pytest.importorskip('isitide')
+    import cosmoprimo
+    from desilike.theories.ide_early_cdm import omega_cdm_early
+
+    settings = dict(dark_energy_model='IDEModel1', beta=-0.3)
+    like = CMBAcousticPriorsLikelihood(dataset='SPA', cosmo=CosmoprimoCosmology(engine='isitide', fiducial=('DESI', settings)))
+    pipe = build(like)
+    pipe({param.name: param._value for param in get_params(like)})
+
+    fiducial = cosmoprimo.fiducial.DESI(engine='isitide', **settings)
+    expected = omega_cdm_early(fiducial['omega_cdm'], fiducial['omega_b'], fiducial['h'], -0.3, m_ncdm=float(np.sum(fiducial['m_ncdm'])),
+                               N_eff=fiducial['N_eff'], T_cmb=fiducial['T_cmb'], num_massive_neutrinos=fiducial['N_ncdm'], dark_energy_model='IDEModel1')
+    assert expected > 1.1 * fiducial['omega_cdm']
+    assert np.isclose(float(like.flattheory[2] - like.flattheory[1]), float(expected), rtol=1e-5)
+
+
 def test_cmb_acoustic_priors_datasets():
     """Every dataset has a symmetric positive-definite covariance, and an unknown dataset is refused."""
     from desilike.likelihoods.cmb.acoustic_priors import _DATASETS

@@ -926,6 +926,23 @@ class TestACECosmologyCustomLeaves:
             assert np.isclose(float(cosmo.training_range.value), violation, rtol=1e-10, atol=1e-14)
         assert violation > 0.
 
+    def test_cmb_acoustic_priors(self, jaxace, ide_emulator_dir):
+        """Option B: the CMB acoustic priors read theta_* from a 'params.theta_star' leaf, and omega_bc = omega_b + omega_cdm_early."""
+        from desilike.base import build, get_params
+        from desilike.likelihoods.cmb import CMBAcousticPriorsLikelihood
+        from desilike.theories.ide_early_cdm import omega_cdm_early
+
+        _write_leaf(ide_emulator_dir / 'early' / 'thetastar', ['H0', 'omega_b', 'omega_cdm_early', 'beta'], ['params.theta_star'], 1,
+                    'import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n    return jnp.array([0.01 + 0.001 * input_params[3]])\n',
+                    early_cdm=self._EARLY_CDM)
+        like = CMBAcousticPriorsLikelihood(cosmo=self._cosmology(ide_emulator_dir, engine='early', beta=0.1))
+        pipe = build(like)
+        pipe({param.name: param._value for param in get_params(like)})
+        values = {param.name: float(param._value) for param in get_params(like.cosmo)}
+        early = float(omega_cdm_early(values['omega_cdm'], values['omega_b'], values['h'], 0.1, w0=values['w0_fld'], wa=values['wa_fld'], **self._EARLY_CDM))
+        assert abs(early / values['omega_cdm'] - 1.) > 0.01
+        np.testing.assert_allclose(np.asarray(like.flattheory), [0.0101, values['omega_b'], values['omega_b'] + early], rtol=1e-12)
+
     def test_omega_cdm_early_metadata(self, jaxace, ide_emulator_dir):
         """Option B: networks taking omega_cdm_early must all declare the same 'early_cdm' settings."""
         inputs = ['H0', 'omega_b', 'omega_cdm_early', 'beta']

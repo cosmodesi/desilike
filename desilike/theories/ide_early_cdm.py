@@ -115,7 +115,14 @@ def omega_cdm_today(target, omega_b, h, beta, xtol=1e-12, **kwargs):
     omega_r, omega_nu, _ = radiation_and_neutrinos(kwargs.get('m_ncdm', 0.06), **{name: kwargs[name] for name in ('T_cmb', 'N_eff', 'num_massive_neutrinos') if name in kwargs})
     upper = h**2 - omega_b - float(omega_nu) - float(omega_r)
     excess = lambda omega_cdm: float(omega_cdm_early(omega_cdm, omega_b, h, beta, **kwargs)) - target
-    low, high = excess(0.), excess(upper)
+    lower = 0.
+    if not np.isfinite(excess(lower)):  # H^2 < 0 on the way back (e.g. Model 3, beta > 0): start at the smallest omch2 with a finite result
+        bad, good = 0., upper
+        for _ in range(50):
+            middle = (bad + good) / 2.
+            bad, good = (bad, middle) if np.isfinite(excess(middle)) else (middle, good)
+        lower = good
+    low, high = excess(lower), excess(upper)
     if not low < 0. < high:
-        raise ValueError(f'no positive omch2 for omch2_early = {target:.6g}: omch2 in (0, {upper:.6g}) gives omch2_early in ({low + target:.6g}, {high + target:.6g})')
-    return brentq(excess, 0., upper, xtol=xtol)
+        raise ValueError(f'no positive omch2 for omch2_early = {target:.6g}: omch2 in ({lower:.6g}, {upper:.6g}) gives omch2_early in ({low + target:.6g}, {high + target:.6g})')
+    return brentq(excess, lower, upper, xtol=xtol)

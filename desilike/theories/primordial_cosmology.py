@@ -607,7 +607,7 @@ _LENS_POTENTIAL_CL_EXTRA_PARAMS = {
 # have room to work with; CLASS's 'delta_l_max' above already provides that margin relative
 # to whatever ellmax_cl already is, so it needs no equivalent floor here.
 _LENS_POTENTIAL_CL_MIN_ELLMAX_CL = {'camb': 4000}
-# IDE MOD (B-030): CAMB forks take CAMB's settings (cosmoprimo maps lens_output_margin to CAMB 1's lens_margin)
+# IDE MOD: CAMB forks take CAMB's settings (cosmoprimo maps lens_output_margin to CAMB 1's lens_margin)
 _LENSING_ENGINE_ALIASES = {'isitide': 'camb'}
 
 
@@ -1387,12 +1387,9 @@ def _find_capse_metadata(emulator_dir):
         else:
             linear_constraints.append((parsed[0], parsed[1], (1.,) * len(parsed[0])))
     outputs = ['harmonic.lensed_cl'] + (['harmonic.lens_potential_cl'] if 'PP' in spectra else [])
-    # IDE MOD (option B): the omega_cdm_early settings (see _find_custom_metadata), the same for every spectrum
-    early_cdm = [json.loads((emulator_dir / name / 'nn_setup.json').read_text()).get('emulator_description', {}).get('early_cdm') for name in spectra]
-    if any(value != early_cdm[0] for value in early_cdm):
-        raise ValueError(f"Capse-style emulator {emulator_dir}: the spectra {spectra} declare different 'early_cdm' {early_cdm}")
     return dict(kind='jaxcapse', inputs=list(inputs), outputs=outputs, ranges=ranges,
-                ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints, early_cdm=early_cdm[0],
+                ellmax=int(ellmax), spectra=spectra, linear_constraints=linear_constraints,
+                early_cdm=description.get('early_cdm'),  # IDE MOD (option B): the omega_cdm_early settings (see _find_custom_metadata)
                 theta_star_range=description.get('theta_star_range'))  # IDE MOD (theta_* band)
 
 
@@ -1418,16 +1415,11 @@ _TABLE_DERIVED = {'background.Omega_b': 'background.efunc'}
 
 
 def _find_custom_metadata(leaf_dir):
-    """Introspect a desilike-style custom emulator directory (one network), from nn_setup.json's emulator_description:
-    'input' (desilike parameter names, 'z' included where it is an input) and 'output' (requirement keys, in desilike
-    units); 'network_input', the parameters behind the rows of inminmax.npy when a preprocessing drops some inputs
-    (default 'input'), which give the training ranges; and 'growth', whether a pk postprocessing takes the growth factor
-    (default True; False spares the w0wa growth ODE); 'linear_constraints', cuts of the training domain as
-    [{'coefficients': {name: c}, 'bound': b}] (sum of c * name < b); 'early_cdm', when 'omega_cdm_early' is an input, the keyword
-    arguments of :func:`~desilike.theories.ide_early_cdm.omega_cdm_early` the training held fixed (w0, wa and m_ncdm, if absent, are
-    the parameters w0_fld, wa_fld and m_ncdm); IDE MOD: 'theta_star_range', the band [low, high] of theta_* (radians) in which the training
-    drew its samples instead of H0, whose excess the ace_range constraint adds. The leaf is 'pk' (jaxmapse), 'table' (z.npy present: one
-    evaluation gives every output on that z grid, flattened row by row) or 'scalar' (one value per output, at each z if 'z' is an input)."""
+    """Introspect a desilike-style custom emulator directory (one network) from nn_setup.json's emulator_description: 'input', 'output'
+    (requirement keys), 'network_input' (the rows of inminmax.npy, default 'input'), 'growth' (default True), 'linear_constraints'
+    ([{'coefficients': {name: c}, 'bound': b}], sum of c * name < b), 'early_cdm' (the fixed keyword arguments of the omega_cdm_early input)
+    and 'theta_star_range'. The leaf is 'pk', 'table' (z.npy present: every output on that z grid) or 'scalar'."""
+    # IDE MOD: 'early_cdm' (option B) and 'theta_star_range', the theta_* band (radians) the training drew its samples in
     import json
     with open(leaf_dir / 'nn_setup.json') as file:
         description = json.load(file).get('emulator_description', {})
@@ -1480,8 +1472,7 @@ def _table_value(method_key, outputs, z_grid, rows, z, get_param):
     import interpax
     z = np.asarray(z, dtype='f8')
     x_grid, x = np.log1p(z_grid), np.log1p(z)
-    if np.any(x < x_grid[0] - 1e-10) or np.any(x > x_grid[-1] + 1e-10):
-        raise ValueError(f'{method_key} requested at z in [{z.min()}, {z.max()}], beyond the emulator grid [{z_grid[0]}, {z_grid[-1]}]')
+    _check_leaf_z(method_key, z, (z_grid[0], z_grid[-1]))
     row = rows[outputs.index(_TABLE_DERIVED.get(method_key, method_key))]
     value = jnp.reshape(interpax.interp1d(np.clip(np.ravel(x), x_grid[0], x_grid[-1]), x_grid, row, method='cubic'), z.shape)
     if method_key == 'background.Omega_b':
@@ -1865,7 +1856,7 @@ class ACECosmology(PrimordialCosmology):
                         self._emulator_metadata[str(leaf_dir)] = _find_custom_metadata(leaf_dir)
             elif engine_name in _PACKAGED_EMULATORS:
                 self._emulator_metadata[engine_name] = dict(_PACKAGED_EMULATORS[engine_name])
-            else:  # IDE MOD (B-049): a missing directory or a typo used to fall back silently on cosmoprimo / jaxace
+            else:  # IDE MOD: a missing directory or a typo used to fall back silently on cosmoprimo / jaxace
                 raise ValueError(f'{section} engine {engine_name!r} is neither a directory under {base_emulator_dir} nor a packaged emulator')
         # Packaged jaxace (ACE) emulator, if any: beyond its own matched requirements, it also
         # provides f_z for fourier.pk of='theta_cb' (see _load_emulators_for_new_requirements).
@@ -2012,7 +2003,8 @@ class ACECosmology(PrimordialCosmology):
                     name = method_key[len('params.'):]
                     model_params = self._model_params()
                     if model_params and (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
-                                         or (method_key.startswith('params.') and name not in self.params and name not in ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early'))):
+                                         or (method_key.startswith('params.') and name not in self.params
+                                             and name not in ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early'))):
                         # these quantities are fixed by the inputs whatever the model; anything else comes out of cosmoprimo / jaxace
                         warnings.warn(f'{method_key} is not served by any emulator: it falls back on cosmoprimo / jaxace, '
                                       f'which ignore the varied parameter(s) {model_params}')
@@ -2042,20 +2034,13 @@ class ACECosmology(PrimordialCosmology):
                                      "(engine['background'], e.g. 'ACE_mnuw0wacdm_ln10As_basis') providing f_z")
                 if self._ace_emulator_key is not None and self._ace_emulator_key not in self._loaded_emulators:
                     self._loaded_emulators[self._ace_emulator_key] = self._load_emulator(self._ace_emulator_key)
-        # IDE MOD (theta_* band): the band the training drew theta_* in, the same in every network declaring it; the theta_* network then always runs (see __call__)
-        bands = {emulator_key: self._emulator_metadata[emulator_key]['theta_star_range'] for emulator_key in self._loaded_emulators
-                 if self._emulator_metadata[emulator_key].get('theta_star_range') is not None}
+        # IDE MOD (theta_* band): when the training drew theta_* in a band, the theta_* network always runs (see __call__)
         self._theta_star_band = None
-        if bands:
-            theta_star_key = next((emulator_key for emulator_key, metadata in self._emulator_metadata.items() if 'params.theta_star' in metadata['outputs']), None)
-            if theta_star_key is None:
-                raise ValueError(f"emulators {list(bands)} declare a 'theta_star_range', but no emulator gives params.theta_star")
+        if any(self._emulator_metadata[emulator_key].get('theta_star_range') for emulator_key in self._loaded_emulators):
+            theta_star_key = next(emulator_key for emulator_key, metadata in self._emulator_metadata.items() if 'params.theta_star' in metadata['outputs'])
             if theta_star_key not in self._loaded_emulators:
                 self._loaded_emulators[theta_star_key] = self._load_emulator(theta_star_key)
-            bands[theta_star_key] = self._emulator_metadata[theta_star_key].get('theta_star_range')
-            if any(band != next(iter(bands.values())) for band in bands.values()):
-                raise ValueError(f"emulators must declare the same 'theta_star_range' in their emulator_description, got {bands}")
-            self._theta_star_band = (theta_star_key, tuple(bands[theta_star_key]))
+            self._theta_star_band = (theta_star_key, tuple(self._emulator_metadata[theta_star_key]['theta_star_range']))
         # The ranges the out-of-range guard enforces: intersected over the emulators actually
         # loaded, keyed by parameter name.  `replace=False` keeps `H0` alongside `h`, since the
         # guard is asked for whichever name the caller uses.
@@ -2117,21 +2102,18 @@ class ACECosmology(PrimordialCosmology):
                     return omega_m / clipped_values['h'] ** 2
                 raise KeyError(f'cannot resolve parameter {name!r}')
 
-        if self._early_cdm is not None:
-            # IDE MOD (option B): the networks' CDM input, the early dark matter, from the parameters and the settings the training held fixed
+        early = None
+        if self._early_cdm is not None:  # IDE MOD (option B): the networks' CDM input, from the parameters and the settings the training held fixed
             from .ide_early_cdm import omega_cdm_early
-            converted_get_param, early_cdm = get_param, []
+            kwargs = {kwarg: get_param(name) for kwarg, name in [('w0', 'w0_fld'), ('wa', 'wa_fld'), ('m_ncdm', 'm_ncdm'), ('wp', 'wp')]
+                      if kwarg not in self._early_cdm and (kwarg != 'wp' or 'wp' in self._param_values)}  # IDE MOD: thawing w_p, when sampled
+            early = omega_cdm_early(*map(get_param, ('omega_cdm', 'omega_b', 'h', 'beta')), **kwargs, **self._early_cdm)
+        converted_get_param = get_param
 
-            def get_param(name):
-                if name != 'omega_cdm_early':
-                    return converted_get_param(name)
-                if not early_cdm:
-                    kwargs = dict(self._early_cdm)
-                    for kwarg, param_name in [('w0', 'w0_fld'), ('wa', 'wa_fld'), ('m_ncdm', 'm_ncdm')]:
-                        if kwarg not in kwargs:
-                            kwargs[kwarg] = converted_get_param(param_name)
-                    early_cdm.append(omega_cdm_early(*(converted_get_param(param_name) for param_name in ('omega_cdm', 'omega_b', 'h', 'beta')), **kwargs))
-                return early_cdm[0]
+        def get_param(name):
+            if name == 'omega_cdm_early':  # IDE MOD (option B): omega_cdm without a coupling
+                return converted_get_param('omega_cdm') if early is None else early
+            return converted_get_param(name)
 
         if clip_ranges:
             unclipped_get_param = get_param
@@ -2331,8 +2313,6 @@ class ACECosmology(PrimordialCosmology):
                 growth = jaxace_cosmo.D_z(z) if self._emulator_metadata[emulator_key]['growth'] else None
                 pk = emulator.get_Pk(emulator_params, z, growth)
                 if method_key.startswith(('fourier.sigma8_z', 'fourier.sigma_rz')):
-                    if spec['static']['of'][0].startswith('theta'):
-                        raise NotImplementedError(f'{method_key} is not served by a custom pk emulator, which gives delta only')
                     # As for the packaged pk, the top-hat integral of the emulated pk (custom leaves: k in h/Mpc, pk in (Mpc/h)^3).
                     result = _sigma_tophat(emulator.k_grid, pk, 8. if method_key.startswith('fourier.sigma8_z') else jnp.asarray(spec['r']))
                 else:
@@ -2920,9 +2900,9 @@ class _RoutedSectionEmulator(_SectionEmulator):
         k = 1e-3 h/Mpc for ``wa_fld`` moved by 0.5 -- below 1.4e-4 from k = 3e-3 up -- which
         an analysis reaching such scales may not want to leave uninterpolated.
         """
-        from .galaxy_clustering.template import _IDE_ENGINES, _cosmo_engine_name
+        from .galaxy_clustering.template import _cosmo_engine_name, _resolve_growth_mode
         # IDE MOD: an IDE cosmology, told as the template's growth mode tells it (engine, or a coupling beta)
-        is_ide = _cosmo_engine_name(calculator) in _IDE_ENGINES or any(param.basename == 'beta' for param in getattr(calculator, 'params', ()))
+        is_ide = _resolve_growth_mode('auto', _cosmo_engine_name(calculator), cosmo=calculator) == 'background'
         if exact is not None:
             self.exact = tuple(exact)
         elif is_ide:

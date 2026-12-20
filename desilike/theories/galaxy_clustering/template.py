@@ -696,7 +696,7 @@ def _resolve_growth_mode(growth_setting, engine, cosmo=None):
     """Resolve template growth prescription from user *growth_setting* and *engine*."""
     growth_setting = str(growth_setting)
     if growth_setting == 'auto':
-        # IDE MOD (B-008): a cosmology with the coupling beta is IDE whatever its engine (e.g. ACE emulators, an emulator path)
+        # IDE MOD: a cosmology with the coupling beta is IDE whatever its engine (e.g. ACE emulators, an emulator path)
         is_ide = engine in _IDE_ENGINES or any(param.basename == 'beta' for param in getattr(cosmo, 'params', ()))
         return 'background' if is_ide else 'ptt_pk'
     if growth_setting not in ('ptt_pk', 'background'):

@@ -4715,7 +4715,7 @@ class FKPTJAXIDEPTSpectrum2Poles(FKPTJAXPTSpectrum2Poles):
         self._ide_z = 1. / np.exp(self._ide_N) - 1.
         requirements = {f'background.{name}': [{'z': self._ide_z}] for name in self._IDE_BACKGROUND}
         requirements['params.beta'] = None
-        requirements['params.Omega_m'] = None  # IDE MOD (B-040): the loop tables read it
+        requirements['params.Omega_m'] = None  # IDE MOD: the loop tables read it
         cosmo.add_requirements(requirements)
 
     def __call__(self):
@@ -4933,7 +4933,7 @@ class IDEKernelCoefficients(Calculator):
         requirements['params.beta'] = None
         requirements['params.Omega_m'] = None
         self.cosmo.add_requirements(requirements)
-        self._is_external = False  # IDE MOD (B-048): ide_background is JAX, so gradients are autodiff
+        self._is_external = False  # IDE MOD: ide_background is JAX, so gradients are autodiff
 
     def __call__(self):
         from fkptjax.ide import ide_kernel_coeffs

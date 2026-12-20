@@ -1,14 +1,5 @@
-"""Early dark matter of the isitide coupled dark-energy models: omega_cdm_early = rho_c(a_e) a_e^3 h^2 / rho_crit,0 at z_e = 1100.
-
-The CDM input of the isitide emulators: their training box is drawn in it (desi-emulators-pipeline, camb/data_generation_isitide.jl,
-which finds today's omega_cdm with :func:`omega_cdm_today`), and :class:`~desilike.theories.primordial_cosmology.ACECosmology`
-computes it from the sampled parameters with :func:`omega_cdm_early`. Generation loads this file by its path, without the desilike
-package (whose import starts MPI), so it must import nothing from desilike.
-
-The background equations are integrated backwards from a = 1, as isitide's Solve_CF does, in N = ln a:
-d(rho_c a^3)/dN = (Q/H) a^3 and d(rho_de a^3)/dN = -3 w(a) rho_de a^3 - (Q/H) a^3, from today's omega_cdm and
-omega_de = h^2 - omega_b - omega_nu - omega_r - omega_cdm, with isitide's constants, radiation and massive neutrinos.
-"""
+"""Early dark matter omega_cdm_early = rho_c(a_e) a_e^3 h^2 / rho_crit,0 of isitide's coupled dark-energy models, integrated back from a = 1
+as isitide does; it imports nothing from desilike, so that it can be loaded by its path."""
 
 import functools
 
@@ -63,8 +54,6 @@ def omega_cdm_early(omega_cdm, omega_b, h, beta, w0=-1., wa=0., wp=None, wb=None
     """rho_c a^3 h^2 / rho_crit,0 at z_e (omega units) of isitide's *dark_energy_model* ('IDEModel1' to 'IDEModel6', 'IDEModel1thaw' to
     'IDEModel4thaw'), from today's omega_cdm, omega_b, h, the coupling beta and w(a): w0 + wa (1 - a), or isitide's thawing w(a)
     of w0, wp, wb for the 'thaw' models. Fixed-step RK4 (_N_STEPS steps in ln a): jit, grad and vmap safe."""
-    if dark_energy_model not in _MODELS:
-        raise ValueError(f'dark_energy_model must be one of {list(_MODELS)}, got {dark_energy_model!r}')
     model, thaw = _MODELS[dark_energy_model]
     if thaw and (wp is None or wb is None):
         raise ValueError(f'{dark_energy_model} needs wp and wb')
@@ -124,5 +113,6 @@ def omega_cdm_today(target, omega_b, h, beta, xtol=1e-12, **kwargs):
         lower = good
     low, high = excess(lower), excess(upper)
     if not low < 0. < high:
-        raise ValueError(f'no positive omch2 for omch2_early = {target:.6g}: omch2 in ({lower:.6g}, {upper:.6g}) gives omch2_early in ({low + target:.6g}, {high + target:.6g})')
+        raise ValueError(f'no positive omch2 for omch2_early = {target:.6g}: '
+                         f'omch2 in ({lower:.6g}, {upper:.6g}) gives omch2_early in ({low + target:.6g}, {high + target:.6g})')
     return brentq(excess, lower, upper, xtol=xtol)

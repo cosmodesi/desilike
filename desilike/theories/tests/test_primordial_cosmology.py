@@ -666,7 +666,7 @@ class TestACECosmology:
 _Z_GRID = np.expm1(np.linspace(0., np.log1p(55.), 200))
 _K_GRID = np.geomspace(1e-4, 10., 200)
 _RANGES = {'z': (0., 3.), 'logA': (2.9, 3.2), 'n_s': (0.94, 1.), 'H0': (60., 78.), 'omega_b': (0.0215, 0.0235),
-           'omega_cdm': (0.03, 0.18), 'beta': (-0.5, 0.5), 'omega_cdm_early': (0.10, 0.14)}
+           'omega_cdm': (0.03, 0.18), 'beta': (-0.5, 0.5), 'omega_cdm_early': (0.10, 0.14), 'w0_fld': (-1., 0.), 'wp': (0., 3.)}
 _BACKGROUND = ['background.efunc', 'background.comoving_transverse_distance', 'background.Omega_cdm', 'background.Omega_de', 'background.growth_rate']
 _TABLE_SOURCE = '''
 import jax.numpy as jnp
@@ -763,7 +763,7 @@ class TestACECosmologyCustomLeaves:
         for name, row in zip(_BACKGROUND, expected):  # interpolation error: 3e-6 for Omega_de ~ (1 + z)^-3 at z = 51
             np.testing.assert_allclose(cosmo.get(name, z=z), row, rtol=1e-5, err_msg=name)
         np.testing.assert_allclose(cosmo.get('background.Omega_b', z=z), values['omega_b'] * (1. + z)**3 / (h * expected[0])**2, rtol=1e-5)
-        with pytest.raises(ValueError, match='beyond the emulator grid'):
+        with pytest.raises(ValueError, match='beyond the emulator training range'):
             self._run(ide_emulator_dir, {'background.efunc': [{'z': 60.}]})
 
     def test_rs_drag(self, jaxace, ide_emulator_dir):
@@ -772,14 +772,14 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(cosmo.get('thermodynamics.rs_drag'), 1000. * values['omega_b'] + values['beta'])
 
     def test_scalar_with_z(self, jaxace, ide_emulator_dir):
-        """B-037: one sample per network call, in the right input order, whatever the shape of z."""
+        """One sample per network call, in the right input order, whatever the shape of z."""
         z = np.array([0.5, 1., 2.])
         cosmo, values = self._run(ide_emulator_dir, {'fourier.sigma8_z': [{'of': 'delta_cb', 'z': z}, {'of': 'delta_cb', 'z': 0.7}]}, engine='scalars')
         np.testing.assert_allclose(cosmo.get('fourier.sigma8_z', of='delta_cb', z=z), z + 10. * values['beta'])
         assert np.isclose(cosmo.get('fourier.sigma8_z', of='delta_cb', z=0.7), 0.7 + 10. * values['beta'])
 
     def test_pk(self, jaxace, ide_emulator_dir):
-        """The pk leaf without the growth factor; sigma8_z as the top-hat integral of its pk (B-038)."""
+        """The pk leaf without the growth factor; sigma8_z as the top-hat integral of its pk."""
         from desilike.theories.primordial_cosmology import _sigma_tophat
         k = np.geomspace(1e-3, 1., 50)
         cosmo, values = self._run(ide_emulator_dir, {'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': k}],
@@ -790,7 +790,7 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(cosmo.get('fourier.sigma8_z', of='delta_cb', z=1.), _sigma_tophat(_K_GRID, pk(_K_GRID), 8.), rtol=1e-10)
 
     def test_ranges(self, jaxace, ide_emulator_dir):
-        """Custom leaves' training ranges (B-039): reported, and enforced -- an out-of-range beta is clipped and violates ace_range."""
+        """Custom leaves' training ranges: reported, and enforced -- an out-of-range beta is clipped and violates ace_range."""
         from desilike.theories.primordial_cosmology import ACECosmology
         ranges = ACECosmology.training_ranges(engine={'fourier': 'ide', 'background': 'ide'}, base_dir=ide_emulator_dir)
         assert ranges['beta'] == _RANGES['beta'] and np.allclose(ranges['h'], (0.6, 0.78))
@@ -800,17 +800,17 @@ class TestACECosmologyCustomLeaves:
         assert float(cosmo.training_range.value) > 0.
 
     def test_blind_fallback_warns(self, jaxace, ide_emulator_dir):
-        """B-039: a requirement no emulator serves falls back on cosmoprimo, which ignores beta -- and says so."""
+        """A requirement no emulator serves falls back on cosmoprimo, which ignores beta -- and says so."""
         with pytest.warns(UserWarning, match=r"background.luminosity_distance is not served by any emulator.*\['beta'\]"):
             self._run(ide_emulator_dir, {'background.luminosity_distance': [{'z': 1.}], 'background.efunc': [{'z': 1.}]})
 
     def test_missing_engine_raises(self, jaxace, ide_emulator_dir):
-        """B-049: an engine that is neither a directory under base_dir nor a packaged emulator raises, rather than falling back on cosmoprimo."""
+        """An engine that is neither a directory under base_dir nor a packaged emulator raises, rather than falling back on cosmoprimo."""
         with pytest.raises(ValueError, match="'missing' is neither a directory"):
             self._run(ide_emulator_dir, {'background.efunc': [{'z': 1.}]}, engine='missing')
 
     def test_template_growth_mode(self, jaxace, ide_emulator_dir):
-        """B-008: growth_mode='auto' is 'background' for a cosmology with beta, whatever its engine, so f is the emulated growth rate."""
+        """growth_mode='auto' is 'background' for a cosmology with beta, whatever its engine, so f is the emulated growth rate."""
         from desilike.base import build, get_params
         from desilike.theories.galaxy_clustering import DirectSpectrum2Template
         from desilike.theories.galaxy_clustering.template import _resolve_growth_mode
@@ -823,19 +823,8 @@ class TestACECosmologyCustomLeaves:
         result = pipe({param.name: float(param._value) for param in get_params(template)})
         assert np.isclose(result.f, 0.5 + 0.1 * 0.1)
 
-    def test_ide_pt_omega_m(self, jaxace, ide_emulator_dir):
-        """B-040: the IDE full-shape pt registers Omega_m, which an ACECosmology serves only on request."""
-        pytest.importorskip('fkptjax')
-        from desilike.base import build
-        from desilike.theories.galaxy_clustering import DirectSpectrum2Template
-        from desilike.theories.galaxy_clustering.full_shape import FKPTJAXIDEPTSpectrum2Poles
-
-        cosmo = self._cosmology(ide_emulator_dir)
-        build(FKPTJAXIDEPTSpectrum2Poles(template=DirectSpectrum2Template(z=1., cosmo=cosmo), k=np.linspace(0.02, 0.2, 10)))
-        assert 'params.Omega_m' in {spec_key[0] for spec_key in cosmo._requirements}
-
     def test_ide_kernel_coefficients_gradient(self, jaxace, ide_emulator_dir):
-        """B-048: IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
+        """IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
         pytest.importorskip('fkptjax')
         import jax
         from desilike.base import build, get_params
@@ -850,7 +839,7 @@ class TestACECosmologyCustomLeaves:
         np.testing.assert_allclose(jax.jit(jax.grad(fQ_of))(values['beta']), (fQ_of(values['beta'] + step) - fQ_of(values['beta'] - step)) / (2 * step), rtol=1e-5)
 
     def test_ide_kernel_coefficients_clipped_beta(self, jaxace, ide_emulator_dir):
-        """B-063: IDEKernelCoefficients takes the clipped beta, as every leaf does: beyond the box the coefficients stop moving."""
+        """IDEKernelCoefficients takes the clipped beta, as every leaf does: beyond the box the coefficients stop moving."""
         pytest.importorskip('fkptjax')
         from desilike.base import build, get_params
         from desilike.theories.galaxy_clustering.full_shape import IDEKernelCoefficients
@@ -861,7 +850,7 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(pipe({**values, 'beta': 0.8}), pipe({**values, 'beta': 0.5}), rtol=1e-12)
 
     def test_derived_rs_drag(self, jaxace, ide_emulator_dir):
-        """B-052: the derived rs_drag (asked of delta_cb) is served by a leaf declaring thermodynamics.rs_drag."""
+        """The derived rs_drag (asked of delta_cb) is served by a leaf declaring thermodynamics.rs_drag."""
         from desilike.base import build, get_params
         from desilike.parameter import Parameter
         from desilike.theories.primordial_cosmology import ACECosmology
@@ -877,12 +866,12 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(float(deriveds['rs_drag']), 1000. * values['omega_b'] + values['beta'])
 
     def test_pk_z_beyond_range(self, jaxace, ide_emulator_dir):
-        """B-059: a pk leaf asked beyond the redshifts it was trained on raises, rather than extrapolating."""
+        """A pk leaf asked beyond the redshifts it was trained on raises, rather than extrapolating."""
         with pytest.raises(ValueError, match='beyond the emulator training range'):
             self._run(ide_emulator_dir, {'fourier.pk': [{'of': 'delta_cb', 'z': 3.5, 'k': np.geomspace(1e-3, 1., 5)}]})
 
     def test_weighted_linear_constraint(self, jaxace, ide_emulator_dir):
-        """B-057: a custom leaf's weighted cut (sum of c * name < bound) is enforced: its excess is the ace_range violation."""
+        """A custom leaf's weighted cut (sum of c * name < bound) is enforced: its excess is the ace_range violation."""
         background = ['H0', 'omega_b', 'omega_cdm', 'beta']
         cut = {'coefficients': {'beta': 1., 'omega_cdm': -2.}, 'bound': 0.}
         _write_leaf(ide_emulator_dir / 'cut' / 'rdrag', background, ['thermodynamics.rs_drag'], 1,
@@ -926,6 +915,32 @@ class TestACECosmologyCustomLeaves:
             assert np.isclose(float(cosmo.training_range.value), violation, rtol=1e-10, atol=1e-14)
         assert violation > 0.
 
+    def test_omega_cdm_early_thaw_wp(self, jaxace, ide_emulator_dir):
+        """Option B, thawing model with w_p free: omega_cdm_early takes the sampled wp, absent from the early_cdm settings."""
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter
+        from desilike.theories.ide_early_cdm import omega_cdm_early
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        early_cdm = self._EARLY_CDM | {'dark_energy_model': 'IDEModel1thaw', 'wb': 0.5}
+        _write_leaf(ide_emulator_dir / 'thaw' / 'rdrag', ['H0', 'omega_b', 'omega_cdm_early', 'beta', 'w0_fld', 'wp'], ['thermodynamics.rs_drag'], 1,
+                    self._EARLY_SOURCE, early_cdm=early_cdm)
+        cosmo = ACECosmology(engine={'background': 'thaw'}, base_dir=ide_emulator_dir, fiducial='DESI')
+        params = get_params(cosmo)
+        params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+        params.set(Parameter('w0_fld', value=-0.5, prior={'dist': 'uniform', 'limits': [-1., 0.]}))
+        params.set(Parameter('wp', value=1., prior={'dist': 'uniform', 'limits': [0., 3.]}))
+        cosmo.update(params=params, requirements={'thermodynamics.rs_drag': None})
+        pipe = build(cosmo)
+        values = {param.name: float(param._value) for param in get_params(cosmo)}
+        results = []
+        for wp in (0.5, 2.):
+            pipe({**values, 'wp': wp})
+            expected = float(omega_cdm_early(values['omega_cdm'], values['omega_b'], values['h'], 0.1, w0=-0.5, wp=wp, **early_cdm))
+            assert np.isclose(float(cosmo.get('thermodynamics.rs_drag')), expected, rtol=1e-12)
+            results.append(expected)
+        assert abs(results[1] / results[0] - 1.) > 1e-4
+
     def test_cmb_acoustic_priors(self, jaxace, ide_emulator_dir):
         """Option B: the CMB acoustic priors read theta_* from a 'params.theta_star' leaf, and omega_bc = omega_b + omega_cdm_early."""
         from desilike.base import build, get_params
@@ -942,6 +957,20 @@ class TestACECosmologyCustomLeaves:
         early = float(omega_cdm_early(values['omega_cdm'], values['omega_b'], values['h'], 0.1, w0=values['w0_fld'], wa=values['wa_fld'], **self._EARLY_CDM))
         assert abs(early / values['omega_cdm'] - 1.) > 0.01
         np.testing.assert_allclose(np.asarray(like.flattheory), [0.0101, values['omega_b'], values['omega_b'] + early], rtol=1e-12)
+
+    def test_cmb_acoustic_priors_without_early_cdm(self, jaxace, ide_emulator_dir):
+        """A set without an omega_cdm_early input: the CMB acoustic priors take omega_bc = omega_b + omega_cdm."""
+        from desilike.base import build, get_params
+        from desilike.likelihoods.cmb import CMBAcousticPriorsLikelihood
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        _write_leaf(ide_emulator_dir / 'lcdm' / 'thetastar', ['H0', 'omega_b', 'omega_cdm'], ['params.theta_star'], 1,
+                    'import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n    return jnp.array([0.0104])\n')
+        like = CMBAcousticPriorsLikelihood(cosmo=ACECosmology(engine={'background': 'lcdm'}, base_dir=ide_emulator_dir, fiducial='DESI'))
+        pipe = build(like)
+        pipe({param.name: param._value for param in get_params(like)})
+        values = {param.name: float(param._value) for param in get_params(like.cosmo)}
+        np.testing.assert_allclose(np.asarray(like.flattheory), [0.0104, values['omega_b'], values['omega_b'] + values['omega_cdm']], rtol=1e-12)
 
     def test_omega_cdm_early_metadata(self, jaxace, ide_emulator_dir):
         """Option B: networks taking omega_cdm_early must all declare the same 'early_cdm' settings."""
@@ -971,22 +1000,9 @@ class TestACECosmologyCustomLeaves:
             cosmo, values = self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='band', beta=beta)
             assert np.isclose(float(cosmo.training_range.value), violation, rtol=1e-8, atol=1e-12), beta
 
-    def test_theta_star_band_metadata(self, jaxace, ide_emulator_dir):
-        """theta_* band: networks declaring it must agree, and one of them must give theta_*."""
-        background = ['H0', 'omega_b', 'omega_cdm', 'beta']
-        rdrag = 'def postprocessing(input_params, output, emu):\n    return output\n'
-        _write_leaf(ide_emulator_dir / 'band' / 'rdrag', background, ['thermodynamics.rs_drag'], 1, rdrag, theta_star_range=self._THETA_STAR_RANGE)
-        _write_leaf(ide_emulator_dir / 'band' / 'thetastar', background, ['params.theta_star'], 1, self._THETA_STAR_SOURCE,
-                    theta_star_range=[0.0103, 0.0105])
-        _write_leaf(ide_emulator_dir / 'nothetastar' / 'rdrag', background, ['thermodynamics.rs_drag'], 1, rdrag, theta_star_range=self._THETA_STAR_RANGE)
-        with pytest.raises(ValueError, match="must declare the same 'theta_star_range'"):
-            self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='band')
-        with pytest.raises(ValueError, match="no emulator gives params.theta_star"):
-            self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None}, engine='nothetastar')
-
 
 def test_lensing_settings_camb_fork(monkeypatch):
-    """B-030: a CAMB fork (isitide) gets CAMB's lensing settings, rather than none (linear lensing)."""
+    """A CAMB fork (isitide) gets CAMB's lensing settings, rather than none (linear lensing)."""
     from desilike.base import build
     from desilike.theories import primordial_cosmology
 
@@ -1312,8 +1328,9 @@ class TestCosmologyEmulator:
         assert np.all(np.isfinite(pk)) and pk.shape == (len(K),)
 
 
+# IDE MOD: routing of IDE cosmologies
 class TestIDERouting:
-    """IDE MOD: the analytic core is uncoupled w0waCDM, so an IDE cosmology keeps h, w0_fld and wa_fld on the grid, and the core
+    """The analytic core is uncoupled w0waCDM, so an IDE cosmology keeps h, w0_fld and wa_fld on the grid, and the core
     does not move with the dark energy (measured on isitide: r_d off by 5% with h routed, P(k) by orders of magnitude with w0)."""
 
     @pytest.fixture

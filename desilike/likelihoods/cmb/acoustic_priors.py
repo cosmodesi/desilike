@@ -39,7 +39,7 @@ _DATASETS = {
 class CMBAcousticPriorsLikelihood(GaussianLikelihood):
     r"""
     Gaussian CMB acoustic prior on :math:`(\theta_\star, \omega_b, \omega_{bc})`, with :math:`\omega_{bc} = \omega_b + \omega_{cdm}`.
-    IDE MOD: with an IDE coupling, :math:`\omega_{cdm}` is the dark matter at recombination scaled as :math:`a^{-3}` (``omega_cdm_early``).
+    With an IDE coupling, :math:`\omega_{cdm}` is the dark matter at recombination scaled as :math:`a^{-3}` (``omega_cdm_early``).
 
     The priors are measured from the CMB without assuming a late-time cosmology. Means and covariances are from
     ``data/<name>.txt`` of https://github.com/JiangJQ2000/CMBAcousticPrior (commit c189ced). The measured

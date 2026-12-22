@@ -15,7 +15,7 @@ from scipy.special import logsumexp
 from desilike.utils import BaseClass
 
 SPECIAL_KEYS = ['log_weight', 'log_prior', 'log_likelihood', 'log_posterior',
-                'optimized']
+                'optimized', 'latex', 'meta']
 
 
 def _sort_into_grid(x, y):
@@ -64,12 +64,12 @@ def _merge_dictionaries(dict_1, dict_2):
         Dictionary.
     dict_2 : dict
         Dictionary
-    
+
     Returns
     -------
     dict_12
         Combined dictionary.
-    
+
     Raises
     ------
     ValueError
@@ -85,7 +85,6 @@ def _merge_dictionaries(dict_1, dict_2):
     dict_12 = dict_1.copy()
     dict_12.update(dict_2)
     return dict_12
-
 
 
 class Samples(BaseClass):
@@ -254,9 +253,9 @@ class Samples(BaseClass):
     def save(self, filepath, keys=None):
         """Save samples to a file.
 
-        This function supports ``csv``, and ``hdf5`` file endings. ``csv`` is
-        typically used for sharing results outside of ``desilike``. In
-        ``csv`` files, structured data such as ``optimized`` in profiles is
+        This function supports ``csv``, ``npz``, and ``hdf5`` file endings.
+        ``csv`` is typically used for sharing results outside of ``desilike``.
+        In ``csv`` files, structured data such as ``optimized`` in profiles is
         written as one column per field, e.g., ``optimized.a``.
 
         Parameters
@@ -296,6 +295,9 @@ class Samples(BaseClass):
             np.savetxt(
                 filepath, np.column_stack(list(columns.values())),
                 header=','.join(columns.keys()), delimiter=',')
+        elif suffix == '.npz':
+            np.savez(filepath, allow_pickle=False, meta=json.dumps(self.meta),
+                     latex=json.dumps(self.latex), **data)
         elif suffix in ['.hdf5', '.h5']:
             if not H5PY_INSTALLED:
                 msg = "`h5py` is required to save samples to HDF5 files."
@@ -312,7 +314,7 @@ class Samples(BaseClass):
     def load(cls, filepath):
         """Read samples from a file.
 
-        This function only supports ``hdf5`` file endings.
+        This function only supports ``npz`` and ``hdf5`` file endings.
 
         Parameters
         ----------
@@ -329,6 +331,11 @@ class Samples(BaseClass):
         filepath = Path(filepath)
         suffix = filepath.suffix.lower()
 
+        if suffix == '.npz':
+            data = np.load(filepath)
+            data = {key: data[key] for key in data}
+            latex = json.loads(data.pop('latex'))
+            meta = json.loads(data.pop('meta'))
         if suffix in ['.hdf5', '.h5']:
             if not H5PY_INSTALLED:
                 raise ValueError(
@@ -337,11 +344,11 @@ class Samples(BaseClass):
             with h5py.File(filepath, 'r') as fstream:
                 for key in fstream:
                     data[key] = fstream[key][()]
-                return cls(
-                    latex=json.loads(fstream.attrs['latex']),
-                    meta=json.loads(fstream.attrs['meta']), **data)
+                latex = json.loads(fstream.attrs['latex'])
+                meta = json.loads(fstream.attrs['meta'])
         else:
             raise ValueError(f"File ending '{suffix}' not supported.")
+        return cls(latex=latex, meta=meta, **data)
 
     @property
     def weight(self):

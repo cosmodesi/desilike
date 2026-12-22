@@ -47,7 +47,7 @@ def test_samples_basic():
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize('suffix', ['.hdf5', '.csv', '.npy'])
+@pytest.mark.parametrize('suffix', ['.npz', '.hdf5', '.csv', '.npy'])
 def test_samples_save(suffix, tmp_path):
     # Test that samples can be saved correctly.
 
@@ -70,9 +70,10 @@ def test_samples_save(suffix, tmp_path):
         else:
             samples.save(filepath)
 
-    if suffix == '.hdf5':
+    if suffix in ['.npz', '.hdf5']:
         samples_read = statistics.Samples.load(filepath)
         assert samples.latex == samples_read.latex
+        assert samples.meta == samples_read.meta
         for key in samples.keys:
             assert np.all(samples[key] == samples_read[key])
 

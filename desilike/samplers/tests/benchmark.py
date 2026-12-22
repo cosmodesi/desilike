@@ -243,9 +243,7 @@ def _sampler_config(ndim=1):
 def _ess_from_samples(samples):
     """Estimate ESS from a single MCSamples object; returns None on failure."""
     try:
-        iact = diagnostics.integrated_autocorrelation_time(
-            [samples], check_valid='ignore')
-        return float(samples.size / np.max(iact))
+        return float(np.min(diagnostics.effective_sample_size(samples, check_valid='ignore')))
     except Exception:
         return None
 

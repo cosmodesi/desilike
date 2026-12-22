@@ -336,7 +336,7 @@ def integrated_autocorrelation_time(chains, params=None, criterion='sokal', reli
     Adapted from https://github.com/dfm/emcee/blob/main/src/emcee/autocorr.py
     and https://github.com/blackjax-devs/blackjax/blob/main/blackjax/diagnostics.py
 
-    The effective sample size (ESS) is ``(number of samples) / IAT``.
+    See :func:`effective_sample_size` for the corresponding effective sample size.
 
     For non-scalar parameters, IAT is computed independently for each element.
 
@@ -426,6 +426,32 @@ def integrated_autocorrelation_time(chains, params=None, criterion='sokal', reli
         return iat_flat.reshape(var_shape)
 
     return _iat_from_corr(corr, size, criterion, reliable, check_valid, params, **kwargs)
+
+
+def effective_sample_size(chains, params=None, **kwargs):
+    """Estimate the total effective sample size (ESS) of all chains.
+
+    This is the number of samples, summed over chains and walkers, divided by the
+    integrated autocorrelation time (IAT).
+
+    Parameters
+    ----------
+    chains : MCSamples or list of MCSamples
+        One or more :class:`~desilike.samples.MCSamples` instances.
+    params : str, list of str, optional
+        Parameters to compute ESS for.  Defaults to all varied (non-derived)
+        parameters.
+    **kwargs
+        Passed to :func:`integrated_autocorrelation_time`.
+
+    Returns
+    -------
+    ess : scalar or array
+        Effective sample size, of the same shape as the IAT.
+    """
+    if not _is_chain_sequence(chains):
+        chains = [chains]
+    return sum(chain.size for chain in chains) / integrated_autocorrelation_time(chains, params=params, **kwargs)
 
 
 def _autocorrelation_1d(x):

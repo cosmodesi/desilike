@@ -336,7 +336,7 @@ class Samples(BaseClass):
             data = {key: data[key] for key in data}
             latex = json.loads(str(data.pop('latex')))
             meta = json.loads(str(data.pop('meta')))
-        if suffix in ['.hdf5', '.h5']:
+        elif suffix in ['.hdf5', '.h5']:
             if not H5PY_INSTALLED:
                 raise ValueError(
                     "You need `h5py` to read samples to HDF5 files.")

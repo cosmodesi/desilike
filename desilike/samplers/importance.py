@@ -111,7 +111,7 @@ class Importance(StaticKernel):
         self.logger.info('Importance weights: ESS = %.1f / %d (%.3f), correction ESS = %.1f (%.3f), '
                          'k-hat = %.2f, log(Z_new / Z_old) = %.3f', ess, nsamples, ess / nsamples,
                          ess_correction, ess_correction / nsamples, khat, log_evidence)
-        if not (khat <= self.khat_threshold):
+        if khat > self.khat_threshold:
             self.logger.warning('Pareto k-hat = %.2f > %.2f: the importance-weight variance is '
                                 'effectively infinite and the ESS above is optimistic. The old '
                                 'distribution does not cover the new posterior; bridge with SMC instead.',

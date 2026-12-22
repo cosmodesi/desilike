@@ -8,6 +8,7 @@ import warnings
 
 import numpy as np
 from scipy.linalg import eigvalsh
+from scipy.special import softmax
 
 from .samples import _vals, _normalise_params
 
@@ -631,8 +632,7 @@ def _gpd_shape(tail):
     grid += 1. / tail[-1]
     shapes = np.log1p(-grid[:, None] * tail).mean(axis=-1)
     profile = ntail * (np.log(-grid / shapes) - shapes - 1.)
-    weights = 1. / np.exp(profile[:, None] - profile).sum(axis=-1)
-    theta = (grid * weights).sum() / weights.sum()
+    theta = (grid * softmax(profile)).sum()
     shape = np.log1p(-theta * tail).mean()
     # Weakly informative prior on the shape, as in the reference implementation.
     return (ntail * shape + 10. * 0.5) / (ntail + 10.)
@@ -659,17 +659,17 @@ def pareto_khat(log_weights):
     Returns
     -------
     float
-        Estimated shape parameter, or ``nan`` when the tail is too short or
-        degenerate to fit.
+        Estimated shape parameter, or ``nan`` when there is no tail to fit: too few
+        samples, or (nearly) all weights equal.
     """
     log_weights = np.asarray(log_weights, dtype='f8')
     log_weights = log_weights[np.isfinite(log_weights)]
     nsamples = log_weights.size
-    ntail = int(min(nsamples / 5., 3. * np.sqrt(nsamples)))
+    ntail = int(np.ceil(min(nsamples / 5., 3. * np.sqrt(nsamples))))
     if ntail < 5:
         return np.nan
-    ordered = np.sort(log_weights - log_weights.max())
-    tail = np.exp(ordered[-ntail:]) - np.exp(ordered[-ntail - 1])
-    if not np.all(tail > 0):
-        return np.nan
-    return float(_gpd_shape(tail))
+    weights = np.sort(np.exp(log_weights - log_weights.max()))
+    cutoff = weights[-ntail - 1]
+    # Weights tied with the cutoff (e.g. repeated chain points) are not part of the tail.
+    tail = weights[weights > cutoff] - cutoff
+    return float(_gpd_shape(tail)) if tail.size >= 5 else np.nan

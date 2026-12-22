@@ -334,8 +334,8 @@ class Samples(BaseClass):
         if suffix == '.npz':
             data = np.load(filepath)
             data = {key: data[key] for key in data}
-            latex = json.loads(data.pop('latex'))
-            meta = json.loads(data.pop('meta'))
+            latex = json.loads(str(data.pop('latex')))
+            meta = json.loads(str(data.pop('meta')))
         if suffix in ['.hdf5', '.h5']:
             if not H5PY_INSTALLED:
                 raise ValueError(

@@ -99,39 +99,51 @@ def test_tt_only_excludes_polarization(tmp_path):
     assert not hasattr(like, 'calEE')
 
 
+@pytest.mark.parametrize('matter', ['omega_bc', 'a_eq'])
 @pytest.mark.parametrize('engine', ['class', 'camb'])
-def test_cmb_acoustic_priors(engine):
+def test_cmb_acoustic_priors(engine, matter):
     """CMBAcousticPriorsLikelihood matches a hand-computed chi2 against cosmoprimo's DESI fiducial,
     and jit-compiled evaluation gives the same logpdf."""
     import cosmoprimo
-    from desilike.likelihoods.cmb.acoustic_priors import _DATASETS
+    from desilike.likelihoods.cmb.acoustic_priors import _DATASETS, _DATASETS_A_EQ
 
-    like = CMBAcousticPriorsLikelihood(dataset='SPA', cosmo=CosmoprimoCosmology(engine=engine, fiducial='DESI'))
+    like = CMBAcousticPriorsLikelihood(dataset='SPA', matter=matter, cosmo=CosmoprimoCosmology(engine=engine, fiducial='DESI'))
     pipe = build(like)
     defaults = {param.name: param._value for param in get_params(like)}
     logpdf = pipe(defaults)
 
     fiducial = cosmoprimo.fiducial.DESI(engine=engine)
     theory = np.array([fiducial.get_thermodynamics().theta_star_noreion, fiducial['omega_b'], fiducial['omega_b'] + fiducial['omega_cdm']])
-    mean, covariance = (np.array(value) for value in _DATASETS['SPA'])
+    if matter == 'a_eq':
+        # equality of baryons + cold dark matter with photons + massless neutrinos, in closed form
+        theory[2] = fiducial['Omega_g'] * fiducial['h']**2 * (1. + 7. / 8. * (4. / 11.)**(4. / 3.) * fiducial['N_eff']) / theory[2]
+    mean, covariance = (np.array(value) for value in (_DATASETS_A_EQ if matter == 'a_eq' else _DATASETS)['SPA'])
     residual = mean - theory
-    assert np.isclose(float(logpdf), -0.5 * residual @ np.linalg.solve(covariance, residual), rtol=1e-6)
+    # CLASS's own physical constants move a_eq by 2e-6 from the closed form, hence logpdf by 2e-4
+    assert np.isclose(float(logpdf), -0.5 * residual @ np.linalg.solve(covariance, residual), rtol=1e-3 if matter == 'a_eq' else 1e-6)
 
     jit_logpdf = jax.jit(pipe)(defaults)
     assert np.isclose(float(logpdf), float(jit_logpdf))
 
 
 def test_cmb_acoustic_priors_datasets():
-    """Every dataset has a symmetric positive-definite covariance, and an unknown dataset is refused."""
-    from desilike.likelihoods.cmb.acoustic_priors import _DATASETS
+    """Every dataset has a symmetric positive-definite covariance, the two versions of the prior agree on (theta_star, omega_b),
+    and an unknown dataset or matter variable is refused."""
+    from desilike.likelihoods.cmb.acoustic_priors import _DATASETS, _DATASETS_A_EQ
 
-    for dataset, (mean, covariance) in _DATASETS.items():
-        covariance = np.array(covariance)
-        assert np.shape(mean) == (3,) and covariance.shape == (3, 3), dataset
-        assert np.array_equal(covariance, covariance.T), dataset
-        assert np.all(np.linalg.eigvalsh(covariance) > 0), dataset
+    assert list(_DATASETS) == list(_DATASETS_A_EQ)
+    for datasets in [_DATASETS, _DATASETS_A_EQ]:
+        for dataset, (mean, covariance) in datasets.items():
+            covariance = np.array(covariance)
+            assert np.shape(mean) == (3,) and covariance.shape == (3, 3), dataset
+            assert np.array_equal(covariance, covariance.T), dataset
+            assert np.all(np.linalg.eigvalsh(covariance) > 0), dataset
+            assert np.array_equal(mean[:2], _DATASETS[dataset][0][:2]), dataset
+            assert np.array_equal(covariance[:2, :2], np.array(_DATASETS[dataset][1])[:2, :2]), dataset
     with pytest.raises(ValueError):
         CMBAcousticPriorsLikelihood(dataset='unknown')
+    with pytest.raises(ValueError):
+        CMBAcousticPriorsLikelihood(matter='unknown')
 
 
 @pytest.mark.download
@@ -194,7 +206,8 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         test_tt_only_excludes_polarization(Path(tmp))
     for engine in ['class', 'camb']:
-        test_cmb_acoustic_priors(engine)
+        for matter in ['omega_bc', 'a_eq']:
+            test_cmb_acoustic_priors(engine, matter)
     test_cmb_acoustic_priors_datasets()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ['DESILIKE_CONFIG_DIR'] = tmp

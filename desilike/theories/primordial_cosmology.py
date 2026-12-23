@@ -669,6 +669,23 @@ def _build_cosmoprimo(fiducial, params, lensing=False, calc_params=None, extra_p
 
 
 
+def _compute_a_eq(cosmo):
+    r"""
+    Scale factor at matter-radiation equality, :math:`\rho_b + \rho_{cdm} = \rho_r`, with all neutrinos counted as massless in :math:`\rho_r`.
+
+    This is the convention of CAMB's ``zeq``. CLASS's ``z_eq`` splits massive neutrinos between matter and radiation instead:
+    ``a_eq`` is then lower by 0.03% for a neutrino mass of 0.06 eV, but by 2.4% for 0.6 eV.
+    """
+    background = cosmo.get_background()
+    radiation_over_photons = 1. + 7. / 8. * (4. / 11.)**(4. / 3.) * cosmo['N_eff']
+    a_eq = 3e-4
+    # Fixed point: the first step is exact for rho_cdm ~ a^-3, the next ones are for interacting dark matter.
+    for _ in range(5):
+        z = 1. / a_eq - 1.
+        a_eq = a_eq * radiation_over_photons * background.rho_g(z) / (background.rho_b(z) + background.rho_cdm(z))
+    return a_eq
+
+
 class CosmoprimoCosmology(PrimordialCosmology):
     r"""
     :class:`PrimordialCosmology` backed by :mod:`cosmoprimo`.
@@ -708,6 +725,7 @@ class CosmoprimoCosmology(PrimordialCosmology):
     * ``'background.Omega_b'``, ``'background.Omega_cdm'``, ``'background.Omega_ncdm_tot'``
       — kwargs: ``z``; density parameters (unitless, no ``h`` rescaling needed). Matches
       cosmoprimo's own ``Background`` method names.
+    * ``'background.a_eq'``                         — scale factor at matter-radiation equality, see :func:`_compute_a_eq`.
     * ``'thermodynamics.rs_drag'``                  —
     * ``'thermodynamics.theta_star_noreion'``       — sound horizon angle at recombination, computed without reionization, in radians.
       Matches cosmoprimo's own ``Thermodynamics.theta_star_noreion``.
@@ -1083,6 +1101,8 @@ class CosmoprimoCosmology(PrimordialCosmology):
                 result = cosmo.get_thermodynamics().theta_star_noreion
             elif method_key == 'background.age':
                 result = cosmo.get_background().age
+            elif method_key == 'background.a_eq':
+                result = _compute_a_eq(cosmo)
             elif method_key.startswith('params.'):
                 # Raw parameter/derived-quantity value, exposed as a tree_flatten leaf so
                 # external (pure_callback) consumers see the live, per-call value instead

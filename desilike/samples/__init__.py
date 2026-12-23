@@ -9,6 +9,7 @@ from .diagnostics import (
     gelman_rubin,
     autocorrelation,
     integrated_autocorrelation_time,
+    effective_sample_size,
     geweke,
     kish_ess,
     systematic_resample,

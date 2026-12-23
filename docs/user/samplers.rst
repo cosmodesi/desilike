@@ -87,7 +87,8 @@ All MCMC and ensemble samplers use the same run method, :meth:`desilike.samplers
 
 * Gelman-Rubin statistic (``gelman_rubin``): Maximum value of the `Gelman-Rubin statistic <https://en.wikipedia.org/wiki/Gelman-Rubin_statistic>`_ :math:`R` across all parameters.
 * Geweke statistic (``geweke``): Maximum absolute value of the `Geweke statistic <https://math.arizona.edu/~piegorsch/675/GewekeDiagnostics.pdf>`_ :math:`T` across all parameters.
-* Effective sample size (ESS, ``ess``): Minimum value for the ESS per chain. The ESS is defined as :math:`n / \tau` where :math:`n` is the length of the chain and :math:`\tau` the integrated autocorrelation time.
+* Effective sample size (ESS, ``ess``): Minimum value for the total ESS, :math:`N / \tau`, where :math:`N` is the number of samples in all chains (and all walkers, for ensemble samplers) and :math:`\tau` the integrated autocorrelation time, maximum across all parameters. It sets the statistical precision of the combined chains.
+* Number of autocorrelation times (``nact``): Minimum value for :math:`n / \tau`, where :math:`n` is the number of steps of each chain. It ensures each chain is long enough for :math:`\tau` to be reliable; a common choice is ``nact=50``.
 
 Parallelization
 ---------------

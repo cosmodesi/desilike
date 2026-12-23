@@ -4,7 +4,7 @@ import pytest
 from jax import numpy as jnp
 
 from desilike import samplers
-from desilike.samples import MCSamples
+from desilike.samples import MCSamples, diagnostics
 from desilike.base import build, GaussianLikelihood as BaseGaussianLikelihood, Prior, Posterior
 from desilike.parameter import Parameter
 from desilike.distributed import get_mpicomm
@@ -322,6 +322,19 @@ def test_kernel_multiple_chains(likelihood, key):
         burn_in=0, min_steps=10, max_steps=10, concatenate=False)
     if sampler.mpicomm.rank == 0:
         assert len(chains_10) == nchains
+
+
+@pytest.mark.mpi_skip
+def test_check_ess_nact(likelihood):
+    """``ess`` is a threshold on the samples of all chains and walkers, ``nact`` on the steps of each chain."""
+    pytest.importorskip('emcee')
+    nparallel, nwalkers, nsteps = 2, 8, 200
+    sampler = samplers.Sampler(likelihood, kernel=samplers.Emcee(nwalkers=nwalkers), nparallel=nparallel, rng=42)
+    chains = sampler.run(min_steps=nsteps, max_steps=nsteps, concatenate=False)
+    iact = np.max(diagnostics.integrated_autocorrelation_time(chains, check_valid='ignore'))
+    for name, value in dict(ess=nparallel * nwalkers * nsteps / iact, nact=nsteps / iact).items():
+        assert sampler.check(burn_in=0, gelman_rubin=None, **{name: 0.99 * value})
+        assert not sampler.check(burn_in=0, gelman_rubin=None, **{name: 1.01 * value})
 
 
 # ── Proposal as a starting distribution ───────────────────────────────────────

@@ -170,8 +170,8 @@ def setup_logging(level=logging.INFO, stream=sys.stdout, filename=None, filemode
     # Cannot provide stream and filename kwargs at the same time to logging.basicConfig, so handle different cases
     # Thanks to https://stackoverflow.com/questions/30861524/logging-basicconfig-not-creating-log-file-when-i-run-in-pycharm
     if isinstance(level, str):
-        level = {'info': logging.INFO, 'debug': logging.DEBUG, 'warning': logging.WARNING}[level.lower()]
-    for handler in logging.root.handlers:
+        level = {'info': logging.INFO, 'debug': logging.DEBUG, 'warning': logging.WARNING, 'error': logging.ERROR, 'critical': logging.CRITICAL}[level.lower()]
+    for handler in logging.root.handlers[:]:
         logging.root.removeHandler(handler)
 
     t0 = time.time()
@@ -211,7 +211,7 @@ class LoggingContext(object):
         self._level = logging.root.level
         if level is not None:
             if isinstance(level, str):
-                level = {'info': logging.INFO, 'debug': logging.DEBUG, 'warning': logging.WARNING}[level.lower()]
+                level = {'info': logging.INFO, 'debug': logging.DEBUG, 'warning': logging.WARNING, 'error': logging.ERROR, 'critical': logging.CRITICAL}[level.lower()]
             logging.root.level = level
             for handler in logging.root.handlers:
                 handler.setLevel(level)

@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 from emcee.autocorr import integrated_time
 
-from desilike.samplers.mhmcmc import FastSlowProposer
-from desilike.samplers.mhmcmc import StandAloneMetropolisHastingsSampler
+from desilike.sampling.mhmcmc import FastSlowProposer
+from desilike.sampling.mhmcmc import StandAloneMetropolisHastingsSampler
 
 
 @pytest.mark.mpi_skip
@@ -83,3 +83,19 @@ def test_rosenbrock(n_fast, f_fast, f_drag):
 
     assert np.allclose(np.mean(chains, axis=0), mean, atol=5 * mean_err)
     assert np.allclose(np.cov(chains, rowvar=False), cov, atol=10 * cov_err)
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize("n_dim, n_fast", [[10, 0], [10, 5]])
+def test_acceptance(n_dim, n_fast):
+    # With the exact covariance, the acceptance rate is close to the optimum
+    # for a Gaussian random walk, about 0.23 in many dimensions, also when
+    # each step only moves the fast or the slow parameters.
+
+    rng = np.random.default_rng(42)
+    sampler = StandAloneMetropolisHastingsSampler(
+        lambda x: -0.5 * np.sum(x**2), fast=np.arange(n_fast), rng=rng)
+    sampler.update(pos=rng.normal(size=(100, n_dim)), cov=np.eye(n_dim))
+    chains, _, _ = sampler.make_n_steps(100)
+    acceptance = np.mean(np.any(np.diff(chains, axis=1) != 0, axis=-1))
+    assert 0.2 < acceptance < 0.35

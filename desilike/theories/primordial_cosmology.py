@@ -1431,8 +1431,10 @@ def _scalar_derived_output(method_key, metadata):
     return None
 
 
-# Derived parameters fixed by the inputs whatever the model (the analytic cosmology converts them right for an IDE model too).
-_PARAMS_FROM_INPUTS = ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early')
+# Derived parameters fixed by the inputs whatever the model (the analytic cosmology converts them right for an IDE model too): today's
+# densities and species, independent of the dark-energy history (unlike, e.g., theta_MC_100 or the age).
+_PARAMS_FROM_INPUTS = ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early', 'omega_m', 'omega_b', 'Omega_k', 'N_eff',
+                       'N_ur', 'm_ncdm', 'm_ncdm_tot', 'omega_ncdm', 'omega_ncdm_tot', 'Omega_ncdm_tot', 'T_cmb', 'Omega_r', 'omega_r', 'Omega_g')
 
 # IDE MOD (B-080): the dark energy the analytic cosmology is not given under a custom IDE table (see ACECosmology.__post_init__)
 _ANALYTIC_DARK_ENERGY = ('w0_fld', 'wa_fld')

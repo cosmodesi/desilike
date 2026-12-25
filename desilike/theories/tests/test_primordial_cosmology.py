@@ -952,6 +952,32 @@ class TestACECosmologyCustomLeaves:
             with pytest.raises(NotImplementedError, match=f"{method_key}.*not the model's"):
                 build(cosmology({method_key: None}))
 
+    def test_ide_table_input_conversions(self, jaxace, ide_emulator_dir):
+        """Under a custom IDE table (B-080), params.* that do not depend on the dark-energy history (Omega_k, N_eff, m_ncdm_tot, ..., e.g.
+        for the angular spectra's curvature) are the analytic conversion's, at the cosmology's values, even when they are not parameters;
+        theta_MC_100, which integrates the background, raises."""
+        from cosmoprimo.fiducial import DESI
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter, VariableCollection
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        def cosmology(requirements):
+            cosmo = ACECosmology(engine={'fourier': 'ide', 'background': 'ide'}, base_dir=ide_emulator_dir, fiducial='DESI')
+            params = VariableCollection([param for param in get_params(cosmo) if param.basename not in ('Omega_k', 'N_eff')])
+            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+            cosmo.update(params=params, requirements=requirements)
+            return cosmo
+
+        names = ['Omega_k', 'N_eff', 'm_ncdm_tot', 'T_cmb', 'omega_ncdm_tot', 'omega_m']
+        cosmo = cosmology({f'params.{name}': None for name in names})
+        pipe = build(cosmo)
+        pipe({param.name: float(param._value) for param in get_params(cosmo)})
+        fiducial = DESI(engine='eisenstein_hu')
+        for name in names:
+            assert np.isclose(float(cosmo.get(f'params.{name}')), fiducial[name], rtol=1e-6), name
+        with pytest.raises(NotImplementedError, match=r"params\.theta_MC_100.*not the model's"):
+            build(cosmology({'params.theta_MC_100': None}))
+
     def test_ide_kernel_coefficients_gradient(self, jaxace, ide_emulator_dir):
         """IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
         pytest.importorskip('fkptjax')

@@ -1431,6 +1431,12 @@ def _scalar_derived_output(method_key, metadata):
     return None
 
 
+# Derived parameters fixed by the inputs whatever the model (the analytic cosmology converts them right for an IDE model too).
+_PARAMS_FROM_INPUTS = ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early')
+
+# IDE MOD (B-080): the dark energy the analytic cosmology is not given under a custom IDE table (see ACECosmology.__post_init__)
+_ANALYTIC_DARK_ENERGY = ('w0_fld', 'wa_fld')
+
 # The background quantities ACECosmology computes analytically (_ace_background) when no emulator serves them.
 _ACE_BACKGROUND = ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
                    'background.luminosity_distance', 'background.growth_factor', 'background.growth_rate')
@@ -1749,6 +1755,7 @@ class ACECosmology(PrimordialCosmology):
         self.training_range = Constraint('ace_range', scale=0.01, description='distance outside the ACE emulators training domain')
         self._linear_constraints = []
         self._early_cdm = None  # IDE MOD (option B): settings of an omega_cdm_early input, from the emulators
+        self._model_inputs = []  # IDE MOD (B-080): the inputs only the custom networks know, under a custom background table
         self._theta_star_band = None  # IDE MOD (theta_* band): (theta_* emulator, (low, high)) when the training drew theta_* in a band
 
     @classmethod
@@ -1947,6 +1954,14 @@ class ACECosmology(PrimordialCosmology):
         # Packaged jaxace (ACE) emulator, if any: beyond its own matched requirements, it also
         # provides f_z for fourier.pk of='theta_cb' (see _load_emulators_for_new_requirements).
         self._ace_emulator_key = next((key for key, metadata in self._emulator_metadata.items() if metadata.get('kind') == 'jaxace'), None)
+        # IDE MOD (B-080): the inputs only the custom networks know (an IDE coupling beta, a thawing w_p). With a custom background table
+        # their model is not the analytic cosmology (cosmoprimo / jaxace: uncoupled, CPL w0waCDM): that one only converts the parameters
+        # (h, H0, the densities, whatever w(a)), is given no dark energy (a thawing w0 up to 1 with wa_fld = 0 is not CPL: cosmoprimo
+        # refused w0 + wa > 1/3, and gave nan inside jit), and what it would integrate in the model's stead raises.
+        custom_inputs = {name for metadata in self._emulator_metadata.values() if metadata.get('kind', None) is None for name in metadata['inputs']}
+        has_table = any(metadata.get('leaf', None) == 'table' and any(output.startswith('background.') for output in metadata['outputs'])
+                        for metadata in self._emulator_metadata.values())
+        self._model_inputs = sorted(custom_inputs - _PACKAGED_COSMO_PARAMS - {'H0', 'z', 'omega_cdm_early'}) if has_table else []
         self._loaded_emulators = {}
         self._method_emulator_matching = {}
         self._conversion = conversion
@@ -2115,10 +2130,15 @@ class ACECosmology(PrimordialCosmology):
                         raise NotImplementedError(f'{method_key} is not served by the custom background table of this engine '
                                                   '(it would fall back on the analytic background of cosmoprimo / jaxace)')
                     name = method_key[len('params.'):]
+                    if self._model_inputs and (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
+                                               or (method_key.startswith('params.') and name not in self.params and name not in _PARAMS_FROM_INPUTS)):
+                        # IDE MOD (B-080): under a custom IDE table (age, z_star, a derived parameter of the background)
+                        raise NotImplementedError(f"{method_key} is not served by the custom networks of this engine, and the analytic cosmology "
+                                                  f"(cosmoprimo / jaxace, uncoupled CPL w0waCDM) is not the model's: it does not know "
+                                                  f"{self._model_inputs}")
                     model_params = self._model_params()
                     if model_params and (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
-                                         or (method_key.startswith('params.') and name not in self.params
-                                             and name not in ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early'))):
+                                         or (method_key.startswith('params.') and name not in self.params and name not in _PARAMS_FROM_INPUTS)):
                         # these quantities are fixed by the inputs whatever the model; anything else comes out of cosmoprimo / jaxace
                         warnings.warn(f'{method_key} is not served by any emulator: it falls back on cosmoprimo / jaxace, '
                                       f'which ignore the varied parameter(s) {model_params}')
@@ -2192,14 +2212,16 @@ class ACECosmology(PrimordialCosmology):
             # Only forward the standard cosmological parameters to cosmoprimo: extra,
             # emulator-specific nuisance inputs (e.g. 'mu1', 'Sigma1', ...) are unknown to
             # it and must be read directly from self._param_values (see get_param below).
-            cosmo_params = {name: value for name, value in self._param_values.items() if name in self._cosmoprimo_params}
+            # IDE MOD (B-080): under a custom IDE table, no dark energy (see __post_init__): w0_fld, wa_fld go to the networks as given
+            excluded = _ANALYTIC_DARK_ENERGY if self._model_inputs else ()
+            cosmo_params = {name: value for name, value in self._param_values.items() if name in self._cosmoprimo_params and name not in excluded}
             cosmoprimo_cosmo = _build_cosmoprimo(self._fiducial, cosmo_params)
             clipped_cosmo = cosmoprimo_cosmo
             if range_violations:
                 clipped_cosmo = _build_cosmoprimo(self._fiducial, {name: clipped_values[name] for name in cosmo_params})
 
             def get_param(name):
-                if name in self._param_values and name not in self._cosmoprimo_params:
+                if name in self._param_values and (name not in self._cosmoprimo_params or name in excluded):
                     return clipped_values[name]
                 if name == 'm_ncdm':
                     name = 'm_ncdm_tot'

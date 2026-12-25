@@ -913,6 +913,45 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(result.f_sqrt_Ap, (0.5 + 0.1 * 0.1) * result.Ap**0.5, rtol=1e-12)
         assert np.isfinite(result.dm) and np.isfinite(result.df)
 
+    def test_thaw_beyond_cpl(self, jaxace, ide_emulator_dir):
+        """A thawing model's w0_fld (wa_fld = 0, w(a) built from w0, wp: not CPL) up to 1 is in the training box: the networks get it and
+        are served, outside jit and inside, rather than the analytic cosmology refusing w0 + wa > 1/3 (B-080); what that analytic,
+        uncoupled CPL cosmology would compute in the model's stead (age, z_star) raises at build."""
+        import jax
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        inputs = ['H0', 'omega_b', 'omega_cdm', 'beta', 'w0_fld', 'wp']
+        source = ('import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n'
+                  '    return jnp.array([1000. * input_params[1] + input_params[3] + 0.1 * input_params[4] + 0.01 * input_params[5]])\n')
+        _write_leaf(ide_emulator_dir / 'thaw' / 'rdrag', inputs, ['thermodynamics.rs_drag'], 1, source)
+        _write_leaf(ide_emulator_dir / 'thaw' / 'background', ['H0', 'omega_b', 'omega_cdm', 'beta'], _BACKGROUND, len(_BACKGROUND) * len(_Z_GRID),
+                    _TABLE_SOURCE, z_grid=_Z_GRID)
+        in_minmax = np.load(ide_emulator_dir / 'thaw' / 'rdrag' / 'inminmax.npy')
+        in_minmax[inputs.index('w0_fld')] = (-1., 1.)  # the thaw box (camb/isitide_config.sh)
+        np.save(ide_emulator_dir / 'thaw' / 'rdrag' / 'inminmax.npy', in_minmax)
+
+        def cosmology(requirements):
+            cosmo = ACECosmology(engine={'background': 'thaw'}, base_dir=ide_emulator_dir, fiducial='DESI')
+            params = get_params(cosmo)
+            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+            params.set(Parameter('wp', value=1., prior={'dist': 'uniform', 'limits': [0., 3.]}))
+            params['w0_fld'].update(fixed=False, prior={'dist': 'uniform', 'limits': [-1., 1.]})
+            cosmo.update(params=params, requirements=requirements)
+            return cosmo
+
+        cosmo = cosmology({'thermodynamics.rs_drag': None, 'background.efunc': [{'z': 1.}]})
+        pipe = build(cosmo, output=lambda: (cosmo.get('thermodynamics.rs_drag'), cosmo.get('background.efunc', z=1.), cosmo.training_range.value))
+        values = {param.name: float(param._value) for param in get_params(cosmo)} | {'w0_fld': 0.6, 'wp': 2.}
+        expected = 1000. * values['omega_b'] + 0.1 + 0.06 + 0.02
+        for evaluate in (pipe, jax.jit(pipe)):
+            rs_drag, efunc, violation = map(float, evaluate(values))
+            assert np.isclose(rs_drag, expected, rtol=1e-12) and np.isfinite(efunc) and violation == 0.
+        for method_key in ['background.age', 'thermodynamics.z_star']:
+            with pytest.raises(NotImplementedError, match=f"{method_key}.*not the model's"):
+                build(cosmology({method_key: None}))
+
     def test_ide_kernel_coefficients_gradient(self, jaxace, ide_emulator_dir):
         """IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
         pytest.importorskip('fkptjax')

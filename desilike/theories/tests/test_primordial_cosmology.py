@@ -899,6 +899,20 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(result.f, 0.5 + 0.1 * 0.1)
         assert np.isclose(result.fsigma8, result.f * result.sigma8, rtol=1e-12)
 
+    @pytest.mark.parametrize('growth_mode', ['background', 'auto'])
+    def test_shapefit_theory_growth_mode(self, jaxace, ide_emulator_dir, growth_mode):
+        """ShapeFitTheory in growth_mode 'background' ('auto' with beta) asks no theta_cb: it builds on an IDE cosmology on custom networks,
+        with f the table's growth rate in f sqrt(A_p)."""
+        from desilike.base import build, get_params
+        from desilike.theories.galaxy_clustering.template import ShapeFitTheory
+
+        theory = ShapeFitTheory(z=1., cosmo=self._cosmology(ide_emulator_dir), growth_mode=growth_mode)
+        assert theory._growth_mode == 'background'
+        pipe = build(theory, output=lambda: theory)
+        result = pipe({param.name: float(param._value) for param in get_params(theory)})
+        assert np.isclose(result.f_sqrt_Ap, (0.5 + 0.1 * 0.1) * result.Ap**0.5, rtol=1e-12)
+        assert np.isfinite(result.dm) and np.isfinite(result.df)
+
     def test_ide_kernel_coefficients_gradient(self, jaxace, ide_emulator_dir):
         """IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
         pytest.importorskip('fkptjax')

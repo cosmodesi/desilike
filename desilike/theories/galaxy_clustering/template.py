@@ -1633,7 +1633,8 @@ class ShapeFitTheory(BAOTheory):
         df = \frac{f \sqrt{A_p}}{(f \sqrt{A_p})_{\rm fid}}
         dA = \frac{A_p}{(A_p)_{\rm fid}}
 
-    with :math:`f = \sigma_{8,\theta_{cb}} / \sigma_{8,\delta_{cb}}` the growth rate.
+    with :math:`f = \sigma_{8,\theta_{cb}} / \sigma_{8,\delta_{cb}}` the growth rate (``growth_mode='ptt_pk'``), or the cosmology's
+    background growth rate (``growth_mode='background'``, the IDE engines); the fiducial's is the former either way.
 
     Parameters
     ----------
@@ -1651,6 +1652,10 @@ class ShapeFitTheory(BAOTheory):
         Fiducial cosmology used to normalise the ratios.
     cosmo : PrimordialCosmology, optional
         Cosmology provider; a :class:`CosmoprimoCosmology` is created if not given.
+    growth_mode : str, default='ptt_pk'
+        How ``f`` is obtained, as in :class:`DirectSpectrum2Template`: ``'ptt_pk'`` from the velocity power
+        (``sigma8(theta_cb) / sigma8(delta_cb)``), ``'background'`` from the cosmology's background growth rate (the IDE engines,
+        whose custom networks serve no theta_cb); ``'auto'`` resolves it from the engine as the template does.
 
     Attributes
     ----------
@@ -1665,10 +1670,12 @@ class ShapeFitTheory(BAOTheory):
     https://arxiv.org/abs/2106.07641, https://arxiv.org/pdf/2212.04522.pdf
     """
 
-    def __init__(self, z=1., eta=1./3., kp=0.03, n_varied=False, with_now='peakaverage', fiducial='DESI', cosmo=None):
+    def __init__(self, z=1., eta=1./3., kp=0.03, n_varied=False, with_now='peakaverage', fiducial='DESI', cosmo=None, growth_mode='ptt_pk'):
         super().__init__(z=z, eta=eta, fiducial=fiducial, cosmo=cosmo, correction=None)
+        # IDE MOD: the growth mode, as DirectSpectrum2Template and ScalingScalars
+        self._growth_mode = _resolve_growth_mode(growth_mode, _cosmo_engine_name(self.cosmo), cosmo=self.cosmo)
 
-    def __post_init__(self, z=1., eta=1./3., kp=0.03, n_varied=False, with_now='peakaverage', fiducial='DESI', cosmo=None):
+    def __post_init__(self, z=1., eta=1./3., kp=0.03, n_varied=False, with_now='peakaverage', fiducial='DESI', cosmo=None, growth_mode='ptt_pk'):
         from cosmoprimo import PowerSpectrumBAOFilter
         super().__post_init__(z=z, eta=eta, fiducial=fiducial, cosmo=cosmo, correction=None)
         self._kp = float(kp)
@@ -1678,9 +1685,13 @@ class ShapeFitTheory(BAOTheory):
         self._k_pivot_grid = np.geomspace(self._kp / 3., self._kp * 3., 100)
         requirements = {
             'fourier.pk_now': [{'of': 'delta_cb', 'engine': str(with_now), 'z': self.z, 'k': self._k_pivot_grid}],
-            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self.z}, {'of': 'theta_cb', 'z': self.z}],
+            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self.z}],
             'params.n_s': None,
         }
+        if self._growth_mode == 'background':  # IDE MOD: f from the background growth rate, no theta_cb
+            requirements['background.growth_rate'] = [{'z': self.z}]
+        else:
+            requirements['fourier.sigma8_z'].append({'of': 'theta_cb', 'z': self.z})
         if self._n_varied:
             requirements['primordial.pk'] = [{'k': self._k_pivot_grid}]
         self.cosmo.add_requirements(requirements)
@@ -1721,12 +1732,14 @@ class ShapeFitTheory(BAOTheory):
         self.n = self.cosmo.get('params.n_s')
         self.dm = self.m - self._m_fid
         self.dn = self.n - self._n_fid
-        sigma8 = self.cosmo.get('fourier.sigma8_z', of='delta_cb', z=self.z)
-        fsigma8 = self.cosmo.get('fourier.sigma8_z', of='theta_cb', z=self.z)
+        if self._growth_mode == 'background':  # IDE MOD
+            f = self.cosmo.get('background.growth_rate', z=self.z)
+        else:
+            f = self.cosmo.get('fourier.sigma8_z', of='theta_cb', z=self.z) / self.cosmo.get('fourier.sigma8_z', of='delta_cb', z=self.z)
         # Eq. 3.11 of https://arxiv.org/abs/2106.07641
         Ap = jnp.exp(jnp.interp(jnp.log(kp), np.log(self._k_pivot_grid), jnp.log(pknow))) / s ** 3
         self.Ap = Ap
-        self.f_sqrt_Ap = fsigma8 / sigma8 * Ap ** 0.5
+        self.f_sqrt_Ap = f * Ap ** 0.5
         self.df = self.f_sqrt_Ap / self._f_sqrt_Ap_fid
         self.dA = self.Ap / self._Ap_fid
 

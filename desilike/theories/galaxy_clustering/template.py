@@ -1806,13 +1806,15 @@ class ScalingScalars(Calculator):
         from cosmoprimo import constants
         self.z = float(z)
         requirements = {
-            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self.z}, {'of': 'theta_cb', 'z': self.z}],
+            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self.z}],
             'fourier.sigma_rz': [{'of': 'delta_cb', 'z': self.z, 'r': np.array(self._sigma_r_nodes)}],
             'background.efunc': [{'z': self.z}],
             'background.comoving_transverse_distance': [{'z': self.z}],
         }
         if self._growth_mode == 'background':
             requirements['background.growth_rate'] = [{'z': self.z}]
+        else:  # IDE MOD: theta_cb only where __call__ reads it (an IDE cosmology on custom networks serves none)
+            requirements['fourier.sigma8_z'].append({'of': 'theta_cb', 'z': self.z})
         self.cosmo.add_requirements(requirements)
         self._fiducial = _get_fiducial(fiducial)
         self._DH_fid = float(constants.c / 1e3 / (100. * self._fiducial.efunc(self.z)))

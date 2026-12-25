@@ -791,6 +791,31 @@ class TestACECosmologyCustomLeaves:
             with pytest.raises(ValueError, match=r'comoving_radial_distance.*flat'):
                 build(cosmo)
 
+    def test_table_comoving_radial_distance_curvature(self, jaxace, ide_emulator_dir):
+        """D_C = D_M of the table needs a flat cosmology whatever carries Omega_k: a namespaced parameter (found by basename) or, with no
+        Omega_k parameter, the cosmology's own, its fiducial's."""
+        from cosmoprimo.fiducial import DESI
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter, VariableCollection
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        def cosmology(fiducial='DESI', omega_k=None):
+            cosmo = ACECosmology(engine={'fourier': 'ide', 'background': 'ide'}, base_dir=ide_emulator_dir, fiducial=fiducial)
+            params = VariableCollection([param for param in get_params(cosmo) if param.basename != 'Omega_k'])
+            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+            if omega_k is not None:
+                params.set(Parameter('Omega_k', namespace='cosmo', value=omega_k, fixed=True))
+            cosmo.update(params=params, requirements={'background.comoving_radial_distance': [{'z': np.array([0.3, 1.2])}]})
+            return cosmo
+
+        for cosmo in (cosmology(omega_k=0.01), cosmology(fiducial=DESI(Omega_k=0.01))):
+            with pytest.raises(ValueError, match=r'comoving_radial_distance.*flat'):
+                build(cosmo)
+        for cosmo in (cosmology(omega_k=0.), cosmology()):
+            pipe = build(cosmo)
+            pipe({param.name: float(param._value) for param in get_params(cosmo)})
+            assert np.all(np.isfinite(cosmo.get('background.comoving_radial_distance', z=np.array([0.3, 1.2]))))
+
     def test_rs_drag(self, jaxace, ide_emulator_dir):
         """A scalar leaf without z: the requested output, with or without z."""
         cosmo, values = self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None})

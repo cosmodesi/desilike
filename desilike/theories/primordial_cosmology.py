@@ -1888,8 +1888,6 @@ class ACECosmology(PrimordialCosmology):
         self._ace_emulator_key = next((key for key, metadata in self._emulator_metadata.items() if metadata.get('kind') == 'jaxace'), None)
         self._loaded_emulators = {}
         self._method_emulator_matching = {}
-        # Load emulators for requirements already registered before __post_init__ (e.g. derived params).
-        self._load_emulators_for_new_requirements()
         self._conversion = conversion
         if self._conversion == 'cosmoprimo':
             # Build (or resolve) the fiducial once, forcing ``engine`` so that subsequent
@@ -1901,6 +1899,9 @@ class ACECosmology(PrimordialCosmology):
         self._filter_fiducial = _get_fiducial(fiducial).clone(engine='ace')
         self._filter_params = frozenset(self._filter_fiducial.get_default_params(include_conflicts=True))
         self._bao_filters = {}
+        # Load emulators for requirements already registered before __post_init__ (e.g. derived params); after the fiducial,
+        # which the D_C check reads (IDE MOD).
+        self._load_emulators_for_new_requirements()
 
     def add_requirements(self, requirements):
         super().add_requirements(requirements)
@@ -2018,11 +2019,17 @@ class ACECosmology(PrimordialCosmology):
                 if not found and method_key in _TABLE_DERIVED:
                     for emulator_key, metadata in self._emulator_metadata.items():
                         if metadata.get('leaf', None) == 'table' and _TABLE_DERIVED[method_key] in metadata['outputs']:
-                            if method_key == 'background.comoving_radial_distance' and 'Omega_k' in self.params:
-                                omega_k = self.params['Omega_k']
-                                if not omega_k.fixed or omega_k.value != 0.:
+                            if method_key == 'background.comoving_radial_distance':
+                                # Omega_k: the parameter's (by basename) or, with no Omega_k parameter, the cosmology's own, which
+                                # is its fiducial's under conversion='cosmoprimo' and 0 under 'jaxace' (flat w0waCDM)
+                                omega_k_param = next((param for param in self.params if param.basename == 'Omega_k'), None)
+                                if omega_k_param is None:
+                                    omega_k = self._fiducial['Omega_k'] if self._conversion == 'cosmoprimo' else 0.
+                                else:
+                                    omega_k = omega_k_param.value if omega_k_param.fixed else 'varied'
+                                if omega_k != 0.:
                                     raise ValueError(f'{method_key} is served by {emulator_key} as its D_M, which is D_C only for a flat cosmology: '
-                                                     f'fix Omega_k at 0 (it is {"varied" if not omega_k.fixed else omega_k.value})')
+                                                     f'fix Omega_k at 0 (it is {omega_k})')
                             if emulator_key not in self._loaded_emulators:
                                 self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
                             self._method_emulator_matching[method_key] = emulator_key

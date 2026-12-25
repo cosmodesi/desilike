@@ -1416,6 +1416,10 @@ _TABLE_DERIVED = {'background.Omega_b': 'background.efunc',
                   'background.luminosity_distance': 'background.comoving_transverse_distance',
                   'background.comoving_radial_distance': 'background.comoving_transverse_distance'}
 
+# IDE MOD: requirements a scalar leaf taking no z serves from another of its outputs: the total-matter sigma8 at z = 0 (the derived
+# sigma8_m) is CAMB's sigma8, a 'params.sigma8' leaf, at z = 0 only (checked at build).
+_SCALAR_DERIVED = {'fourier.sigma8_z.delta_m.delta_m': 'params.sigma8'}
+
 # The background quantities ACECosmology computes analytically (_ace_background) when no emulator serves them.
 _ACE_BACKGROUND = ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
                    'background.luminosity_distance', 'background.growth_factor', 'background.growth_rate')
@@ -2014,6 +2018,15 @@ class ACECosmology(PrimordialCosmology):
                             self._warn_uncovered_params(emulator_key, method_key)
                             found = True
                             break
+                if not found and method_key in _SCALAR_DERIVED:
+                    for emulator_key, metadata in self._emulator_metadata.items():
+                        if metadata.get('leaf', None) == 'scalar' and 'z' not in metadata['inputs'] and _SCALAR_DERIVED[method_key] in metadata['outputs']:
+                            if emulator_key not in self._loaded_emulators:
+                                self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
+                            self._method_emulator_matching[method_key] = emulator_key
+                            self._warn_uncovered_params(emulator_key, method_key)
+                            found = True
+                            break
                 if not found:
                     if method_key in _ACE_BACKGROUND and any(metadata.get('leaf', None) == 'table' and
                                                              any(output.startswith('background.') for output in metadata['outputs'])
@@ -2043,6 +2056,8 @@ class ACECosmology(PrimordialCosmology):
                 raise NotImplementedError(f"non-linear 'fourier.pk' (HMCode2020) is served for of='delta_m' (and 'phi_plus_psi') by a packaged "
                                           f'jaxmapse emulator only, not {method_key} by {emulator_key!r}')
             if metadata.get('kind', None) is None:
+                if method_key in _SCALAR_DERIVED and metadata['leaf'] == 'scalar' and np.any(np.asarray(spec['z']) != 0.):
+                    raise ValueError(f'{method_key} is served by {emulator_key} ({_SCALAR_DERIVED[method_key]}) at z = 0 only, not at z = {spec["z"]}')
                 continue
             if metadata['kind'] == 'jaxcapse' and spec['static'].get('ellmax', 0) > metadata['ellmax']:
                 raise ValueError(f"requested ellmax={spec['static']['ellmax']} for {method_key} exceeds "
@@ -2350,7 +2365,7 @@ class ACECosmology(PrimordialCosmology):
                 # Scalar leaf, e.g. sigma8_z or thermodynamics.rs_drag. One sample per network call (vmapped over z), as a
                 # postprocessing may assume one; then the requested output.
                 outputs = self._emulator_metadata[emulator_key]['outputs']
-                output_index = outputs.index(_served_output(method_key, outputs))
+                output_index = outputs.index(_served_output(method_key, outputs) or _SCALAR_DERIVED[method_key])
                 if 'z' in input_names:
                     _check_leaf_z(method_key, spec['z'], self._emulator_metadata[emulator_key].get('z_range', None))
                     z = jnp.asarray(spec['z'])

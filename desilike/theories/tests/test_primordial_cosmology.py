@@ -890,6 +890,26 @@ class TestACECosmologyCustomLeaves:
         _, deriveds = pipe(values, return_derived=True)
         assert np.isclose(float(deriveds['rs_drag']), 1000. * values['omega_b'] + values['beta'])
 
+    def test_derived_sigma8_m(self, jaxace, ide_emulator_dir):
+        """The derived sigma8_m (total matter, z = 0) is served by a 'params.sigma8' leaf (CAMB's sigma8); other redshifts raise."""
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        _write_leaf(ide_emulator_dir / 'ide' / 'sigma8', ['logA', 'n_s', 'H0', 'omega_b', 'omega_cdm', 'beta'], ['params.sigma8'], 1,
+                    'import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n    return jnp.array([0.8 + input_params[5]])\n')
+        cosmo = ACECosmology(engine={'fourier': 'ide', 'background': 'ide'}, base_dir=ide_emulator_dir, fiducial='DESI')
+        params = get_params(cosmo)
+        params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+        params.set(Parameter('sigma8_m', value=0., derived=True))
+        cosmo.update(params=params)
+        pipe = build(cosmo)
+        values = {param.name: float(param._value) for param in get_params(cosmo)}
+        _, deriveds = pipe(values, return_derived=True)
+        assert np.isclose(float(deriveds['sigma8_m']), 0.8 + values['beta'], rtol=1e-12)
+        with pytest.raises(ValueError, match='z = 0 only'):
+            self._run(ide_emulator_dir, {'fourier.sigma8_z': [{'of': 'delta_m', 'z': 0.5}]})
+
     def test_pk_z_beyond_range(self, jaxace, ide_emulator_dir):
         """A pk leaf asked beyond the redshifts it was trained on raises, rather than extrapolating."""
         with pytest.raises(ValueError, match='beyond the emulator training range'):

@@ -1420,6 +1420,17 @@ _TABLE_DERIVED = {'background.Omega_b': 'background.efunc',
 # sigma8_m) is CAMB's sigma8, a 'params.sigma8' leaf, at z = 0 only (checked at build).
 _SCALAR_DERIVED = {'fourier.sigma8_z.delta_m.delta_m': 'params.sigma8'}
 
+
+def _scalar_derived_output(method_key, metadata):
+    """The output (see :data:`_SCALAR_DERIVED`) through which a custom scalar leaf taking no z (*metadata*, see
+    :func:`_find_custom_metadata`) serves *method_key*, when it does not serve it itself; ``None`` otherwise."""
+    output = _SCALAR_DERIVED.get(method_key)
+    if (metadata.get('leaf', None) == 'scalar' and 'z' not in metadata['inputs'] and output in metadata['outputs']
+            and _served_output(method_key, metadata['outputs']) is None):
+        return output
+    return None
+
+
 # The background quantities ACECosmology computes analytically (_ace_background) when no emulator serves them.
 _ACE_BACKGROUND = ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
                    'background.luminosity_distance', 'background.growth_factor', 'background.growth_rate')
@@ -2020,7 +2031,7 @@ class ACECosmology(PrimordialCosmology):
                             break
                 if not found and method_key in _SCALAR_DERIVED:
                     for emulator_key, metadata in self._emulator_metadata.items():
-                        if metadata.get('leaf', None) == 'scalar' and 'z' not in metadata['inputs'] and _SCALAR_DERIVED[method_key] in metadata['outputs']:
+                        if _scalar_derived_output(method_key, metadata) is not None:
                             if emulator_key not in self._loaded_emulators:
                                 self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
                             self._method_emulator_matching[method_key] = emulator_key
@@ -2056,8 +2067,9 @@ class ACECosmology(PrimordialCosmology):
                 raise NotImplementedError(f"non-linear 'fourier.pk' (HMCode2020) is served for of='delta_m' (and 'phi_plus_psi') by a packaged "
                                           f'jaxmapse emulator only, not {method_key} by {emulator_key!r}')
             if metadata.get('kind', None) is None:
-                if method_key in _SCALAR_DERIVED and metadata['leaf'] == 'scalar' and np.any(np.asarray(spec['z']) != 0.):
-                    raise ValueError(f'{method_key} is served by {emulator_key} ({_SCALAR_DERIVED[method_key]}) at z = 0 only, not at z = {spec["z"]}')
+                output = _scalar_derived_output(method_key, metadata)
+                if output is not None and np.any(np.asarray(spec['z']) != 0.):
+                    raise ValueError(f'{method_key} is served by {emulator_key} from its {output}, at z = 0 only, not at z = {spec["z"]}')
                 continue
             if metadata['kind'] == 'jaxcapse' and spec['static'].get('ellmax', 0) > metadata['ellmax']:
                 raise ValueError(f"requested ellmax={spec['static']['ellmax']} for {method_key} exceeds "

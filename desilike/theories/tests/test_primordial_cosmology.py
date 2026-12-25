@@ -910,6 +910,17 @@ class TestACECosmologyCustomLeaves:
         with pytest.raises(ValueError, match='z = 0 only'):
             self._run(ide_emulator_dir, {'fourier.sigma8_z': [{'of': 'delta_m', 'z': 0.5}]})
 
+    @pytest.mark.parametrize('inputs', [['z', 'H0', 'beta'], ['H0', 'beta']])
+    def test_scalar_serving_delta_m(self, jaxace, ide_emulator_dir, inputs):
+        """A scalar leaf serving sigma8_z of delta_m itself is not the sigma8_m route (params.sigma8, z = 0 only): served at z = 0.5, with
+        z as an input or without (z-independent, as for any scalar leaf), as before that route."""
+        postprocessing = ('import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n'
+                          f'    return jnp.array([{"input_params[0] + " if "z" in inputs else ""}10. * input_params[-1], 0., 0.])[:1]\n')
+        _write_leaf(ide_emulator_dir / 'delta_m' / 'sigma8', inputs, ['fourier.sigma8_z.delta_m.delta_m'], 3, postprocessing)
+        cosmo, values = self._run(ide_emulator_dir, {'fourier.sigma8_z': [{'of': 'delta_m', 'z': 0.5}]}, engine='delta_m')
+        expected = (0.5 if 'z' in inputs else 0.) + 10. * values['beta']
+        assert np.isclose(float(cosmo.get('fourier.sigma8_z', of='delta_m', z=0.5)), expected, rtol=1e-12)
+
     def test_pk_z_beyond_range(self, jaxace, ide_emulator_dir):
         """A pk leaf asked beyond the redshifts it was trained on raises, rather than extrapolating."""
         with pytest.raises(ValueError, match='beyond the emulator training range'):

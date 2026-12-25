@@ -26,8 +26,8 @@ def find_engine(run_dir):
         pytest.importorskip(module)
     engines = sorted(path for path in (run_dir / 'emulators').glob('*') if (path / 'background' / 'z.npy').is_file()
                      and 'output' in json.loads((path / 'background' / 'nn_setup.json').read_text()).get('emulator_description', {}))
-    if len(engines) != 1 or not (run_dir / 'samples').is_dir():
-        pytest.skip(f'no finalized isitide run under {run_dir}')
+    if len(engines) != 1 or not (run_dir / 'samples').is_dir() or not (Path(str(run_dir / 'samples') + '_grids') / 'z_bg.npy').is_file():
+        pytest.skip(f'no finalized isitide run (engine, samples and their grids) under {run_dir}')
     return engines[0].parent, engines[0].name
 
 

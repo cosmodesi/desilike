@@ -1410,8 +1410,15 @@ def _parse_linear_constraint(text):
     return names, float(match.group(2))
 
 
-# Requirements a table leaf serves from another of its rows: Omega_b(z) = omega_b (1 + z)^3 / (h E(z))^2 (uncoupled baryons).
-_TABLE_DERIVED = {'background.Omega_b': 'background.efunc'}
+# Requirements a table leaf serves from another of its rows: Omega_b(z) = omega_b (1 + z)^3 / (h E(z))^2 (uncoupled baryons);
+# IDE MOD: D_L = (1 + z) D_M (whatever the curvature) and D_C = D_M (flat, checked at build), not the uncoupled analytic ones.
+_TABLE_DERIVED = {'background.Omega_b': 'background.efunc',
+                  'background.luminosity_distance': 'background.comoving_transverse_distance',
+                  'background.comoving_radial_distance': 'background.comoving_transverse_distance'}
+
+# The background quantities ACECosmology computes analytically (_ace_background) when no emulator serves them.
+_ACE_BACKGROUND = ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
+                   'background.luminosity_distance', 'background.growth_factor', 'background.growth_rate')
 
 
 def _find_custom_metadata(leaf_dir):
@@ -1477,6 +1484,8 @@ def _table_value(method_key, outputs, z_grid, rows, z, get_param):
     value = jnp.reshape(interpax.interp1d(np.clip(np.ravel(x), x_grid[0], x_grid[-1]), x_grid, row, method='cubic'), z.shape)
     if method_key == 'background.Omega_b':
         value = get_param('omega_b') * (1. + z)**3 / (get_param('h') * value)**2
+    if method_key == 'background.luminosity_distance':
+        value = (1. + z) * value
     return value
 
 
@@ -1605,8 +1614,9 @@ class ACECosmology(PrimordialCosmology):
 
     Background quantities (``background.efunc``, ``background.comoving_transverse_distance``,
     ``background.growth_factor`` / ``growth_rate``, ...) are computed analytically with
-    :mod:`jaxace`'s ``w0waCDMCosmology``; everything else is served by trained emulators,
-    selected through *engine*:
+    :mod:`jaxace`'s ``w0waCDMCosmology`` -- unless a custom background table serves them, which
+    then serves them alone (what it cannot derive from its rows raises); everything else is
+    served by trained emulators, selected through *engine*:
 
     * a directory name under *base_dir* (custom emulators, one subdirectory per network, each
       with an ``nn_setup.json`` declaring desilike-style ``input`` / ``output`` metadata),
@@ -1993,6 +2003,11 @@ class ACECosmology(PrimordialCosmology):
                 if not found and method_key in _TABLE_DERIVED:
                     for emulator_key, metadata in self._emulator_metadata.items():
                         if metadata.get('leaf', None) == 'table' and _TABLE_DERIVED[method_key] in metadata['outputs']:
+                            if method_key == 'background.comoving_radial_distance' and 'Omega_k' in self.params:
+                                omega_k = self.params['Omega_k']
+                                if not omega_k.fixed or omega_k.value != 0.:
+                                    raise ValueError(f'{method_key} is served by {emulator_key} as its D_M, which is D_C only for a flat cosmology: '
+                                                     f'fix Omega_k at 0 (it is {"varied" if not omega_k.fixed else omega_k.value})')
                             if emulator_key not in self._loaded_emulators:
                                 self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
                             self._method_emulator_matching[method_key] = emulator_key
@@ -2000,6 +2015,13 @@ class ACECosmology(PrimordialCosmology):
                             found = True
                             break
                 if not found:
+                    if method_key in _ACE_BACKGROUND and any(metadata.get('leaf', None) == 'table' and
+                                                             any(output.startswith('background.') for output in metadata['outputs'])
+                                                             for metadata in self._emulator_metadata.values()):
+                        # IDE MOD: a custom background table serves the background (e.g. a coupled IDE one): what it does not serve is not
+                        # mixed in from the analytic, uncoupled one. (background.age is not in _ACE_BACKGROUND: it stays analytic.)
+                        raise NotImplementedError(f'{method_key} is not served by the custom background table of this engine '
+                                                  '(it would fall back on the analytic background of cosmoprimo / jaxace)')
                     name = method_key[len('params.'):]
                     model_params = self._model_params()
                     if model_params and (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
@@ -2158,9 +2180,7 @@ class ACECosmology(PrimordialCosmology):
             kind = self._emulator_metadata[emulator_key].get('kind', None) if emulator_key is not None else None
             leaf = self._emulator_metadata[emulator_key].get('leaf', None) if emulator_key is not None else None
             if emulator is None:
-                if method_key in ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
-                                  'background.luminosity_distance', 'background.growth_factor',
-                                  'background.growth_rate'):
+                if method_key in _ACE_BACKGROUND:
                     result = _ace_background(method_key, _kw_coords['z'], self._background_engine,
                                              cosmoprimo_cosmo=cosmoprimo_cosmo,
                                              jaxace_cosmo=jaxace_cosmo)

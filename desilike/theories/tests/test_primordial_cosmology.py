@@ -766,6 +766,31 @@ class TestACECosmologyCustomLeaves:
         with pytest.raises(ValueError, match='beyond the emulator training range'):
             self._run(ide_emulator_dir, {'background.efunc': [{'z': 60.}]})
 
+    def test_table_distances(self, jaxace, ide_emulator_dir):
+        """At a coupled point, D_L = (1 + z) D_M and D_C = D_M (flat) come from the background table, not from the uncoupled analytic
+        background (cosmoprimo / jaxace); what the table cannot serve (the growth factor) raises, and so does D_C unless Omega_k is
+        fixed at 0."""
+        from desilike.base import build, get_params
+
+        z = np.array([0.3, 1.2, 2.3])
+        names = ['background.comoving_transverse_distance', 'background.luminosity_distance', 'background.comoving_radial_distance']
+        cosmo, values = self._run(ide_emulator_dir, {name: [{'z': z}] for name in names}, beta=0.3)
+        namespace = {}
+        exec(_TABLE_SOURCE, namespace)
+        distance = np.asarray(namespace['rows'](np.array([100. * values['h'], values['omega_b'], values['omega_cdm'], 0.3]), z))[1]
+        np.testing.assert_allclose(cosmo.get('background.comoving_transverse_distance', z=z), distance, rtol=1e-5)
+        np.testing.assert_allclose(cosmo.get('background.luminosity_distance', z=z), (1. + z) * distance, rtol=1e-5)
+        np.testing.assert_allclose(cosmo.get('background.comoving_radial_distance', z=z), distance, rtol=1e-5)
+        with pytest.raises(NotImplementedError, match=r'background\.growth_factor is not served by the custom background table'):
+            self._run(ide_emulator_dir, {'background.growth_factor': [{'z': z}]})
+        for update in ({'fixed': False}, {'value': 0.01}):
+            cosmo = self._cosmology(ide_emulator_dir, requirements={'background.comoving_radial_distance': [{'z': z}]})
+            params = get_params(cosmo)
+            params['Omega_k'].update(**update)
+            cosmo.update(params=params)
+            with pytest.raises(ValueError, match=r'comoving_radial_distance.*flat'):
+                build(cosmo)
+
     def test_rs_drag(self, jaxace, ide_emulator_dir):
         """A scalar leaf without z: the requested output, with or without z."""
         cosmo, values = self._run(ide_emulator_dir, {'thermodynamics.rs_drag': None})
@@ -800,9 +825,9 @@ class TestACECosmologyCustomLeaves:
         assert float(cosmo.training_range.value) > 0.
 
     def test_blind_fallback_warns(self, jaxace, ide_emulator_dir):
-        """A requirement no emulator serves falls back on cosmoprimo, which ignores beta -- and says so."""
+        """Without a background table, a requirement no emulator serves falls back on cosmoprimo, which ignores beta -- and says so."""
         with pytest.warns(UserWarning, match=r"background.luminosity_distance is not served by any emulator.*\['beta'\]"):
-            self._run(ide_emulator_dir, {'background.luminosity_distance': [{'z': 1.}], 'background.efunc': [{'z': 1.}]})
+            self._run(ide_emulator_dir, {'background.luminosity_distance': [{'z': 1.}], 'background.efunc': [{'z': 1.}]}, engine='scalars')
 
     def test_missing_engine_raises(self, jaxace, ide_emulator_dir):
         """An engine that is neither a directory under base_dir nor a packaged emulator raises, rather than falling back on cosmoprimo."""

@@ -1504,6 +1504,66 @@ def _table_value(method_key, outputs, z_grid, rows, z, get_param):
     return value
 
 
+class _FencedNetwork:
+    """A trained network (a jaxace ``FlaxEmulator``) whose output XLA cannot fuse into the operation that follows.
+
+    Works around an XLA miscompilation on GPU with cuBLASLt on (``--xla_gpu_enable_cublaslt=true``, which the cosmodesi
+    environment sets; seen with jax / jaxlib 0.9.1, cuBLAS 12.9, A100): ``(x @ W + b) * c``, with ``c`` a compile-time
+    constant scalar and ``x`` of two rows or more, becomes one cuBLASLt matmul that adds ``b`` in its BIAS epilogue and takes
+    ``c`` as its alpha -- and cuBLASLt computes ``alpha * (x @ W) + b``: ``b`` comes out unscaled. A network's last Dense
+    layer followed by its output de-normalisation (jaxace's ``inv_maximin``) is that pattern whenever the network has one
+    output range for all its outputs, as the custom P_cb / P_nowiggle networks do (one range for all PCA coefficients), and
+    is run at several redshifts (or cosmologies) at once: P_cb came out wrong by factors of up to 100 (camb-emu) and by
+    25-40% (IDE). An optimisation barrier on the network output keeps the multiply out of the matmul.
+    """
+
+    def __init__(self, network):
+        self.network = network
+
+    def _run_single(self, input_data):  # what jaxace's GenericEmulator calls
+        return jax.lax.optimization_barrier(self.network._run_single(input_data))
+
+    def run_emulator(self, input_data):  # what jaxmapse's TransferFunctionEmulator and jaxcapse's MLP call
+        return jax.lax.optimization_barrier(self.network.run_emulator(input_data))
+
+    def __getattr__(self, name):  # everything else from the network (and no recursion on a copy made without __init__)
+        network = self.__dict__.get('network', None)
+        if network is None:
+            raise AttributeError(name)
+        return getattr(network, name)
+
+
+_FENCE_CHECKED = []
+
+
+def _fence_networks(emulators):
+    """Put the trained network of *emulators* (one emulator or a dict of them, as loaded from files by
+    :meth:`ACECosmology._load_emulator`) behind :class:`_FencedNetwork`; returns *emulators*.
+
+    The first time, on a GPU, check the miscompilation on this XLA: raise if the fence does not hold, and warn if the
+    unfenced pattern is miscompiled, as any other JAX code of the process with that pattern is then wrong too.
+    """
+    for emulator in (emulators.values() if isinstance(emulators, dict) else [emulators]):
+        name = 'emulator' if hasattr(emulator, 'emulator') else 'trained_emulator'  # jaxcapse's MLP / jaxmapse, jaxace
+        if not isinstance(getattr(emulator, name), _FencedNetwork):
+            setattr(emulator, name, _FencedNetwork(getattr(emulator, name)))
+    if not _FENCE_CHECKED and jax.default_backend() == 'gpu':
+        _FENCE_CHECKED.append(True)
+        rng = np.random.default_rng(42)
+        x, weight, bias = rng.normal(size=(2, 8)), rng.normal(size=(8, 4)), rng.normal(size=4)
+        expected = (x @ weight + bias) * 100.
+        fenced = jax.jit(lambda x: jax.lax.optimization_barrier(x @ weight + bias) * 100.)(x)
+        if not np.allclose(fenced, expected, rtol=1e-2):
+            raise RuntimeError('this XLA miscompiles (x @ W + b) * c on GPU even behind an optimization barrier, so the '
+                               'emulator networks would be wrong (see desilike.theories.primordial_cosmology._FencedNetwork): '
+                               'set XLA_FLAGS="$XLA_FLAGS --xla_gpu_enable_cublaslt=false" before starting Python')
+        if not np.allclose(jax.jit(lambda x: (x @ weight + bias) * 100.)(x), expected, rtol=1e-2):
+            warnings.warn('this XLA (cuBLASLt on) miscompiles (x @ W + b) * c on GPU, with c a constant scalar: ACECosmology\'s '
+                          'networks are protected, but other JAX code of this process may be wrong; XLA_FLAGS="$XLA_FLAGS '
+                          '--xla_gpu_enable_cublaslt=false" avoids it everywhere')
+    return emulators
+
+
 def _ace_background(method_key, z, backend='cosmoprimo', cosmoprimo_cosmo=None, jaxace_cosmo=None):
     """Background quantities for the ACE engine, from cosmoprimo or from jaxace.
 
@@ -1920,14 +1980,14 @@ class ACECosmology(PrimordialCosmology):
             # jaxcapse per-spectrum dict below); pre/postprocessing resolve from the files
             # shipped inside each artifact component directory.
             root = Path(jaxmapse.artifact_path(emulator_key))
-            return {'delta_m': jaxmapse.load_emulator(str(root / 'Pk_lin_mm')),
-                    'delta_cb': jaxmapse.load_emulator(str(root / 'Pk_lin_cb'))}
+            return _fence_networks({'delta_m': jaxmapse.load_emulator(str(root / 'Pk_lin_mm')),
+                                    'delta_cb': jaxmapse.load_emulator(str(root / 'Pk_lin_cb'))})
         if kind == 'jaxcapse':
             import jaxcapse
             if 'spectra' in metadata:
                 # Local Capse-style directory: emulator_key is the directory path,
                 # holding one network subdirectory per spectrum.
-                return {name: jaxcapse.load_emulator(str(Path(emulator_key) / name)) for name in metadata['spectra']}
+                return _fence_networks({name: jaxcapse.load_emulator(str(Path(emulator_key) / name)) for name in metadata['spectra']})
             # Packaged set: dict of per-spectrum MLPs ('TT', 'TE', 'EE', 'PP'), auto-loaded at
             # import unless JAXCAPSE_NO_AUTO_DOWNLOAD is set, in which case entries are None.
             emulators = jaxcapse.trained_emulators.get(emulator_key, {})
@@ -1945,7 +2005,7 @@ class ACECosmology(PrimordialCosmology):
         else:
             import jaxace
             emulator = jaxace.load_trained_emulator(emulator_key)
-        return emulator
+        return _fence_networks(emulator)
 
     def _model_params(self):
         """Varied parameters that only custom emulators know (e.g. an IDE ``beta``): cosmoprimo and jaxace ignore them."""

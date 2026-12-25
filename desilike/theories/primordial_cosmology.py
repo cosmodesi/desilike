@@ -1918,6 +1918,12 @@ class ACECosmology(PrimordialCosmology):
         if background_engine not in ('cosmoprimo', 'jaxace'):
             raise ValueError("background_engine must be 'cosmoprimo' or 'jaxace', not "
                              f'{background_engine!r}')
+        # B-084: theta_MC_100 is not converted to h here (it is not among the analytic cosmology's inputs, and would need a background
+        # solve): sampled in place of h, or varied beside a fixed h, it was ignored and the networks got the fiducial's H0. Refuse it.
+        theta = next((param for param in self.params if param.basename == 'theta_MC_100'), None)
+        if theta is not None and (not theta.fixed or not {param.basename for param in self.params} & {'h', 'H0'}):
+            raise NotImplementedError('ACECosmology does not convert theta_MC_100 to h: it would be ignored (the networks would get the '
+                                      "fiducial's H0); sample h (or H0) instead")
         self._background_engine = background_engine
         self._engine = str(engine)
         if base_dir is not None:

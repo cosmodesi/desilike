@@ -978,6 +978,30 @@ class TestACECosmologyCustomLeaves:
         with pytest.raises(NotImplementedError, match=r"params\.theta_MC_100.*not the model's"):
             build(cosmology({'params.theta_MC_100': None}))
 
+    @pytest.mark.parametrize('engine', ['ide', 'scalars'])
+    def test_theta_mc_100_not_ignored(self, jaxace, ide_emulator_dir, engine):
+        """ACECosmology does not convert theta_MC_100 to h: sampled in place of h (or varied beside a fixed one) the networks got the
+        fiducial's H0 whatever its value (B-084). It raises at build rather than being ignored; with h sampled it is not a parameter."""
+        from desilike.base import build, get_params
+        from desilike.parameter import Parameter, VariableCollection
+        from desilike.theories.primordial_cosmology import ACECosmology
+
+        def cosmology(swap):
+            cosmo = ACECosmology(engine={'fourier': engine, 'background': engine}, base_dir=ide_emulator_dir, fiducial='DESI')
+            params = VariableCollection([param for param in get_params(cosmo) if not (swap == 'replace' and param.basename == 'h')])
+            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
+            if swap is not None:
+                if swap == 'beside':
+                    params['h'].update(fixed=True)
+                params.set(Parameter('theta_MC_100', value=1.0411, prior={'dist': 'uniform', 'limits': [1.03, 1.05]}))
+            cosmo.update(params=params, requirements={'background.efunc': [{'z': 1.}]} if engine == 'ide' else {'fourier.sigma8_z': [{'of': 'delta_cb', 'z': 0.5}]})
+            return cosmo
+
+        for swap in ['replace', 'beside']:
+            with pytest.raises(NotImplementedError, match='theta_MC_100'):
+                build(cosmology(swap))
+        build(cosmology(None))
+
     def test_ide_kernel_coefficients_gradient(self, jaxace, ide_emulator_dir):
         """IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
         pytest.importorskip('fkptjax')

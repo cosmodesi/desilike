@@ -1489,14 +1489,15 @@ def _check_leaf_z(method_key, z, z_range):
 
 
 def _table_value(method_key, outputs, z_grid, rows, z, get_param):
-    """*method_key* at *z* from a table leaf's *rows* (one per output, on *z_grid*): cubic in ln(1 + z), or derived from
+    """*method_key* at *z* from a table leaf's *rows* (one per output, on *z_grid*): a cubic spline in ln(1 + z), or derived from
     another row (see :data:`_TABLE_DERIVED`). *z* (a requirement coordinate, so concrete) must lie on the grid."""
     import interpax
     z = np.asarray(z, dtype='f8')
     x_grid, x = np.log1p(z_grid), np.log1p(z)
     _check_leaf_z(method_key, z, (z_grid[0], z_grid[-1]))
     row = rows[outputs.index(_TABLE_DERIVED.get(method_key, method_key))]
-    value = jnp.reshape(interpax.interp1d(np.clip(np.ravel(x), x_grid[0], x_grid[-1]), x_grid, row, method='cubic'), z.shape)
+    # IDE MOD: a C2 (not-a-knot) spline: the local C1 'cubic' erred by 1e-3 in the first interval (D_L at z = 0.01, B-072)
+    value = jnp.reshape(interpax.interp1d(np.clip(np.ravel(x), x_grid[0], x_grid[-1]), x_grid, row, method='cubic2'), z.shape)
     if method_key == 'background.Omega_b':
         value = get_param('omega_b') * (1. + z)**3 / (get_param('h') * value)**2
     if method_key == 'background.luminosity_distance':

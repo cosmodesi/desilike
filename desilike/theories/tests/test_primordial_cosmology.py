@@ -791,6 +791,18 @@ class TestACECosmologyCustomLeaves:
             with pytest.raises(ValueError, match=r'comoving_radial_distance.*flat'):
                 build(cosmo)
 
+    def test_table_low_z(self, jaxace, ide_emulator_dir):
+        """In the table's first z interval (0 to 0.0204 on the isitide grid), D_M and D_L = (1 + z) D_M follow the row to 1e-5: a
+        local ('cubic') spline erred there by 1e-3 at z = 0.01 (B-072)."""
+        z = np.array([0.003, 0.005, 0.0075, 0.01, 0.015, 0.02])
+        names = ['background.comoving_transverse_distance', 'background.luminosity_distance']
+        cosmo, values = self._run(ide_emulator_dir, {name: [{'z': z}] for name in names}, beta=0.3)
+        namespace = {}
+        exec(_TABLE_SOURCE, namespace)
+        distance = np.asarray(namespace['rows'](np.array([100. * values['h'], values['omega_b'], values['omega_cdm'], 0.3]), z))[1]
+        np.testing.assert_allclose(cosmo.get('background.comoving_transverse_distance', z=z), distance, rtol=1e-5)
+        np.testing.assert_allclose(cosmo.get('background.luminosity_distance', z=z), (1. + z) * distance, rtol=1e-5)
+
     def test_table_comoving_radial_distance_curvature(self, jaxace, ide_emulator_dir):
         """D_C = D_M of the table needs a flat cosmology whatever carries Omega_k: a namespaced parameter (found by basename) or, with no
         Omega_k parameter, the cosmology's own, its fiducial's."""

@@ -832,9 +832,11 @@ class Posterior(Calculator):
                 # only the alpha-dependent nodes (Tracer + downstream).  Called directly via
                 # _run_graph_fn, bypassing @custom_jvp, so JAX's native forward-mode AD traces
                 # through these only.
+                stage_i_flat = leaves_of(stage_i_ids)
+
                 def thin_group_fn(alpha_vec,
                                    _pipe=group_theory_pipe, _unpack=_unpack_alpha,
-                                   _s1_ids=stage_i_ids, _s1_flat=leaves_of(stage_i_ids)):
+                                   _s1_ids=stage_i_ids, _s1_flat=stage_i_flat):
                     return_val, _, _ = _pipe._run_graph_fn(_unpack(alpha_vec),
                                                            stage_i_ids=_s1_ids, stage_i_flat=_s1_flat)
                     return return_val
@@ -1515,13 +1517,12 @@ def _build_graph_call_fn(pipeline):
         if (output is not None and root_state is not None
                 and 'last_output' in root_state and not root_state.get('was_called', True)):
             return_val = root_state['last_output']
+        elif output is not None:
+            return_val = output()
+        elif root_ids:
+            return_val = tuple(root_results.get(id(node)) for node in root)
         else:
-            if output is not None:
-                return_val = output()
-            elif root_ids:
-                return_val = tuple(root_results.get(id(node)) for node in root)
-            else:
-                return_val = result
+            return_val = result
         # Capture derived (incl. solved) values before the tracing restore below
         # overwrites _value back to the pre-call snapshot.
         derived_dict = {p.name: p._value for p in derived_params}

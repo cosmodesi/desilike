@@ -1726,10 +1726,10 @@ def test_marginalization_evaluates_the_shared_theory_once(external):
 
     value, derived = jax.jit(lambda omega: pipe({'omega': omega}, return_derived=True))(0.35)
     distance = 0.35 ** 0.55 * np.asarray(K)
-    expected = -np.sum(distance ** 2) ** 2 - 0.5 * np.sum((DATA - distance) ** 2) / 0.1 ** 2
+    residual = np.asarray(DATA) - distance
+    expected = -np.sum(distance ** 2) ** 2 - 0.5 * residual @ residual / 0.1 ** 2
     design = np.asarray(K) ** 2
     fisher = design @ design / 0.1 ** 2 + 1. / 0.7 ** 2
-    residual = np.asarray(DATA) - distance
     shift = design @ residual / 0.1 ** 2 + 0.1 / 0.7 ** 2
     expected += 2. * (-0.5 * residual @ residual / 0.1 ** 2 - 0.5 * (0.1 / 0.7) ** 2 + 0.5 * shift ** 2 / fisher - 0.5 * np.log(fisher))
     assert float(value) == pytest.approx(expected, rel=1e-10)

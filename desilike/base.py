@@ -563,7 +563,6 @@ class GaussianComponent(NamedTuple):
     vector parameter contributing one per element).  Each step is a ``_replace``.
     """
     likelihood: object
-    theory: object          # CompiledGraph over its flattheory; None once a group owns it
     precision: object
     flatdata: object
     alpha_idx: object
@@ -593,7 +592,6 @@ class MarginalisationGroup(NamedTuple):
     best_local: object
     prior_precision: object
     prior_center: object
-    stage_i_pipe: object
     stage_i_ids: object
 
 
@@ -692,22 +690,7 @@ class Posterior(Calculator):
                 )
 
             alpha_names_set = {p.name for p in self._solved_params}
-            non_gaussian_comps = []
             for ng in non_gaussians:
-                # A view over the one context rather than a fresh build, which would reconfigure
-                # `ng`'s nodes under `self._likelihood`. The view runs `ng` and what it depends on
-                # (its `.params` are theirs); the dependence check reads `ng`'s own transitive
-                # parameters.
-                #
-                # `output` is what makes it `ng`'s value and not the context root's. A view used to
-                # span the context in its RETURN VALUE too, so without this each non-Gaussian component
-                # contributed the whole likelihood: with n of them `_marg_loglik` returned
-                # n * logL + (the Gaussian parts, correctly), i.e. exactly n+1 times the CMB
-                # information. Measured on LRG1 P+B x CMB-SPA, whose three non-Gaussian arms
-                # (plik-lite, ACT DR6, SPT-3G) made every posterior width sqrt(3) too small.
-                # It bites only when solved params put a fit on this path AND an arm is
-                # non-Gaussian, which is why full-shape-only and CMB-only fits were both right.
-                ng_pipe = CompiledGraph(ng, _likelihood_ctx, output=lambda ng=ng: ng.logpdf)
                 bad = alpha_names_set & _transitive_param_names(ng, self._likelihood)
                 if bad:
                     raise ValueError(
@@ -715,20 +698,14 @@ class Posterior(Calculator):
                         f'parameter(s) {sorted(bad)!r}; analytic marginalization '
                         f'requires that such components are GaussianLikelihood.'
                     )
-                non_gaussian_comps.append(ng_pipe)
-            self._non_gaussian_comps = non_gaussian_comps
 
-            # Build one record per Gaussian component.  For alpha-dependent ones the theory pipe
-            # is not used later (the group pipe covers them); their alpha params are discovered by
-            # subgraph BFS over self._likelihood without triggering another build.  For the rest
-            # the pipe is indeed used for evaluation, as a view over the one context so that
-            # __post_init__ does not run again and reconfigure the nodes under self._likelihood.
+            # One record per Gaussian component; the solved params it depends on are discovered by
+            # subgraph BFS over self._likelihood without triggering another build.
             components = []
             for g in gaussians:
                 comp_param_names = _transitive_param_names(g, self._likelihood)
                 alpha_idx = [i for i, p in enumerate(self._solved_params) if p.name in comp_param_names]
-                theory = None if alpha_idx else CompiledGraph(g, _likelihood_ctx, output=lambda g=g: g.flattheory)
-                components.append(GaussianComponent(g, theory, g.precision, g.flatdata, alpha_idx))
+                components.append(GaussianComponent(g, g.precision, g.flatdata, alpha_idx))
 
             self._no_alpha_components = [comp for comp in components if not comp.alpha_idx]
 
@@ -753,34 +730,13 @@ class Posterior(Calculator):
                 [comp for comp in components if comp.alpha_idx], list(self._solved_params),
                 _compute_stage_i_ids)
 
-            # Phase B: build a shared node_state dict for nodes that are stage-i in every group.
-            # When multiple CompiledGraph instances share the same node_state object for a
-            # globally-stage-i external node (e.g. CosmoprimoCosmology), the pure_callback
-            # cache hit from the first group's pre-pass is visible to all other groups and to
-            # self._likelihood's extra derived-params pass — CAMB runs once, not n_groups+1 times.
-            global_stage_i_ids = frozenset.intersection(*[block.stage_i_ids for block in pending_groups]) if pending_groups else frozenset()
-            shared_node_states = {
-                id(node): {'last_params': None, 'was_called': False, 'last_result': None,
-                           'dep_result': None, 'call_result': None, 'last_dep_args': None}
-                for node in self._likelihood.nodes
-                if id(node) in global_stage_i_ids and node._is_external
-            }
-
-            # Rebuild self._likelihood so its _fn_dep closures capture the shared node_state
-            # dicts (the original self._likelihood used private dicts from before Phase B).
-            if shared_node_states:
-                self._likelihood = CompiledGraph(likelihood, _likelihood_ctx, shared_node_states=shared_node_states)
-
             def make_group_output(gaussians):
                 return lambda: jnp.concatenate([jnp.ravel(jnp.asarray(g.flattheory)) for g in gaussians])
 
-            # Phase C: create group CompiledGraphs with the shared node_states injected.
             self._groups = []
             for block in pending_groups:
                 stage_i_ids = block.stage_i_ids
-                group_theory_pipe = CompiledGraph(likelihood, _likelihood_ctx,
-                                                  output=make_group_output(block.gaussians),
-                                                  shared_node_states=shared_node_states)
+                group_theory_pipe = CompiledGraph(likelihood, _likelihood_ctx, output=make_group_output(block.gaussians))
 
                 # Per-component metadata for splitting the concatenated theories/Jacobians.
                 comp_meta = []
@@ -791,46 +747,29 @@ class Posterior(Calculator):
                                                     data_offset, flat_data.size))
                     data_offset += flat_data.size
 
-                stage_i_nodes_ordered = [pipe_node for pipe_node in group_theory_pipe.nodes
-                                         if id(pipe_node) in stage_i_ids]
-
-                # Build Stage-i pre-pass: runs every Stage-i node via group_theory_pipe with
-                # Stage-ii nodes skipped (skip_ids), captures every Stage-i node's
-                # tree_flatten leaves as the return value (output_override).  This fixes a
-                # prior bug where build(stage_i_root, ...) only ran the sub-graph reachable
-                # from the last Stage-i node in topo order, leaving earlier-branch Stage-i
-                # nodes (e.g. pt_LRG / pt_ELG in a 3-tracer pipeline) with stale
-                # build-time values in stage_i_flat.
-                if stage_i_nodes_ordered:
-                    stage_ii_ids = frozenset(id(pipe_node) for pipe_node in group_theory_pipe.nodes
-                                             if id(pipe_node) not in stage_i_ids)
-
-                    def make_stage_i_output(ordered_nodes):
-                        return lambda: tuple(
-                            leaf
-                            for stage_i_node in ordered_nodes
-                            for leaf in jax.tree_util.tree_leaves(stage_i_node.tree_flatten()[0])
-                        )
-
-                    stage_i_output_fn = make_stage_i_output(stage_i_nodes_ordered)
-
-                    def make_stage_i_prepass(pipe, s2_ids, out_fn):
-                        def fn(params):
-                            ret, _, _ = pipe._run_graph_fn(
-                                params, skip_ids=s2_ids, output_override=out_fn)
-                            return ret
-                        return fn
-
-                    stage_i_pipe = make_stage_i_prepass(
-                        group_theory_pipe, stage_ii_ids, stage_i_output_fn)
-                else:
-                    stage_i_pipe = None
-
                 self._groups.append(MarginalisationGroup(
                     block.alpha_names, block.alpha_sizes, block.alpha_shapes, group_theory_pipe,
                     comp_meta, block.marg_local, block.best_local, block.prior_precision,
-                    block.prior_center, stage_i_pipe, stage_i_ids))
+                    block.prior_center, stage_i_ids))
 
+            # The one pass over the whole graph, with the solved params at zero.  It returns all that is
+            # needed of the nodes that do not depend on them: the log-pdf of the non-Gaussian components, the
+            # theory of the Gaussian ones, and every such node's tree_flatten leaves, from which the
+            # passes over the others start.  A pass per component would leave it to XLA to merge the
+            # copies of the cosmology, which it does not for a loop or a foreign call.
+            stage_i_nodes = [node for node in self._likelihood.nodes if any(id(node) in group.stage_i_ids for group in self._groups)]
+            self._stage_i_order = [id(node) for node in stage_i_nodes]
+            # stage i in every group: evaluated in that pass only, and so are their derived parameters
+            self._global_stage_i_ids = frozenset.intersection(*[group.stage_i_ids for group in self._groups]) if self._groups else frozenset()
+            self._global_stage_i_derived = {param.name for node in stage_i_nodes if id(node) in self._global_stage_i_ids
+                                            for param in self._likelihood._node_var_deps[id(node)] if param.derived is True}
+
+            def unsolved_output():
+                return (tuple(ng.logpdf for ng in non_gaussians),
+                        tuple(comp.likelihood.flattheory for comp in self._no_alpha_components),
+                        tuple(tuple(jax.tree_util.tree_leaves(node.tree_flatten()[0])) for node in stage_i_nodes))
+
+            self._unsolved_pipe = CompiledGraph(likelihood, _likelihood_ctx, output=unsolved_output)
 
         _prior_params = list(get_params(prior))
         _prior_ref = prior
@@ -847,36 +786,39 @@ class Posterior(Calculator):
         -------
         logL : jax array
         solved_values : dict mapping each solved-param name to its best-fit value
+        derived : dict mapping each derived-param name of the likelihood to its value at the best fit
         """
-        logL = jnp.zeros(())
+        params = {p.name: jnp.asarray(params[p.name]) for p in self._likelihood.params}
+        (logpdfs, theories, leaves), derived = self._unsolved_pipe(params, return_derived=True)
+        leaves = dict(zip(self._stage_i_order, leaves))
+        # what the nodes that are not evaluated again have written, for those that read it below
+        params |= {name: derived[name] for name in self._global_stage_i_derived}
+
+        def leaves_of(node_ids):
+            """The outputs of these nodes in the form ``_run_graph_fn`` injects them."""
+            return tuple(leaf for node_id in self._stage_i_order if node_id in node_ids for leaf in leaves[node_id])
+
+        # Non-Gaussian components do not depend on solved params.
+        logL = sum(logpdfs, jnp.zeros(()))
         solved_values = {}
 
-        # Non-Gaussian components: add logpdf directly (they do not depend on solved params).
-        for ng_pipe in self._non_gaussian_comps:
-            ng_params = {p.name: jnp.asarray(params[p.name]) for p in ng_pipe.params}
-            logL = logL + ng_pipe(ng_params)
-
         # Gaussian components with no solved-param dependence: standard chi-squared.
-        for comp in self._no_alpha_components:
-            comp_params = {p.name: jnp.asarray(params[p.name]) for p in comp.theory.params}
-            r = comp.flatdata - comp.theory(comp_params)
+        for comp, theory in zip(self._no_alpha_components, theories, strict=True):
+            r = comp.flatdata - theory
             logL = logL - 0.5 * r @ (comp.precision @ r)
 
         # Per-group: independent block solve of size n_g × n_g.
         for group in self._groups:
             (group_alpha_names, group_alpha_sizes, group_alpha_shapes, group_theory_pipe,
-             comp_meta, _marg_local, best_local, prior_prec, prior_center,
-             stage_i_pipe, stage_i_ids) = group
+             comp_meta, _marg_local, best_local, prior_prec, prior_center, stage_i_ids) = group
             # n_g: total DOF across all alpha params in this group (sum of per-param sizes).
             n_g = sum(group_alpha_sizes)
 
-            # All params needed by the combined group pipe (includes both alpha and non-alpha params).
-            group_params = {p.name: jnp.asarray(params[p.name]) for p in group_theory_pipe.params}
             # Flatten+concatenate alpha values → shape (n_g,); scalars (shape=()) become size-1 slices.
-            alpha_vec = jnp.concatenate([jnp.ravel(jnp.asarray(group_params[name])) for name in group_alpha_names])
+            alpha_vec = jnp.concatenate([jnp.ravel(params[name]) for name in group_alpha_names])
 
             def _unpack_alpha(alpha_vec, _names=group_alpha_names, _sizes=group_alpha_sizes,
-                              _shapes=group_alpha_shapes, _params=group_params):
+                              _shapes=group_alpha_shapes, _params=params):
                 """Reconstruct param dict from flat alpha_vec, respecting each param's shape."""
                 p = dict(_params)
                 offset = 0
@@ -885,22 +827,14 @@ class Posterior(Calculator):
                     offset += size
                 return p
 
-            if stage_i_pipe is not None and stage_i_ids:
-                # Two-stage JVP optimisation:
-                # Stage i — run every non-alpha node once (via group_theory_pipe with Stage-ii
-                # nodes skipped), capture every Stage-i node's tree_flatten leaves as a flat
-                # tuple of live JAX values.  XLA computes this block once; none of it appears
-                # inside the JVP binary.
-                stage_i_flat = stage_i_pipe(group_params)
-
-                # Stage ii — thin function that skips Stage i nodes (outputs injected from
-                # stage_i_flat) and runs only alpha-dependent nodes (Tracer + downstream).
-                # Called directly via _run_graph_fn, bypassing @custom_jvp, so JAX's native
-                # forward-mode AD traces through Stage ii only.  stage_i_flat is a closed-over
-                # constant: XLA reuses it without rematerialisation.
+            if stage_i_ids:
+                # Thin function that takes the outputs of the Stage-i nodes from the pass above and runs
+                # only the alpha-dependent nodes (Tracer + downstream).  Called directly via
+                # _run_graph_fn, bypassing @custom_jvp, so JAX's native forward-mode AD traces
+                # through these only.
                 def thin_group_fn(alpha_vec,
                                    _pipe=group_theory_pipe, _unpack=_unpack_alpha,
-                                   _s1_ids=stage_i_ids, _s1_flat=stage_i_flat):
+                                   _s1_ids=stage_i_ids, _s1_flat=leaves_of(stage_i_ids)):
                     return_val, _, _ = _pipe._run_graph_fn(_unpack(alpha_vec),
                                                            stage_i_ids=_s1_ids, stage_i_flat=_s1_flat)
                     return return_val
@@ -956,7 +890,10 @@ class Posterior(Calculator):
             _, logdet_F_bb = jnp.linalg.slogdet(F_g[best_local[:, None], best_local[None, :]])
             logL = logL + 0.5 * (logdet_Pmarg - logdet_F + logdet_F_bb)
 
-        return logL, solved_values
+        # The derived params that depend on the solved ones, at the best fit.
+        _, derived, _ = self._likelihood._run_graph_fn({**params, **solved_values}, stage_i_ids=self._global_stage_i_ids,
+                                                       stage_i_flat=leaves_of(self._global_stage_i_ids))
+        return logL, solved_values, derived | solved_values
 
     def __call__(self):
         # Reset solved params to zero so _marg_loglik always starts from a neutral
@@ -972,16 +909,11 @@ class Posterior(Calculator):
         is_tracing = isinstance(logprior, jax.core.Tracer)
         if is_tracing or not bool(jnp.isneginf(logprior)):
             if self._solved_params:
-                loglik, solved_values = self._marg_loglik(params)
+                loglik, solved_values, inner_derived = self._marg_loglik(params)
                 params = {**params, **solved_values}
                 if not is_tracing:
                     for var in self.solved_params:
                         var.value = solved_values[var.name]
-                # Extra standard pass to re-capture derived params: the inner
-                # _run_graph restores p._value after each call; requesting
-                # return_derived=True gives back the traced values so the outer
-                # _run_graph reads them correctly.
-                _, inner_derived = self._likelihood(_restrict(params, self._likelihood), return_derived=True)
             else:
                 loglik, inner_derived = self._likelihood(_restrict(params, self._likelihood), return_derived=True)
             for p in self._likelihood._derived_params:
@@ -1433,8 +1365,7 @@ def _build_graph_call_fn(pipeline):
     fd_names = [p.name for p in fd_params]
     jax_names = [p.name for p in jax_params]
 
-    def _run_graph(params, ext_flat=None, stage_i_ids=frozenset(), stage_i_flat=None,
-                   skip_ids=frozenset(), output_override=None):
+    def _run_graph(params, ext_flat=None, stage_i_ids=frozenset(), stage_i_flat=None):
         """
         Execute the graph.
         ext_flat=None  : full run — External nodes execute via pure_callback.
@@ -1447,14 +1378,6 @@ def _build_graph_call_fn(pipeline):
             frozenset of node id()s, those nodes are skipped — their outputs are injected
             from stage_i_flat via tree_unflatten rather than recomputed.  Their params are
             still set so that downstream nodes can read them via .value.
-        skip_ids :
-            Nodes whose id() is in this set are skipped entirely (not called, not injected).
-            Used in the Stage-i pre-pass to execute only Stage-i nodes via the full
-            group_theory_pipe while bypassing Stage-ii nodes.
-        output_override :
-            If not None, replaces the pipeline's compiled output function when computing
-            return_val.  Used in the Stage-i pre-pass to capture Stage-i node leaves as the
-            return value rather than the pipeline's normal output.
         Returns (return_val, derived_dict, ext_outputs_flat).
         """
         is_tracing = any(isinstance(params[p.name], jax.core.Tracer) for p in all_params)
@@ -1470,8 +1393,6 @@ def _build_graph_call_fn(pipeline):
         stage_i_offset = 0
 
         for i, node in enumerate(nodes):
-            if id(node) in skip_ids:
-                continue
             # Every node, not just the External ones: a node that calls a non-jax library
             # directly (rather than through a pure_callback of its own) needs the same
             # eager-raise / traced-NaN contract, and the only place able to observe the outer
@@ -1591,13 +1512,12 @@ def _build_graph_call_fn(pipeline):
         # Use the cached output value when available, so live attributes updated by
         # a different CompiledGraph sharing the same node are not incorrectly returned.
         root_state = node_states.get(id(root))
-        if (output_override is None and output is not None and root_state is not None
+        if (output is not None and root_state is not None
                 and 'last_output' in root_state and not root_state.get('was_called', True)):
             return_val = root_state['last_output']
         else:
-            effective_output = output_override if output_override is not None else output
-            if effective_output is not None:
-                return_val = effective_output()
+            if output is not None:
+                return_val = output()
             elif root_ids:
                 return_val = tuple(root_results.get(id(node)) for node in root)
             else:
@@ -1798,7 +1718,7 @@ class CompiledGraph:
     jax.jit, jax.vmap, and jax.grad.
     """
 
-    def __init__(self, root: Calculator, ctx: _CompileContext, output=None, input=None, shared_node_states=None):
+    def __init__(self, root: Calculator, ctx: _CompileContext, output=None, input=None):
         self.root = root
         self.output = output
         self.input = input
@@ -1870,14 +1790,6 @@ class CompiledGraph:
         self._node_states = {id(node): {'last_params': None, 'was_called': False, 'last_result': None,
                                         'dep_result': None, 'call_result': None, 'last_dep_args': None}
                              for node in self.nodes}
-        # Allow callers to share a node_state dict across multiple CompiledGraph instances so
-        # that a pure_callback cache hit in one graph is visible to sibling graphs.  The shared
-        # dict must be installed before _fn_dep closures are built below, because those closures
-        # capture node_state by reference at creation time.
-        if shared_node_states:
-            for nid, shared_state in shared_node_states.items():
-                if nid in self._node_states:
-                    self._node_states[nid] = shared_state
 
         # Build external (_is_external=True) callables; record tree_flatten child counts.
         self._tree_own_aux = []

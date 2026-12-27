@@ -1610,9 +1610,8 @@ def test_marginalization_with_non_gaussian_components(n_non_gaussian):
 
     Two conditions together, and only together: a solved parameter, which is what routes a fit
     through ``Posterior._marg_loglik`` at all, and an arm that is not a ``GaussianLikelihood``.
-    ``_marg_loglik`` builds one pipe per non-Gaussian component as a view over the shared context,
-    and a view spans that context in its RETURN VALUE too -- so without an explicit ``output`` each
-    such pipe returned the whole likelihood and the total came out
+    ``_marg_loglik`` used to build one pipe per non-Gaussian component as a view over the shared
+    context, which returned the whole likelihood without an explicit ``output``: the total came out
     ``n_non_gaussian * logL + (the Gaussian parts, correctly)``.
 
     No test of Gaussian components alone can see it, which is how it survived: it was found on a
@@ -1657,6 +1656,92 @@ def test_marginalization_with_non_gaussian_components(n_non_gaussian):
     assert abs(got - expected) < 1e-6, (
         f'{n_non_gaussian} non-Gaussian component(s): got {got:.8f}, expected {expected:.8f}; '
         f'ratio to the marginalised Gaussian part alone {got / marginalised:.4f}')
+
+
+@pytest.mark.parametrize('external', [False, True])
+def test_marginalization_evaluates_the_shared_theory_once(external):
+    """The cosmology is evaluated once in a marginalized posterior, however many components share it.
+
+    One pass per component leaves it to XLA to merge the copies, which it does not for a loop or a
+    foreign call: with a Boltzmann solver in JAX, ten passes took eight times as long as one.
+    """
+    ncalls = [0]
+
+    class SharedTheory(Calculator):
+        _is_external = external
+
+        def __init__(self, omega):
+            self.omega = omega
+            self.double = Parameter('double', value=0., derived=True)
+
+        def __call__(self):
+            ncalls[0] += 1
+            self.distance = (np if external else jnp).asarray(self.omega.value ** 0.55 * K)
+            self.double.value = 2. * self.omega.value
+            return self
+
+        def tree_flatten(self):
+            return [self.distance], None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            obj = object.__new__(cls)
+            obj.distance = children[0]
+            return obj
+
+    class Linear(GaussianLikelihood):
+        def __init__(self, theory, alpha=None):
+            self.theory, self.alpha = theory, alpha
+            self.flatdata = jnp.asarray(DATA)
+            self.precision = jnp.eye(len(K)) / 0.1 ** 2
+            if alpha is not None:
+                self.amplitude = Parameter(f'amplitude_{alpha.name}', value=0., derived=True)
+
+        def __call__(self):
+            self.flattheory = self.theory.distance
+            if self.alpha is not None:
+                self.flattheory = self.flattheory + self.alpha.value * K ** 2
+                self.amplitude.value = 3. * self.alpha.value + self.theory.distance[0]
+            return super().__call__()
+
+    class NonGaussian(Likelihood):
+        def __init__(self, theory):
+            self.theory = theory
+
+        def __call__(self):
+            self.logpdf = -jnp.sum(self.theory.distance ** 2) ** 2
+            return self.logpdf
+
+    theory = SharedTheory(Parameter('omega', value=0.3))
+    alphas = [Parameter(f'alpha{i}', value=0., derived='marg', prior=dict(dist='norm', loc=0.1, scale=0.7)) for i in range(2)]
+    pipe = build(Posterior(SumLikelihood([Linear(theory, alpha) for alpha in alphas] + [Linear(theory), NonGaussian(theory)]), Prior()))
+
+    def logposterior(omega):
+        return pipe({'omega': omega})
+
+    if not external:  # whose calls are at execution, and cached
+        ncalls[0] = 0
+        jax.make_jaxpr(logposterior)(0.35)
+        assert ncalls[0] == 1
+
+    value, derived = jax.jit(lambda omega: pipe({'omega': omega}, return_derived=True))(0.35)
+    distance = 0.35 ** 0.55 * np.asarray(K)
+    expected = -np.sum(distance ** 2) ** 2 - 0.5 * np.sum((DATA - distance) ** 2) / 0.1 ** 2
+    design = np.asarray(K) ** 2
+    fisher = design @ design / 0.1 ** 2 + 1. / 0.7 ** 2
+    residual = np.asarray(DATA) - distance
+    shift = design @ residual / 0.1 ** 2 + 0.1 / 0.7 ** 2
+    expected += 2. * (-0.5 * residual @ residual / 0.1 ** 2 - 0.5 * (0.1 / 0.7) ** 2 + 0.5 * shift ** 2 / fisher - 0.5 * np.log(fisher))
+    assert float(value) == pytest.approx(expected, rel=1e-10)
+    # derived parameters: of the shared theory, the solved ones, and those which follow them
+    if not external:  # whose derived parameters are not traced
+        assert float(derived['double']) == pytest.approx(0.7)
+    assert float(derived['alpha0']) == pytest.approx(shift / fisher)
+    assert float(derived['amplitude_alpha0']) == pytest.approx(3. * shift / fisher + distance[0])
+
+    step = 1e-5
+    differences = (logposterior(0.35 + step) - logposterior(0.35 - step)) / (2. * step)
+    assert float(jax.grad(logposterior)(0.35)) == pytest.approx(float(differences), rel=1e-3)
 
 
 # ── derived params ────────────────────────────────────────────────────────────

@@ -75,14 +75,15 @@ class LINXAbundances(Calculator):
         'final': ``cosmo['N_eff']`` is the final :math:`N_\mathrm{eff}`.
         'init': ``Delta_N_eff_init`` (fixed at 0 by default) is LINX's initial :math:`\Delta N_\mathrm{eff}`.
     linx_kwargs : dict, default=None
-        Accuracy settings forwarded to ``linx.abundances.AbundanceModel.__call__``
-        (e.g. ``rtol``, ``sampling_nTOp``, ``max_steps``).
+        Settings of ``linx.abundances.AbundanceModel`` (e.g. ``rtol``, ``sampling_nTOp``, ``max_steps``).
+        ``solver='modax'``, where LINX has it, also applies to its background: a batch is then integrated
+        in two kernels, on a GPU or CPU cores, instead of many small operations at every step.
     throw : bool, default=True
         Whether LINX raises on ODE solver failure.
     """
     @classmethod
     def install(cls, installer, no_deps=True):
-        """Install LINX from PyPI (``linx-bbn``). 0.1.3 is the first release with LINX's extra-radiation fix (f4c96c6).
+        """Install LINX from PyPI (``linx-bbn``). 0.2.0 is the first release whose ``AbundanceModel`` takes the solver settings.
 
         ``linx-bbn`` pins ``diffrax==0.7.1`` and ``optimistix==0.0.11``, which would downgrade the newer versions other JAX
         packages in the environment use (cosmodesiconda: diffrax 0.7.2, optimistix 0.1.0, with which LINX's results are
@@ -90,7 +91,7 @@ class LINXAbundances(Calculator):
         are installed unpinned, only where missing. ``no_deps=False`` is a plain install, pins included.
         """
         # pkgname: LINX is imported as 'linx', which is how an existing install is recognised and skipped
-        installer.pip('linx-bbn>=0.1.3', pkgname='linx', no_deps=bool(no_deps))
+        installer.pip('linx-bbn>=0.2.0', pkgname='linx', no_deps=bool(no_deps))
         if no_deps:
             for name in ('diffrax', 'optimistix'):
                 installer.pip(name, no_deps=False)
@@ -148,7 +149,10 @@ class LINXAbundances(Calculator):
         from linx.abundances import AbundanceModel
         from linx.nuclear import NuclearRates
         self._dNeff_convention = dNeff_convention
-        self._background = BackgroundModel(throw=throw)
+        linx_kwargs = dict(linx_kwargs or {})
+        with_modax = linx_kwargs.get('solver') == 'modax'
+        # A diffrax solver suits one of LINX's two models only; modax solves both
+        self._background = BackgroundModel(throw=throw, **({'solver': 'modax'} if with_modax else {}))
         self.cosmo.add_requirements({'params.omega_b': None})
         if dNeff_convention == 'final':
             self.cosmo.add_requirements({'params.N_eff': None})
@@ -157,8 +161,19 @@ class LINXAbundances(Calculator):
             if getattr(self, '_neff_nodes', None) is None:
                 self._neff_nodes = np.array([float(self._background(jnp.asarray(delta_neff_init))[-1][-1])
                                              for delta_neff_init in DELTA_NEFF_INIT_NODES])
-        self._abundance = AbundanceModel(NuclearRates(nuclear_net=nuclear_net), throw=throw)
-        self._linx_kwargs = dict(linx_kwargs or {})
+        self._abundance = AbundanceModel(NuclearRates(nuclear_net=nuclear_net), throw=throw, **linx_kwargs)
+
+        def solve(delta_neff_init, x):
+            """Yields, then final N_eff; x = (eta_fac, tau_n_fac, *q)."""
+            time, scale_factor, *densities, neff = self._background(delta_neff_init)
+            yields = self._abundance(*densities, t_vec=time, a_vec=scale_factor, eta_fac=x[0], tau_n_fac=x[1], nuclear_rates_q=x[2:])
+            return jnp.stack([*yields, neff[-1]])
+
+        if with_modax:
+            # Its reverse mode, through forward sensitivities, one per parameter
+            from modax import by_forward_mode
+            solve = by_forward_mode(solve)
+        self._solve = solve
         self._omega_b_fid, self._tau_n_fid = const.Omegabh2, const.tau_n
 
     def __call__(self):
@@ -166,21 +181,17 @@ class LINXAbundances(Calculator):
             delta_neff_init = delta_neff_init_from_final(self.cosmo['N_eff'], self._neff_nodes)
         else:
             delta_neff_init = self.delta_neff_init.value
-        time, scale_factor, rho_photon, rho_neutrino, rho_extra, pressure_extra, neff = self._background(jnp.asarray(delta_neff_init))
         # LINX's own omega_b <-> eta conversion, as in its scripts: eta = eta_fac * eta0
         eta_fac = self.cosmo['omega_b'] / self._omega_b_fid
         tau_n_fac = self.tau_n.value / self._tau_n_fid
-        nuclear_rates_q = jnp.array([param.value for param in self.q])
-        yields = self._abundance(rho_photon, rho_neutrino, rho_extra, pressure_extra, t_vec=time, a_vec=scale_factor,
-                                 eta_fac=jnp.asarray(eta_fac), tau_n_fac=jnp.asarray(tau_n_fac),
-                                 nuclear_rates_q=nuclear_rates_q, **self._linx_kwargs)
+        x = jnp.array([eta_fac, tau_n_fac, *(param.value for param in self.q)])
+        *yields, self.N_eff_bbn = self._solve(jnp.asarray(delta_neff_init), x)
         # species order: n, p, d, t, He3, a, Li7, Be7
         yield_hydrogen = yields[1]
         self.Y_p = 4. * yields[5]
         self.D_H = yields[2] / yield_hydrogen
         self.He3_H = (yields[3] + yields[4]) / yield_hydrogen
         self.Li7_H = (yields[6] + yields[7]) / yield_hydrogen
-        self.N_eff_bbn = neff[-1]
         self.YHe = ypBBN_to_yhe(self.Y_p)
         return self
 

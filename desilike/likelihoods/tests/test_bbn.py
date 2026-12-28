@@ -105,8 +105,47 @@ def test_linx():
         assert np.isclose(float(grad[name]), float(finite_difference), rtol=1e-2)
 
 
+def test_linx_modax():
+    """linx_kwargs={'solver': 'modax'}: both of LINX's models take it, and the abundances over a batch are unchanged."""
+    import pytest
+    pytest.importorskip('linx.modax_solver')
+    device = pytest.importorskip('modax.device')
+    if not device.available():
+        pytest.skip('no device for modax: set MODAX_TARGET=cpu without a GPU')
+    import jax.numpy as jnp
+    import cosmoprimo
+    from desilike.theories.bbn import LINXAbundances
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    x = {'omega_b': np.array([0.0215, 0.0224, 0.0230]), 'N_eff': np.array([2.5, 3.044, 3.8])}
+
+    def abundances(**linx_kwargs):
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial=cosmoprimo.fiducial.DESI(engine='eisenstein_hu'))
+        theory = LINXAbundances(cosmo=cosmo, linx_kwargs=linx_kwargs)
+        pipe = build(theory)
+        defaults = {param.name: param._value for param in get_params(theory)}
+
+        def one(x):
+            result = pipe({**defaults, **x})
+            return jnp.stack([result.Y_p, 1e4 * result.D_H, result.N_eff_bbn])
+
+        return theory, one
+
+    theory, ours = abundances(solver='modax')
+    assert theory._background.solver == theory._abundance.solver == 'modax'
+    # LINX's default grid of weak rates (sampling_nTOp=150) is itself 4e-4 off in Y_p
+    _, theirs = abundances(sampling_nTOp=1000)
+    assert np.allclose(jax.vmap(ours)(x), jax.vmap(theirs)(x), rtol=2e-4)
+
+    # reverse mode, over the batch
+    grad = jax.jit(jax.vmap(jax.grad(lambda x: ours(x).sum())))(x)
+    for name, eps in [('omega_b', 2e-4), ('N_eff', 1e-1)]:
+        plus, minus = (jax.vmap(ours)({**x, name: x[name] + sign * eps}).sum(axis=-1) for sign in (1., -1.))
+        assert np.allclose(grad[name], (plus - minus) / (2. * eps), rtol=1e-2)
+
+
 def test_linx_install():
-    """LINXAbundances.install: PyPI linx-bbn >= 0.1.3, recognised as installed by 'linx'; by default without its pinned
+    """LINXAbundances.install: PyPI linx-bbn >= 0.2.0, recognised as installed by 'linx'; by default without its pinned
     diffrax / optimistix, which are then installed unpinned where missing."""
     from desilike.theories.bbn import LINXAbundances
 
@@ -118,11 +157,11 @@ def test_linx_install():
         def pip(self, pkgindex, **kwargs):
             self.calls.append((pkgindex, kwargs))
 
-    linx_call = ('linx-bbn>=0.1.3', {'pkgname': 'linx', 'no_deps': True})
+    linx_call = ('linx-bbn>=0.2.0', {'pkgname': 'linx', 'no_deps': True})
     unpinned = [('diffrax', {'no_deps': False}), ('optimistix', {'no_deps': False})]
     for kwargs, expected_calls in [({}, [linx_call, *unpinned]),
                                    ({'no_deps': True}, [linx_call, *unpinned]),
-                                   ({'no_deps': False}, [('linx-bbn>=0.1.3', {'pkgname': 'linx', 'no_deps': False})])]:
+                                   ({'no_deps': False}, [('linx-bbn>=0.2.0', {'pkgname': 'linx', 'no_deps': False})])]:
         installer = RecordingInstaller()
         LINXAbundances.install(installer, **kwargs)
         assert installer.calls == expected_calls

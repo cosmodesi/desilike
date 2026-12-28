@@ -92,6 +92,43 @@ class TestCosmoprimoCosmology:
         np.testing.assert_allclose(cosmo.get_thermodynamics().rs_drag,
                                     cosmo.get('thermodynamics.rs_drag'))
 
+    def test_a_eq(self):
+        """'background.a_eq' on a JAX-native engine: the closed form omega_r / (omega_b + omega_cdm), its derivative, and the root of
+        rho_b + rho_cdm = rho_r where cold dark matter does not scale as a^-3."""
+        import cosmoprimo
+        from desilike.base import build
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology, _compute_a_eq
+
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={'background.a_eq': None})
+        pipe = build(cosmo, output=lambda: cosmo.get_background().a_eq)
+
+        def a_eq(omega_cdm):
+            return pipe({'omega_cdm': omega_cdm})
+
+        fiducial = cosmoprimo.fiducial.DESI(engine='eisenstein_hu')
+        radiation_over_photons = 1. + 7. / 8. * (4. / 11.)**(4. / 3.) * fiducial['N_eff']
+        omega_bc = fiducial['omega_b'] + fiducial['omega_cdm']
+        expected = fiducial['Omega_g'] * fiducial['h']**2 * radiation_over_photons / omega_bc
+        assert np.isclose(float(a_eq(fiducial['omega_cdm'])), expected, rtol=1e-6)
+        assert np.isclose(float(jax.grad(a_eq)(fiducial['omega_cdm'])), -expected / omega_bc, rtol=1e-6)
+
+        class InteractingCosmology:
+            """Comoving densities, with rho_cdm drifting as a^0.1 through equality: stronger than any viable coupling."""
+            rho_g = staticmethod(lambda z: 2.5e-5 * (1. + z))
+            rho_b = staticmethod(lambda z: 0.022)
+            rho_cdm = staticmethod(lambda z: 0.24 * (1. + z)**(-0.1))
+
+            def get_background(self):
+                return self
+
+            def __getitem__(self, name):
+                return {'N_eff': 3.044}[name]
+
+        interacting = InteractingCosmology()
+        z_eq = 1. / _compute_a_eq(interacting) - 1.
+        rho_r = (1. + 7. / 8. * (4. / 11.)**(4. / 3.) * 3.044) * interacting.rho_g(z_eq)
+        assert np.isclose(interacting.rho_b(z_eq) + interacting.rho_cdm(z_eq), rho_r, rtol=1e-5)
+
     @pytest.mark.parametrize('engine', ['wallish2018', 'peakaverage', 'hinton2017'])
     def test_the_bao_filter_is_built_at_the_fiducial_and_held(self, engine):
         """A `fourier.pk_now` filter is built once, on the fiducial, and called at every point

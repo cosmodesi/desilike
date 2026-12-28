@@ -16,6 +16,8 @@ from .base import PopulationKernel, update_kwargs
 class Dynesty(PopulationKernel):
     """Nested sampler via ``dynesty``.
 
+    ``samples.attrs`` carries the evidence ``logevidence`` and its statistical error ``logevidence_error``.
+
     .. rubric:: References
     - https://github.com/joshspeagle/dynesty
     - https://doi.org/10.1093/mnras/staa278
@@ -91,6 +93,7 @@ class Dynesty(PopulationKernel):
             self.logger.info('Finished sampling.')
             return results.samples, results['blob'], dict(
                 aweight=results.importance_weights(),
-                logposterior=results.logl + log_prior)
+                logposterior=results.logl + log_prior,
+                attrs=dict(logevidence=float(results.logz[-1]), logevidence_error=float(results.logzerr[-1])))
         self._pool.wait()
         return None

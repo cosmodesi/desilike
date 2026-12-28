@@ -1117,7 +1117,7 @@ class MCMCSampler(BaseSampler):
             self._round_samples[local_idx] = MCSamples.concatenate(
                 self._round_samples[local_idx], new_samples)
 
-    def check(self, burn_in=0.2, gelman_rubin=1.1, geweke=None, ess=None, quiet=False):
+    def check(self, burn_in=0.2, gelman_rubin=1.1, geweke=None, ess=None, nact=None, quiet=False):
         """Run convergence diagnostics; return True if all checks pass."""
         passed_all = True
         all_samples = self.chains
@@ -1132,13 +1132,15 @@ class MCMCSampler(BaseSampler):
                 geweke_value = float(np.max(diagnostics.geweke(trimmed, first=0.1, last=0.5)))
             except ValueError:
                 geweke_value = float('inf')
-            iact = diagnostics.integrated_autocorrelation_time(trimmed, check_valid='ignore')
-            ess_value = float(np.mean([s.size for s in trimmed]) / np.max(iact))
+            iact = float(np.max(diagnostics.integrated_autocorrelation_time(trimmed, check_valid='ignore')))
+            ess_value = sum(s.size for s in trimmed) / iact
+            nact_value = len(trimmed[0]) / iact  # all chains have the same length
 
             for stat_name, threshold, is_upper_bound, value in [
-                ('Gelman-Rubin',          gelman_rubin, True,  gr_value),
-                ('Geweke',                geweke,       True,  geweke_value),
-                ('Effective Sample Size', ess,          False, ess_value),
+                ('Gelman-Rubin',                        gelman_rubin, True,  gr_value),
+                ('Geweke',                              geweke,       True,  geweke_value),
+                ('Effective Sample Size (all chains)',  ess,          False, ess_value),
+                ('Chain Length / Autocorrelation Time', nact,         False, nact_value),
             ]:
                 if not quiet:
                     self.logger.info(f'{stat_name}: {value:.3g}')
@@ -1165,7 +1167,7 @@ class MCMCSampler(BaseSampler):
         return all(self.mpicomm.allgather(converged))
 
     def run(self, burn_in=0.2, min_steps=0, max_steps=None, adaptation=None,
-            check_every=300, checks_passed=2, gelman_rubin=1.1, geweke=None, ess=None,
+            check_every=300, checks_passed=2, gelman_rubin=1.1, geweke=None, ess=None, nact=None,
             save_every=300, max_init_attempts=100, concatenate=True, thinning=1):
         """Run the sampler until convergence and return the samples.
 
@@ -1190,7 +1192,12 @@ class MCMCSampler(BaseSampler):
         geweke : float or None
             Geweke threshold.  Default is ``None`` (not checked).
         ess : float or None
-            Effective sample size threshold.  Default is ``None`` (not checked).
+            Threshold on the total effective sample size: the number of samples in all chains
+            (and walkers) divided by the integrated autocorrelation time.
+            Default is ``None`` (not checked).
+        nact : float or None
+            Threshold on the number of steps of each chain divided by the integrated
+            autocorrelation time.  Default is ``None`` (not checked).
         save_every : int
             Checkpoint interval in steps.  Default is 300.
         max_init_attempts : int
@@ -1310,7 +1317,7 @@ class MCMCSampler(BaseSampler):
             if steps % check_every == 0:
                 self.checks.append(self.check(
                     burn_in=burn_in, gelman_rubin=gelman_rubin,
-                    geweke=geweke, ess=ess))
+                    geweke=geweke, ess=ess, nact=nact))
 
             if self.output_dir is not None and steps % save_every == 0:
                 self.write()

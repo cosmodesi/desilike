@@ -4,7 +4,7 @@ import pytest
 from jax import numpy as jnp
 
 from desilike import samplers
-from desilike.samples import MCSamples
+from desilike.samples import MCSamples, diagnostics
 from desilike.base import build, GaussianLikelihood as BaseGaussianLikelihood, Prior, Posterior
 from desilike.parameter import Parameter
 from desilike.distributed import get_mpicomm
@@ -48,6 +48,7 @@ SAMPLER = dict(
     dynesty=lambda: samplers.Dynesty(dynamic=True, nlive=100),
     nautilus=lambda: samplers.Nautilus(n_networks=1, n_live=300),
     pocomc=lambda: samplers.PocoMC(n_effective=200, n_active=100),
+    nss=lambda: samplers.BlackjaxNSS(nlive=500, num_delete=50),
 )
 # SA is a gradient-free adaptive sampler; its covariance is inaccurate at low sample counts
 # (same behavior as the legacy NumpyroSASampler, which is not in test_accuracy).
@@ -56,7 +57,7 @@ OPTIONAL_DEPS = dict(
     emcee='emcee', zeus='zeus', hmc='blackjax', nuts='blackjax', mclmc='blackjax', laps='blackjax.adaptation.laps',
     numpyro_nuts='numpyro', numpyro_hmc='numpyro', numpyro_barker='numpyro',
     numpyro_sa='numpyro', numpyro_aies='numpyro', numpyro_ess='numpyro',
-    dynesty='dynesty', nautilus='nautilus', pocomc='pocomc',
+    dynesty='dynesty', nautilus='nautilus', pocomc='pocomc', nss='blackjax.ns.nss',
 )
 KWARGS_RUN = dict(
     emcee=_MCMC_MIN_STEPS,
@@ -75,6 +76,7 @@ KWARGS_RUN = dict(
     dynesty=dict(n_effective=0),
     nautilus=dict(n_eff=100),
     pocomc=dict(n_total=100, n_evidence=100),
+    nss=dict(),
 )
 KWARGS_RUN_FAST = dict(
     emcee=dict(max_steps=10),
@@ -93,6 +95,7 @@ KWARGS_RUN_FAST = dict(
     dynesty=dict(maxiter=10),
     nautilus=dict(n_eff=0, n_like_max=100),
     pocomc=dict(n_total=10, n_evidence=0),
+    nss=dict(max_iterations=2),
 )
 
 
@@ -319,6 +322,19 @@ def test_kernel_multiple_chains(likelihood, key):
         burn_in=0, min_steps=10, max_steps=10, concatenate=False)
     if sampler.mpicomm.rank == 0:
         assert len(chains_10) == nchains
+
+
+@pytest.mark.mpi_skip
+def test_check_ess_nact(likelihood):
+    """``ess`` is a threshold on the samples of all chains and walkers, ``nact`` on the steps of each chain."""
+    pytest.importorskip('emcee')
+    nparallel, nwalkers, nsteps = 2, 8, 200
+    sampler = samplers.Sampler(likelihood, kernel=samplers.Emcee(nwalkers=nwalkers), nparallel=nparallel, rng=42)
+    chains = sampler.run(min_steps=nsteps, max_steps=nsteps, concatenate=False)
+    iact = np.max(diagnostics.integrated_autocorrelation_time(chains, check_valid='ignore'))
+    for name, value in dict(ess=nparallel * nwalkers * nsteps / iact, nact=nsteps / iact).items():
+        assert sampler.check(burn_in=0, gelman_rubin=None, **{name: 0.99 * value})
+        assert not sampler.check(burn_in=0, gelman_rubin=None, **{name: 1.01 * value})
 
 
 # ── Proposal as a starting distribution ───────────────────────────────────────
@@ -598,6 +614,26 @@ def test_smc_gaussian_proposal(likelihood):
     # Derived parameters are carried through the whole schedule, not recomputed at the end.
     assert np.allclose(np.ravel(samples['c'].value),
                        np.ravel(samples['a'].value) + np.ravel(samples['b'].value))
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize('key', ['dynesty', 'nautilus', 'nss'])
+def test_nested_logevidence(likelihood, key):
+    """Nested samplers store the analytic log-evidence in ``samples.attrs``.
+
+    Nested sampling integrates the likelihood over the prior as a probability measure, so its evidence is
+    that of the normalized prior. desilike priors are unnormalized (log-pdf 0 at the peak): the graph's
+    posterior, which :func:`_analytic_logevidence` integrates, carries the prior volume
+    log(0.1 sqrt(2 pi)) + log(20) on top.
+    """
+    pytest.importorskip(OPTIONAL_DEPS[key])
+    sampler = samplers.Sampler(likelihood, kernel=SAMPLER[key](), rng=42)
+    samples = sampler.run(**KWARGS_RUN.get(key, {}))
+    if sampler.mpicomm.rank == 0:
+        log_prior_volume = np.log(0.1 * np.sqrt(2. * np.pi)) + np.log(20.)
+        # dynesty's 100 live points give an error near 0.2 on their own: allow three times the reported one.
+        tolerance = max(0.2, 3. * samples.attrs.get('logevidence_error', 0.))
+        assert abs(samples.attrs['logevidence'] - (_analytic_logevidence(likelihood) - log_prior_volume)) < tolerance
 
 
 @pytest.mark.mpi

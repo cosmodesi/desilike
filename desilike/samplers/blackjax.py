@@ -1,6 +1,9 @@
-"""BlackJAX HMC, NUTS, MCLMC and LAPS kernels."""
+"""BlackJAX HMC, NUTS, MCLMC and LAPS kernels, and nested slice sampling."""
 
 import logging
+import os
+import pickle
+import time
 from functools import partial
 
 import numpy as np
@@ -13,7 +16,7 @@ try:
 except ModuleNotFoundError:
     BLACKJAX_INSTALLED = False
 
-from .base import Kernel
+from .base import Kernel, PopulationKernel
 
 
 def make_steps_factory(step):
@@ -687,3 +690,192 @@ class BlackjaxLAPS(Kernel):
         samples = np.swapaxes(np.asarray(positions), 0, 1)
         log_post = np.swapaxes(np.asarray(logdensity), 0, 1)
         return samples, None, {'logposterior': log_post}
+
+
+class BlackjaxNSS(PopulationKernel):
+    """Nested Slice Sampling (NSS) via BlackJAX, ``blackjax.nss``.
+
+    Each iteration deletes the ``num_delete`` lowest-likelihood live points and replaces them in parallel: every new
+    point runs ``num_inner_steps`` hit-and-run slice moves, constrained to the current likelihood contour, along
+    directions drawn from the live-point covariance. The likelihood is vmapped over the ``num_delete`` points and the
+    whole iteration is one jitted call, so the batch width is what decides the GPU throughput -- and the memory: a
+    batch of full-shape P + B evaluations can need tens of GiB, so lower ``num_delete`` if the first iteration runs
+    out of memory. Gradients are not used.
+
+    The run stops once the evidence still held by the live points, :math:`Z_{\\rm live}`, satisfies
+    :math:`\\log(1 + Z_{\\rm live} / Z) < {\\rm dlogz}` (the dynesty criterion). The returned samples are all dead
+    points plus the final live points, weighted by their posterior mass. ``samples.attrs`` carries ``logevidence``
+    and ``logevidence_error``, the mean and standard deviation over ``nsimulations`` simulated prior-volume
+    sequences, which is the statistical error of nested sampling; the error from imperfect mixing of the inner
+    slice chain is not included. With a proposal in place of the prior, the evidence is
+    :math:`\\log(Z_{\\rm posterior} / Z_{\\rm proposal})`.
+
+    Derived parameters are evaluated after sampling, on every returned point, through the pool.
+
+    .. rubric:: References
+    - https://github.com/blackjax-devs/blackjax (``blackjax.nss``)
+    - Lovick et al. 2025, https://arxiv.org/abs/2509.13307
+    """
+
+    logger = logging.getLogger('BlackjaxNSS')
+
+    def __init__(self, nlive=1000, num_delete=None, num_inner_steps=None, dlogz=0.01, nsimulations=100,
+                 checkpoint_every=10, **kwargs):
+        """
+        Parameters
+        ----------
+        nlive : int
+            Number of live points.
+        num_delete : int or None
+            Number of live points deleted and replaced per iteration, in parallel. ``None`` gives ``nlive // 2``.
+        num_inner_steps : int or None
+            Slice moves per new point. ``None`` gives ``max(5, 2 * ndim)``, the minimum BlackJAX recommends for
+            reliable mixing: fewer can bias the evidence upward above ten dimensions.
+        dlogz : float
+            Stop once :math:`\\log(1 + Z_{\\rm live} / Z)` falls below this value.
+        nsimulations : int
+            Number of simulated prior-volume sequences for the weights and the evidence error.
+        checkpoint_every : int
+            With an output directory, write the run state every this many iterations; a run restarts from it.
+        **kwargs
+            Extra keyword arguments forwarded to ``blackjax.nss``, e.g. ``max_steps`` (stepping-out expansions per
+            slice) or ``max_shrinkage``.
+        """
+        self.nlive = int(nlive)
+        self.num_delete = self.nlive // 2 if num_delete is None else int(num_delete)
+        if not 0 < self.num_delete < self.nlive:
+            raise ValueError(f'num_delete = {self.num_delete} must be between 1 and nlive - 1 = {self.nlive - 1}.')
+        self.num_inner_steps = num_inner_steps
+        self.dlogz = float(dlogz)
+        self.nsimulations = int(nsimulations)
+        self.checkpoint_every = int(checkpoint_every)
+        self._kwargs = kwargs
+        self._step = None
+
+    @classmethod
+    def install(cls, installer):
+        installer.pip('blackjax')
+
+    def init(self, likelihood, prior, rng, **context):
+        if not BLACKJAX_INSTALLED or not hasattr(blackjax, 'nss'):
+            raise ImportError("A 'blackjax' version with nested slice sampling (blackjax.nss) is required.")
+        # The array-returning pooled evaluators are jax functions on the main process, so they trace into the
+        # jitted iteration; the ones that also return derived values convert to numpy and run through the pool.
+        likelihood_logpdf, self._likelihood_logpdf_with_derived = likelihood
+        prior_logpdf, _, self._prior_rvs, _ = prior
+        self._rng = rng
+        self._pool = context['pool']
+        self._ndim = context['ndim']
+        self._output_dir = context.get('output_dir')
+        num_inner_steps = max(5, 2 * self._ndim) if self.num_inner_steps is None else int(self.num_inner_steps)
+        self._algorithm = blackjax.nss(logprior_fn=lambda position: prior_logpdf(position[None])[0],
+                                       loglikelihood_fn=lambda position: likelihood_logpdf(position[None])[0],
+                                       num_inner_steps=num_inner_steps, num_delete=self.num_delete, **self._kwargs)
+        self.logger.info('%d live points, %d deleted per iteration, %d slice moves per new point.',
+                         self.nlive, self.num_delete, num_inner_steps)
+
+    def run(self, max_iterations=None):
+        """Run nested sampling until convergence, or for at most *max_iterations* iterations.
+
+        Returns
+        -------
+        samples : numpy.ndarray, shape ``(npoints, ndim)``
+            Dead and final live points, in rescaled space. **Main process only**; workers return ``None``.
+        derived : numpy.ndarray
+            Derived-parameter values.
+        extras : dict
+            ``aweight``, ``logposterior``, and ``attrs`` carrying ``logevidence``, ``logevidence_error``, the number
+            of iterations, an approximate count of the likelihood evaluations (``nevaluations``) and of the batched
+            likelihood passes they took (``npasses``, the cost on a vectorized device).
+        """
+        from blackjax.ns.base import NSInfo
+        from blackjax.ns.utils import finalise, log_weights
+
+        if not self._pool.main:
+            self._pool.wait()
+            return None
+
+        if self._step is None:
+            def step(rng_key, state):
+                state, info = self._algorithm.step(rng_key, state)
+                # (num_delete, num_inner_steps) counts. Each slice move evaluates the likelihood once per stepping-out
+                # expansion and once per shrinkage. Vmapped, the expansion and shrinkage loops of a move run until the
+                # slowest of the num_delete points is done: the batched passes are the per-move maxima, at least.
+                counts = {getattr(path[-1], 'name', None): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(info.update_info)}
+                expansions, shrinks = counts['num_expansions'], counts['num_shrink']
+                nevaluations = jnp.sum(expansions) + jnp.sum(shrinks)
+                npasses = jnp.sum(jnp.max(expansions, axis=0)) + jnp.sum(jnp.max(shrinks, axis=0))
+                return state, info.particles, nevaluations, npasses
+
+            self._step = jax.jit(step)
+
+        checkpoint_path = None if self._output_dir is None else self._output_dir / 'nss_state.pkl'
+        if checkpoint_path is not None and checkpoint_path.exists():
+            with open(checkpoint_path, 'rb') as file:
+                checkpoint = pickle.load(file)
+            state, dead, rng_key = (jax.tree_util.tree_map(jnp.asarray, checkpoint[name]) for name in ('state', 'dead', 'rng_key'))
+            dead = list(dead)
+            iteration, nevaluations, npasses = checkpoint['iteration'], checkpoint['nevaluations'], checkpoint.get('npasses', 0)
+            self.logger.info('Restarted from %s at iteration %d.', checkpoint_path, iteration)
+        else:
+            rng_key = jax.random.PRNGKey(int(self._rng.integers(2**32)))
+            rng_key, init_key = jax.random.split(rng_key)
+            start = time.time()
+            positions = jnp.asarray(self._prior_rvs(self.nlive, self._rng))
+            state = jax.jit(self._algorithm.init)(positions, init_key)
+            dead, iteration, nevaluations, npasses = [], 0, self.nlive, 1
+            self.logger.info('Initialized %d live points in %.1f s.', self.nlive, time.time() - start)
+
+        def write_checkpoint():
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint = dict(state=state, dead=dead, rng_key=rng_key, iteration=iteration, nevaluations=nevaluations, npasses=npasses)
+            with open(checkpoint_path.with_suffix('.tmp'), 'wb') as file:
+                pickle.dump(jax.device_get(checkpoint), file)
+            os.replace(checkpoint_path.with_suffix('.tmp'), checkpoint_path)
+
+        log_dlogz = np.log(np.expm1(self.dlogz))
+        run_start = time.time()
+        while max_iterations is None or iteration < max_iterations:
+            log_live_fraction = float(state.integrator.logZ_live - state.integrator.logZ)
+            if log_live_fraction < log_dlogz:
+                break
+            rng_key, step_key = jax.random.split(rng_key)
+            state, dead_particles, step_evaluations, step_passes = self._step(step_key, state)
+            dead.append(dead_particles)
+            iteration += 1
+            nevaluations += int(step_evaluations)
+            npasses += int(step_passes)
+            if iteration % self.checkpoint_every == 0:
+                self.logger.info('[%5d] log Z %.3f, log(Z_live / Z) %.3f, %d dead, ~%d evaluations in ~%d batched passes '
+                                 '(this iteration %d in %d), %.1f s.', iteration, float(state.integrator.logZ), log_live_fraction,
+                                 sum(len(particles.loglikelihood) for particles in dead), nevaluations, npasses, int(step_evaluations), int(step_passes),
+                                 time.time() - run_start)
+                if checkpoint_path is not None:
+                    write_checkpoint()
+        else:
+            self.logger.warning('Stopped at max_iterations = %d before convergence.', max_iterations)
+        # The final state too, so that a rerun on the same output directory returns this run's samples, or continues it.
+        if checkpoint_path is not None:
+            write_checkpoint()
+
+        final = finalise(state, [NSInfo(particles, None) for particles in dead], update_info=False)
+        rng_key, weight_key = jax.random.split(rng_key)
+        log_weight = log_weights(weight_key, final, shape=self.nsimulations)
+        log_evidence = np.asarray(jax.scipy.special.logsumexp(log_weight, axis=0))
+        log_weight = np.asarray(log_weight.mean(axis=-1))
+        samples = np.asarray(final.particles.position)
+        self.logger.info('Finished sampling: %d iterations, ~%d likelihood evaluations, %.1f s, log Z = %.3f +- %.3f.',
+                         iteration, nevaluations, time.time() - run_start, log_evidence.mean(), log_evidence.std())
+
+        # Derived values on every point, in chunks of num_delete per rank: the width the likelihood was sized for.
+        chunk_size = self.num_delete * self._pool.size
+        derived = []
+        for chunk_start in range(0, len(samples), chunk_size):
+            chunk = samples[chunk_start:chunk_start + chunk_size]
+            derived.extend(blob for _, blob in self._pool.map(self._likelihood_logpdf_with_derived, chunk))
+        self._pool.stop_wait()
+        extras = dict(aweight=np.exp(log_weight - log_weight.max()),
+                      logposterior=np.asarray(final.particles.loglikelihood + final.particles.logdensity),
+                      attrs=dict(logevidence=float(log_evidence.mean()), logevidence_error=float(log_evidence.std()),
+                                 niterations=iteration, nevaluations=nevaluations, npasses=npasses))
+        return samples, np.array(derived), extras

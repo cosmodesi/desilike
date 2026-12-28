@@ -1,13 +1,4 @@
-"""ACECosmology's file-loaded networks on GPU: P_cb served at several redshifts at once must be the network's.
-
-XLA on GPU with cuBLASLt on (``--xla_gpu_enable_cublaslt=true``, which the cosmodesi environment sets) miscompiles
-``(x @ W + b) * c`` for a constant scalar ``c`` and ``x`` of two rows or more: the bias comes out unscaled. A custom P_cb
-network with one output range for all its PCA coefficients, run at several redshifts, is that pattern (its last Dense layer,
-then jaxace's ``inv_maximin``); see ``_FencedNetwork`` in desilike/theories/primordial_cosmology.py. This test builds such a
-network (random weights) in a temporary directory, asks ACECosmology for its P_cb at five redshifts on the network's own k
-knots, and compares with the same network evaluated in numpy. It needs a GPU (it skips without one); on a GPU it fails
-without the fence when cuBLASLt is on.
-"""
+"""P_cb of ACECosmology at several redshifts on GPU is the network's (see _FencedNetwork); fails without the fence if cuBLASLt is on."""
 
 import json
 

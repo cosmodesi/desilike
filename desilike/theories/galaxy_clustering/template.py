@@ -1657,8 +1657,7 @@ class ShapeFitTheory(BAOTheory):
         df = \frac{f \sqrt{A_p}}{(f \sqrt{A_p})_{\rm fid}}
         dA = \frac{A_p}{(A_p)_{\rm fid}}
 
-    with :math:`f = \sigma_{8,\theta_{cb}} / \sigma_{8,\delta_{cb}}` the growth rate (``growth_mode='ptt_pk'``), or the cosmology's
-    background growth rate (``growth_mode='background'``, the IDE engines); the fiducial's is the former either way.
+    with :math:`f = \sigma_{8,\theta_{cb}} / \sigma_{8,\delta_{cb}}` the growth rate (see ``growth_mode``).
 
     Parameters
     ----------
@@ -1681,9 +1680,7 @@ class ShapeFitTheory(BAOTheory):
     cosmo : PrimordialCosmology, optional
         Cosmology provider; a :class:`CosmoprimoCosmology` is created if not given.
     growth_mode : str, default='ptt_pk'
-        How ``f`` is obtained, as in :class:`DirectSpectrum2Template`: ``'ptt_pk'`` from the velocity power
-        (``sigma8(theta_cb) / sigma8(delta_cb)``), ``'background'`` from the cosmology's background growth rate (the IDE engines,
-        whose custom networks serve no theta_cb); ``'auto'`` resolves it from the engine as the template does.
+        ``'background'`` takes ``f`` from the background growth rate, for the IDE engines; ``'auto'`` as in :class:`DirectSpectrum2Template`.
 
     Attributes
     ----------

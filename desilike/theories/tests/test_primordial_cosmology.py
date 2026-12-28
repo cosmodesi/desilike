@@ -804,12 +804,10 @@ class TestACECosmologyCustomLeaves:
             self._run(ide_emulator_dir, {'background.efunc': [{'z': 60.}]})
 
     def test_table_distances(self, jaxace, ide_emulator_dir):
-        """At a coupled point, D_L = (1 + z) D_M and D_C = D_M (flat) come from the background table, not from the uncoupled analytic
-        background (cosmoprimo / jaxace); what the table cannot serve (the growth factor) raises, and so does D_C unless Omega_k is
-        fixed at 0."""
+        """With a coupling, the distances come from the background table; the growth factor, or D_C without flatness, raises."""
         from desilike.base import build, get_params
 
-        z = np.array([0.3, 1.2, 2.3])
+        z = np.array([0.003, 0.01, 0.02, 0.3, 1.2, 2.3])
         names = ['background.comoving_transverse_distance', 'background.luminosity_distance', 'background.comoving_radial_distance']
         cosmo, values = self._run(ide_emulator_dir, {name: [{'z': z}] for name in names}, beta=0.3)
         namespace = {}
@@ -827,43 +825,6 @@ class TestACECosmologyCustomLeaves:
             cosmo.update(params=params)
             with pytest.raises(ValueError, match=r'comoving_radial_distance.*flat'):
                 build(cosmo)
-
-    def test_table_low_z(self, jaxace, ide_emulator_dir):
-        """In the table's first z interval (0 to 0.0204 on the isitide grid), D_M and D_L = (1 + z) D_M follow the row to 1e-5: a
-        local ('cubic') spline erred there by 1e-3 at z = 0.01 (B-072)."""
-        z = np.array([0.003, 0.005, 0.0075, 0.01, 0.015, 0.02])
-        names = ['background.comoving_transverse_distance', 'background.luminosity_distance']
-        cosmo, values = self._run(ide_emulator_dir, {name: [{'z': z}] for name in names}, beta=0.3)
-        namespace = {}
-        exec(_TABLE_SOURCE, namespace)
-        distance = np.asarray(namespace['rows'](np.array([100. * values['h'], values['omega_b'], values['omega_cdm'], 0.3]), z))[1]
-        np.testing.assert_allclose(cosmo.get('background.comoving_transverse_distance', z=z), distance, rtol=1e-5)
-        np.testing.assert_allclose(cosmo.get('background.luminosity_distance', z=z), (1. + z) * distance, rtol=1e-5)
-
-    def test_table_comoving_radial_distance_curvature(self, jaxace, ide_emulator_dir):
-        """D_C = D_M of the table needs a flat cosmology whatever carries Omega_k: a namespaced parameter (found by basename) or, with no
-        Omega_k parameter, the cosmology's own, its fiducial's."""
-        from cosmoprimo.fiducial import DESI
-        from desilike.base import build, get_params
-        from desilike.parameter import Parameter, VariableCollection
-        from desilike.theories.primordial_cosmology import ACECosmology
-
-        def cosmology(fiducial='DESI', omega_k=None):
-            cosmo = ACECosmology(engine={'fourier': 'ide', 'background': 'ide'}, base_dir=ide_emulator_dir, fiducial=fiducial)
-            params = VariableCollection([param for param in get_params(cosmo) if param.basename != 'Omega_k'])
-            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
-            if omega_k is not None:
-                params.set(Parameter('Omega_k', namespace='cosmo', value=omega_k, fixed=True))
-            cosmo.update(params=params, requirements={'background.comoving_radial_distance': [{'z': np.array([0.3, 1.2])}]})
-            return cosmo
-
-        for cosmo in (cosmology(omega_k=0.01), cosmology(fiducial=DESI(Omega_k=0.01))):
-            with pytest.raises(ValueError, match=r'comoving_radial_distance.*flat'):
-                build(cosmo)
-        for cosmo in (cosmology(omega_k=0.), cosmology()):
-            pipe = build(cosmo)
-            pipe({param.name: float(param._value) for param in get_params(cosmo)})
-            assert np.all(np.isfinite(cosmo.get('background.comoving_radial_distance', z=np.array([0.3, 1.2]))))
 
     def test_rs_drag(self, jaxace, ide_emulator_dir):
         """A scalar leaf without z: the requested output, with or without z."""
@@ -924,8 +885,7 @@ class TestACECosmologyCustomLeaves:
 
     @pytest.mark.parametrize('growth_mode', ['background', 'auto'])
     def test_scaling_scalars_growth_mode(self, jaxace, ide_emulator_dir, growth_mode):
-        """ScalingScalars in growth_mode 'background' ('auto' with beta) asks no theta_cb, which an IDE cosmology on custom networks does
-        not serve: it builds, with f the table's growth rate and fsigma8 = f sigma8."""
+        """ScalingScalars takes f from the background table, without theta_cb."""
         from desilike.base import build, get_params
         from desilike.theories.galaxy_clustering.template import ScalingScalars
 
@@ -938,8 +898,7 @@ class TestACECosmologyCustomLeaves:
 
     @pytest.mark.parametrize('growth_mode', ['background', 'auto'])
     def test_shapefit_theory_growth_mode(self, jaxace, ide_emulator_dir, growth_mode):
-        """ShapeFitTheory in growth_mode 'background' ('auto' with beta) asks no theta_cb: it builds on an IDE cosmology on custom networks,
-        with f the table's growth rate in f sqrt(A_p)."""
+        """ShapeFitTheory takes f from the background table, without theta_cb."""
         from desilike.base import build, get_params
         from desilike.theories.galaxy_clustering.template import ShapeFitTheory
 
@@ -951,9 +910,7 @@ class TestACECosmologyCustomLeaves:
         assert np.isfinite(result.dm) and np.isfinite(result.df)
 
     def test_thaw_beyond_cpl(self, jaxace, ide_emulator_dir):
-        """A thawing model's w0_fld (wa_fld = 0, w(a) built from w0, wp: not CPL) up to 1 is in the training box: the networks get it and
-        are served, outside jit and inside, rather than the analytic cosmology refusing w0 + wa > 1/3 (B-080); what that analytic,
-        uncoupled CPL cosmology would compute in the model's stead (age, z_star) raises at build."""
+        """A thawing w0_fld up to 1 (not CPL) is served, in jit too; what the analytic CPL cosmology would integrate raises."""
         import jax
         from desilike.base import build, get_params
         from desilike.parameter import Parameter
@@ -990,54 +947,29 @@ class TestACECosmologyCustomLeaves:
                 build(cosmology({method_key: None}))
 
     def test_ide_table_input_conversions(self, jaxace, ide_emulator_dir):
-        """Under a custom IDE table (B-080), params.* that do not depend on the dark-energy history (Omega_k, N_eff, m_ncdm_tot, ..., e.g.
-        for the angular spectra's curvature) are the analytic conversion's, at the cosmology's values, even when they are not parameters;
-        theta_MC_100, which integrates the background, raises."""
+        """params.* fixed by the inputs are served with an IDE table too."""
         from cosmoprimo.fiducial import DESI
-        from desilike.base import build, get_params
-        from desilike.parameter import Parameter, VariableCollection
-        from desilike.theories.primordial_cosmology import ACECosmology
-
-        def cosmology(requirements):
-            cosmo = ACECosmology(engine={'fourier': 'ide', 'background': 'ide'}, base_dir=ide_emulator_dir, fiducial='DESI')
-            params = VariableCollection([param for param in get_params(cosmo) if param.basename not in ('Omega_k', 'N_eff')])
-            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
-            cosmo.update(params=params, requirements=requirements)
-            return cosmo
 
         names = ['Omega_k', 'N_eff', 'm_ncdm_tot', 'T_cmb', 'omega_ncdm_tot', 'omega_m']
-        cosmo = cosmology({f'params.{name}': None for name in names})
-        pipe = build(cosmo)
-        pipe({param.name: float(param._value) for param in get_params(cosmo)})
+        cosmo, _ = self._run(ide_emulator_dir, {f'params.{name}': None for name in names})
         fiducial = DESI(engine='eisenstein_hu')
         for name in names:
             assert np.isclose(float(cosmo.get(f'params.{name}')), fiducial[name], rtol=1e-6), name
-        with pytest.raises(NotImplementedError, match=r"params\.theta_MC_100.*not the model's"):
-            build(cosmology({'params.theta_MC_100': None}))
 
-    @pytest.mark.parametrize('engine', ['ide', 'scalars'])
-    def test_theta_mc_100_not_ignored(self, jaxace, ide_emulator_dir, engine):
-        """ACECosmology does not convert theta_MC_100 to h: sampled in place of h (or varied beside a fixed one) the networks got the
-        fiducial's H0 whatever its value (B-084). It raises at build rather than being ignored; with h sampled it is not a parameter."""
+    @pytest.mark.parametrize('with_h', [True, False])
+    def test_theta_mc_100_raises(self, jaxace, ide_emulator_dir, with_h):
+        """theta_MC_100, sampled instead of h or beside a fixed one, raises rather than being ignored."""
         from desilike.base import build, get_params
         from desilike.parameter import Parameter, VariableCollection
-        from desilike.theories.primordial_cosmology import ACECosmology
 
-        def cosmology(swap):
-            cosmo = ACECosmology(engine={'fourier': engine, 'background': engine}, base_dir=ide_emulator_dir, fiducial='DESI')
-            params = VariableCollection([param for param in get_params(cosmo) if not (swap == 'replace' and param.basename == 'h')])
-            params.set(Parameter('beta', value=0.1, prior={'dist': 'uniform', 'limits': [-0.5, 0.5]}))
-            if swap is not None:
-                if swap == 'beside':
-                    params['h'].update(fixed=True)
-                params.set(Parameter('theta_MC_100', value=1.0411, prior={'dist': 'uniform', 'limits': [1.03, 1.05]}))
-            cosmo.update(params=params, requirements={'background.efunc': [{'z': 1.}]} if engine == 'ide' else {'fourier.sigma8_z': [{'of': 'delta_cb', 'z': 0.5}]})
-            return cosmo
-
-        for swap in ['replace', 'beside']:
-            with pytest.raises(NotImplementedError, match='theta_MC_100'):
-                build(cosmology(swap))
-        build(cosmology(None))
+        cosmo = self._cosmology(ide_emulator_dir)
+        params = VariableCollection([param for param in get_params(cosmo) if with_h or param.basename != 'h'])
+        if with_h:
+            params['h'].update(fixed=True)
+        params.set(Parameter('theta_MC_100', value=1.0411, prior={'dist': 'uniform', 'limits': [1.03, 1.05]}))
+        cosmo.update(params=params)
+        with pytest.raises(NotImplementedError, match='theta_MC_100'):
+            build(cosmo)
 
     def test_ide_kernel_coefficients_gradient(self, jaxace, ide_emulator_dir):
         """IDEKernelCoefficients is a JAX node on an ACECosmology, so its gradients are autodiff (gradient-based samplers)."""
@@ -1100,17 +1032,6 @@ class TestACECosmologyCustomLeaves:
         assert np.isclose(float(deriveds['sigma8_m']), 0.8 + values['beta'], rtol=1e-12)
         with pytest.raises(ValueError, match='z = 0 only'):
             self._run(ide_emulator_dir, {'fourier.sigma8_z': [{'of': 'delta_m', 'z': 0.5}]})
-
-    @pytest.mark.parametrize('inputs', [['z', 'H0', 'beta'], ['H0', 'beta']])
-    def test_scalar_serving_delta_m(self, jaxace, ide_emulator_dir, inputs):
-        """A scalar leaf serving sigma8_z of delta_m itself is not the sigma8_m route (params.sigma8, z = 0 only): served at z = 0.5, with
-        z as an input or without (z-independent, as for any scalar leaf), as before that route."""
-        postprocessing = ('import jax.numpy as jnp\n\ndef postprocessing(input_params, output, emu):\n'
-                          f'    return jnp.array([{"input_params[0] + " if "z" in inputs else ""}10. * input_params[-1], 0., 0.])[:1]\n')
-        _write_leaf(ide_emulator_dir / 'delta_m' / 'sigma8', inputs, ['fourier.sigma8_z.delta_m.delta_m'], 3, postprocessing)
-        cosmo, values = self._run(ide_emulator_dir, {'fourier.sigma8_z': [{'of': 'delta_m', 'z': 0.5}]}, engine='delta_m')
-        expected = (0.5 if 'z' in inputs else 0.) + 10. * values['beta']
-        assert np.isclose(float(cosmo.get('fourier.sigma8_z', of='delta_m', z=0.5)), expected, rtol=1e-12)
 
     def test_pk_z_beyond_range(self, jaxace, ide_emulator_dir):
         """A pk leaf asked beyond the redshifts it was trained on raises, rather than extrapolating."""

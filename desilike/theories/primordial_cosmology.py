@@ -1436,14 +1436,12 @@ _TABLE_DERIVED = {'background.Omega_b': 'background.efunc',
                   'background.luminosity_distance': 'background.comoving_transverse_distance',
                   'background.comoving_radial_distance': 'background.comoving_transverse_distance'}
 
-# IDE MOD: requirements a scalar leaf taking no z serves from another of its outputs: the total-matter sigma8 at z = 0 (the derived
-# sigma8_m) is CAMB's sigma8, a 'params.sigma8' leaf, at z = 0 only (checked at build).
+# IDE MOD: the total-matter sigma8 at z = 0 (the derived sigma8_m) is the 'params.sigma8' of a scalar leaf
 _SCALAR_DERIVED = {'fourier.sigma8_z.delta_m.delta_m': 'params.sigma8'}
 
 
 def _scalar_derived_output(method_key, metadata):
-    """The output (see :data:`_SCALAR_DERIVED`) through which a custom scalar leaf taking no z (*metadata*, see
-    :func:`_find_custom_metadata`) serves *method_key*, when it does not serve it itself; ``None`` otherwise."""
+    """The output through which a scalar leaf serves *method_key* by :data:`_SCALAR_DERIVED`, else ``None``."""
     output = _SCALAR_DERIVED.get(method_key)
     if (metadata.get('leaf', None) == 'scalar' and 'z' not in metadata['inputs'] and output in metadata['outputs']
             and _served_output(method_key, metadata['outputs']) is None):
@@ -1451,13 +1449,9 @@ def _scalar_derived_output(method_key, metadata):
     return None
 
 
-# Derived parameters fixed by the inputs whatever the model (the analytic cosmology converts them right for an IDE model too): today's
-# densities and species, independent of the dark-energy history (unlike, e.g., theta_MC_100 or the age).
+# Parameters fixed by the inputs whatever the dark energy, so the analytic cosmology gives them for an IDE model too.
 _PARAMS_FROM_INPUTS = ('h', 'H0', 'A_s', 'Omega_m', 'Omega_b', 'Omega_cdm', 'omega_cdm_early', 'omega_m', 'omega_b', 'Omega_k', 'N_eff',
                        'N_ur', 'm_ncdm', 'm_ncdm_tot', 'omega_ncdm', 'omega_ncdm_tot', 'Omega_ncdm_tot', 'T_cmb', 'Omega_r', 'omega_r', 'Omega_g')
-
-# IDE MOD (B-080): the dark energy the analytic cosmology is not given under a custom IDE table (see ACECosmology.__post_init__)
-_ANALYTIC_DARK_ENERGY = ('w0_fld', 'wa_fld')
 
 # The background quantities ACECosmology computes analytically (_ace_background) when no emulator serves them.
 _ACE_BACKGROUND = ('background.efunc', 'background.comoving_transverse_distance', 'background.comoving_radial_distance',
@@ -1524,7 +1518,7 @@ def _table_value(method_key, outputs, z_grid, rows, z, get_param):
     x_grid, x = np.log1p(z_grid), np.log1p(z)
     _check_leaf_z(method_key, z, (z_grid[0], z_grid[-1]))
     row = rows[outputs.index(_TABLE_DERIVED.get(method_key, method_key))]
-    # IDE MOD: a C2 (not-a-knot) spline: the local C1 'cubic' erred by 1e-3 in the first interval (D_L at z = 0.01, B-072)
+    # IDE MOD: 'cubic2' is accurate at the ends of the grid too, where 'cubic' erred by 1e-3 (z = 0.01)
     value = jnp.reshape(interpax.interp1d(np.clip(np.ravel(x), x_grid[0], x_grid[-1]), x_grid, row, method='cubic2'), z.shape)
     if method_key == 'background.Omega_b':
         value = get_param('omega_b') * (1. + z)**3 / (get_param('h') * value)**2
@@ -1536,14 +1530,8 @@ def _table_value(method_key, outputs, z_grid, rows, z, get_param):
 class _FencedNetwork:
     """A trained network (a jaxace ``FlaxEmulator``) whose output XLA cannot fuse into the operation that follows.
 
-    Works around an XLA miscompilation on GPU with cuBLASLt on (``--xla_gpu_enable_cublaslt=true``, which the cosmodesi
-    environment sets; seen with jax / jaxlib 0.9.1, cuBLAS 12.9, A100): ``(x @ W + b) * c``, with ``c`` a compile-time
-    constant scalar and ``x`` of two rows or more, becomes one cuBLASLt matmul that adds ``b`` in its BIAS epilogue and takes
-    ``c`` as its alpha -- and cuBLASLt computes ``alpha * (x @ W) + b``: ``b`` comes out unscaled. A network's last Dense
-    layer followed by its output de-normalisation (jaxace's ``inv_maximin``) is that pattern whenever the network has one
-    output range for all its outputs, as the custom P_cb / P_nowiggle networks do (one range for all PCA coefficients), and
-    is run at several redshifts (or cosmologies) at once: P_cb came out wrong by factors of up to 100 (camb-emu) and by
-    25-40% (IDE). An optimisation barrier on the network output keeps the multiply out of the matmul.
+    On GPU with ``--xla_gpu_enable_cublaslt=true``, XLA computes ``(x @ W + b) * c`` for a batch of ``x`` as
+    ``c * (x @ W) + b``: a network with one output range for all outputs, as those of P_cb, came out wrong by 25% or more.
     """
 
     def __init__(self, network):
@@ -1569,8 +1557,7 @@ def _fence_networks(emulators):
     """Put the trained network of *emulators* (one emulator or a dict of them, as loaded from files by
     :meth:`ACECosmology._load_emulator`) behind :class:`_FencedNetwork`; returns *emulators*.
 
-    The first time, on a GPU, check the miscompilation on this XLA: raise if the fence does not hold, and warn if the
-    unfenced pattern is miscompiled, as any other JAX code of the process with that pattern is then wrong too.
+    The first time, on a GPU, check that this holds.
     """
     for emulator in (emulators.values() if isinstance(emulators, dict) else [emulators]):
         name = 'emulator' if hasattr(emulator, 'emulator') else 'trained_emulator'  # jaxcapse's MLP / jaxmapse, jaxace
@@ -1583,13 +1570,7 @@ def _fence_networks(emulators):
         expected = (x @ weight + bias) * 100.
         fenced = jax.jit(lambda x: jax.lax.optimization_barrier(x @ weight + bias) * 100.)(x)
         if not np.allclose(fenced, expected, rtol=1e-2):
-            raise RuntimeError('this XLA miscompiles (x @ W + b) * c on GPU even behind an optimization barrier, so the '
-                               'emulator networks would be wrong (see desilike.theories.primordial_cosmology._FencedNetwork): '
-                               'set XLA_FLAGS="$XLA_FLAGS --xla_gpu_enable_cublaslt=false" before starting Python')
-        if not np.allclose(jax.jit(lambda x: (x @ weight + bias) * 100.)(x), expected, rtol=1e-2):
-            warnings.warn('this XLA (cuBLASLt on) miscompiles (x @ W + b) * c on GPU, with c a constant scalar: ACECosmology\'s '
-                          'networks are protected, but other JAX code of this process may be wrong; XLA_FLAGS="$XLA_FLAGS '
-                          '--xla_gpu_enable_cublaslt=false" avoids it everywhere')
+            raise RuntimeError('XLA miscompiles the emulator networks on this GPU: set XLA_FLAGS="$XLA_FLAGS --xla_gpu_enable_cublaslt=false"')
     return emulators
 
 
@@ -1777,7 +1758,7 @@ class ACECosmology(PrimordialCosmology):
         self.training_range = Constraint('ace_range', scale=0.01, description='distance outside the ACE emulators training domain')
         self._linear_constraints = []
         self._early_cdm = None  # IDE MOD (option B): settings of an omega_cdm_early input, from the emulators
-        self._model_inputs = []  # IDE MOD (B-080): the inputs only the custom networks know, under a custom background table
+        self._has_table, self._model_inputs = False, []  # IDE MOD: whether a custom table serves the background, and its model's own inputs
         self._theta_star_band = None  # IDE MOD (theta_* band): (theta_* emulator, (low, high)) when the training drew theta_* in a band
 
     @classmethod
@@ -1938,12 +1919,10 @@ class ACECosmology(PrimordialCosmology):
         if background_engine not in ('cosmoprimo', 'jaxace'):
             raise ValueError("background_engine must be 'cosmoprimo' or 'jaxace', not "
                              f'{background_engine!r}')
-        # B-084: theta_MC_100 is not converted to h here (it is not among the analytic cosmology's inputs, and would need a background
-        # solve): sampled in place of h, or varied beside a fixed h, it was ignored and the networks got the fiducial's H0. Refuse it.
+        # theta_MC_100 would be ignored: the networks take H0
         theta = next((param for param in self.params if param.basename == 'theta_MC_100'), None)
         if theta is not None and (not theta.fixed or not {param.basename for param in self.params} & {'h', 'H0'}):
-            raise NotImplementedError('ACECosmology does not convert theta_MC_100 to h: it would be ignored (the networks would get the '
-                                      "fiducial's H0); sample h (or H0) instead")
+            raise NotImplementedError('ACECosmology does not convert theta_MC_100 to h: sample h (or H0) instead')
         self._background_engine = background_engine
         self._engine = str(engine)
         if base_dir is not None:
@@ -1982,14 +1961,12 @@ class ACECosmology(PrimordialCosmology):
         # Packaged jaxace (ACE) emulator, if any: beyond its own matched requirements, it also
         # provides f_z for fourier.pk of='theta_cb' (see _load_emulators_for_new_requirements).
         self._ace_emulator_key = next((key for key, metadata in self._emulator_metadata.items() if metadata.get('kind') == 'jaxace'), None)
-        # IDE MOD (B-080): the inputs only the custom networks know (an IDE coupling beta, a thawing w_p). With a custom background table
-        # their model is not the analytic cosmology (cosmoprimo / jaxace: uncoupled, CPL w0waCDM): that one only converts the parameters
-        # (h, H0, the densities, whatever w(a)), is given no dark energy (a thawing w0 up to 1 with wa_fld = 0 is not CPL: cosmoprimo
-        # refused w0 + wa > 1/3, and gave nan inside jit), and what it would integrate in the model's stead raises.
+        # IDE MOD: with a custom background table, the analytic cosmology is not the model's (it ignores beta, wp and a thawing w(a)): it
+        # only converts the parameters, without dark energy, and raises for the rest
         custom_inputs = {name for metadata in self._emulator_metadata.values() if metadata.get('kind', None) is None for name in metadata['inputs']}
-        has_table = any(metadata.get('leaf', None) == 'table' and any(output.startswith('background.') for output in metadata['outputs'])
-                        for metadata in self._emulator_metadata.values())
-        self._model_inputs = sorted(custom_inputs - _PACKAGED_COSMO_PARAMS - {'H0', 'z', 'omega_cdm_early'}) if has_table else []
+        self._has_table = any(metadata.get('leaf', None) == 'table' and any(output.startswith('background.') for output in metadata['outputs'])
+                              for metadata in self._emulator_metadata.values())
+        self._model_inputs = sorted(custom_inputs - _PACKAGED_COSMO_PARAMS - {'H0', 'z', 'omega_cdm_early'}) if self._has_table else []
         self._loaded_emulators = {}
         self._method_emulator_matching = {}
         self._conversion = conversion
@@ -2003,8 +1980,7 @@ class ACECosmology(PrimordialCosmology):
         self._filter_fiducial = _get_fiducial(fiducial).clone(engine='ace')
         self._filter_params = frozenset(self._filter_fiducial.get_default_params(include_conflicts=True))
         self._bao_filters = {}
-        # Load emulators for requirements already registered before __post_init__ (e.g. derived params); after the fiducial,
-        # which the D_C check reads (IDE MOD).
+        # Load emulators for requirements already registered before __post_init__ (e.g. derived params); needs the fiducial
         self._load_emulators_for_new_requirements()
 
     def add_requirements(self, requirements):
@@ -2120,29 +2096,18 @@ class ACECosmology(PrimordialCosmology):
                             self._warn_uncovered_params(emulator_key, method_key)
                             found = True
                             break
-                if not found and method_key in _TABLE_DERIVED:
+                if not found:
                     for emulator_key, metadata in self._emulator_metadata.items():
-                        if metadata.get('leaf', None) == 'table' and _TABLE_DERIVED[method_key] in metadata['outputs']:
+                        from_table = metadata.get('leaf', None) == 'table' and _TABLE_DERIVED.get(method_key) in metadata['outputs']
+                        if from_table or _scalar_derived_output(method_key, metadata) is not None:
                             if method_key == 'background.comoving_radial_distance':
-                                # Omega_k: the parameter's (by basename) or, with no Omega_k parameter, the cosmology's own, which
-                                # is its fiducial's under conversion='cosmoprimo' and 0 under 'jaxace' (flat w0waCDM)
-                                omega_k_param = next((param for param in self.params if param.basename == 'Omega_k'), None)
-                                if omega_k_param is None:
-                                    omega_k = self._fiducial['Omega_k'] if self._conversion == 'cosmoprimo' else 0.
+                                omega_k = next((param for param in self.params if param.basename == 'Omega_k'), None)
+                                if omega_k is None:
+                                    flat = self._conversion != 'cosmoprimo' or self._fiducial['Omega_k'] == 0.
                                 else:
-                                    omega_k = omega_k_param.value if omega_k_param.fixed else 'varied'
-                                if omega_k != 0.:
-                                    raise ValueError(f'{method_key} is served by {emulator_key} as its D_M, which is D_C only for a flat cosmology: '
-                                                     f'fix Omega_k at 0 (it is {omega_k})')
-                            if emulator_key not in self._loaded_emulators:
-                                self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
-                            self._method_emulator_matching[method_key] = emulator_key
-                            self._warn_uncovered_params(emulator_key, method_key)
-                            found = True
-                            break
-                if not found and method_key in _SCALAR_DERIVED:
-                    for emulator_key, metadata in self._emulator_metadata.items():
-                        if _scalar_derived_output(method_key, metadata) is not None:
+                                    flat = omega_k.fixed and omega_k.value == 0.
+                                if not flat:
+                                    raise ValueError(f'{method_key} is D_M, as {emulator_key} serves it, only for a flat cosmology: fix Omega_k at 0')
                             if emulator_key not in self._loaded_emulators:
                                 self._loaded_emulators[emulator_key] = self._load_emulator(emulator_key)
                             self._method_emulator_matching[method_key] = emulator_key
@@ -2150,24 +2115,15 @@ class ACECosmology(PrimordialCosmology):
                             found = True
                             break
                 if not found:
-                    if method_key in _ACE_BACKGROUND and any(metadata.get('leaf', None) == 'table' and
-                                                             any(output.startswith('background.') for output in metadata['outputs'])
-                                                             for metadata in self._emulator_metadata.values()):
-                        # IDE MOD: a custom background table serves the background (e.g. a coupled IDE one): what it does not serve is not
-                        # mixed in from the analytic, uncoupled one. (background.age is not in _ACE_BACKGROUND: it stays analytic.)
-                        raise NotImplementedError(f'{method_key} is not served by the custom background table of this engine '
-                                                  '(it would fall back on the analytic background of cosmoprimo / jaxace)')
                     name = method_key[len('params.'):]
-                    if self._model_inputs and (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
-                                               or (method_key.startswith('params.') and name not in self.params and name not in _PARAMS_FROM_INPUTS)):
-                        # IDE MOD (B-080): under a custom IDE table (age, z_star, a derived parameter of the background)
-                        raise NotImplementedError(f"{method_key} is not served by the custom networks of this engine, and the analytic cosmology "
-                                                  f"(cosmoprimo / jaxace, uncoupled CPL w0waCDM) is not the model's: it does not know "
-                                                  f"{self._model_inputs}")
+                    # not fixed by the inputs: it depends on the model
+                    from_model = (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
+                                  or (method_key.startswith('params.') and name not in self.params and name not in _PARAMS_FROM_INPUTS))
+                    if self._has_table and (method_key in _ACE_BACKGROUND or (self._model_inputs and from_model)):  # IDE MOD
+                        raise NotImplementedError(f"{method_key} is not served by the custom background table of this engine, and the analytic "
+                                                  "cosmology (cosmoprimo / jaxace) is not the model's")
                     model_params = self._model_params()
-                    if model_params and (method_key.startswith('background.') or method_key == 'thermodynamics.z_star'
-                                         or (method_key.startswith('params.') and name not in self.params and name not in _PARAMS_FROM_INPUTS)):
-                        # these quantities are fixed by the inputs whatever the model; anything else comes out of cosmoprimo / jaxace
+                    if model_params and from_model:
                         warnings.warn(f'{method_key} is not served by any emulator: it falls back on cosmoprimo / jaxace, '
                                       f'which ignore the varied parameter(s) {model_params}')
                     # thermodynamics.z_star: computed analytically in __call__, no emulator
@@ -2240,8 +2196,8 @@ class ACECosmology(PrimordialCosmology):
             # Only forward the standard cosmological parameters to cosmoprimo: extra,
             # emulator-specific nuisance inputs (e.g. 'mu1', 'Sigma1', ...) are unknown to
             # it and must be read directly from self._param_values (see get_param below).
-            # IDE MOD (B-080): under a custom IDE table, no dark energy (see __post_init__): w0_fld, wa_fld go to the networks as given
-            excluded = _ANALYTIC_DARK_ENERGY if self._model_inputs else ()
+            # IDE MOD: the model's dark energy goes to the networks only
+            excluded = ('w0_fld', 'wa_fld') if self._model_inputs else ()
             cosmo_params = {name: value for name, value in self._param_values.items() if name in self._cosmoprimo_params and name not in excluded}
             cosmoprimo_cosmo = _build_cosmoprimo(self._fiducial, cosmo_params)
             clipped_cosmo = cosmoprimo_cosmo

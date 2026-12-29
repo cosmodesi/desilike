@@ -468,6 +468,52 @@ class TestInstallerWrite:
             config = yaml.safe_load(file)
         assert config['pylib_dir'] == ['/lib/a']
 
+    def test_write_in_parallel(self, isolated_config):
+        """Entries written at the same time are all kept, and the configuration can be read at any time."""
+        from concurrent.futures import ThreadPoolExecutor
+        installer = Installer()
+
+        def write(index):
+            Installer().write({f'section{index}': {'data_dir': '/data/' + 'x' * index}})
+            return 'install_dir' in Installer._load_config(installer.config_fn)
+
+        with ThreadPoolExecutor(8) as executor:
+            assert all(executor.map(write, range(40)))
+        config = Installer._load_config(installer.config_fn)
+        assert all(config[f'section{index}'] == {'data_dir': '/data/' + 'x' * index} for index in range(40))
+        assert sorted(os.listdir(installer.config_dir)) == ['config.yaml', 'profile.sh']
+
+    def test_write_replaces_file_only_if_changed(self, isolated_config):
+        """The file is not touched if its content is the same; a new content keeps its permissions, and a link to it."""
+        installer = Installer()
+        installer.write({'pylib_dir': '/lib/a'})
+        os.chmod(installer.config_fn, 0o640)
+        inode = os.stat(installer.config_fn).st_ino
+        installer.write({'pylib_dir': '/lib/a'})
+        assert os.stat(installer.config_fn).st_ino == inode
+        target = os.path.join(os.path.dirname(installer.config_dir), 'shared.yaml')
+        os.rename(installer.config_fn, target)
+        os.symlink(target, installer.config_fn)
+        installer.write({'pylib_dir': '/lib/b'})
+        assert os.path.islink(installer.config_fn) and os.stat(target).st_mode & 0o777 == 0o640
+        assert Installer._load_config(target)['pylib_dir'] == ['/lib/b', '/lib/a']
+
+    def test_configuration_without_permission(self, isolated_config, monkeypatch, tmp_path):
+        """A configuration that cannot be written is read, and what is added goes to the home directory."""
+        config_dir, install_dir = isolated_config
+        Installer()
+        monkeypatch.setattr(Installer, 'home_dir', str(tmp_path / 'home'))
+        os.chmod(config_dir, 0o500)
+        try:
+            installer = Installer()
+            assert installer.install_dir == str(install_dir)
+            installer.write({'pylib_dir': '/lib/a'})
+        finally:
+            os.chmod(config_dir, 0o700)
+        assert installer.config_dir == str(tmp_path / 'home' / '.desilike') and os.path.isfile(installer.config_fn)
+        assert 'pylib_dir' not in Installer._load_config(str(config_dir / 'config.yaml'))
+
+
 
 class TestInstallerSetenv:
 

@@ -1,8 +1,12 @@
-import os
-import sys
+import contextlib
+import fcntl
 import logging
-
+import os
+import shutil
+import sys
+import uuid
 from pathlib import Path
+
 import yaml
 
 
@@ -112,6 +116,35 @@ def extract(in_fn, out_fn, remove=True):
             tar.extractall(out_fn)
     if remove and out_fn != in_fn:
         in_fn.unlink()
+
+
+@contextlib.contextmanager
+def lock_directory(directory):
+    """Context in which this process alone holds the lock of ``directory``: others wait for it. It locks nothing if the filesystem has no locks."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError as exc:
+            logger.warning(f'Could not lock {directory}: {exc!r}.')
+        yield
+    finally:
+        os.close(descriptor)  # releases the lock
+
+
+def write_text(fn, text):
+    """Write ``text`` to file ``fn``, that is replaced in one step: another process reads the previous content or the new one, never a part of it. The file is left as it is if it has this content."""
+    fn = Path(fn).resolve()  # a link to the file remains one
+    if fn.is_file() and fn.read_text() == text:
+        return
+    new_fn = fn.with_name(f'.{fn.name}.{uuid.uuid4().hex}')
+    try:
+        new_fn.write_text(text)
+        if fn.is_file():
+            shutil.copymode(fn, new_fn)
+        os.replace(new_fn, fn)
+    finally:
+        new_fn.unlink(missing_ok=True)
 
 
 def exists_package(pkgname):
@@ -271,10 +304,7 @@ class Installer:
         config_source = {}
         if Path(self.config_fn).is_file():
             config_source = self.config_fn
-            try:
-                with open(self.config_fn, 'a'):
-                    pass
-            except PermissionError:  # from now on, write to home
+            if not all(os.access(path, os.W_OK) for path in [self.config_fn, self.config_dir]):  # from now on, write to home
                 self.config_dir = default_config_dir
         config = self._load_config(config_source)
 
@@ -456,7 +486,7 @@ class Installer:
 
     def write(self, config, update=True):
         """
-        Write configuration to :attr:`config_fn`.
+        Write configuration to :attr:`config_fn`, and the corresponding :attr:`profile_fn`. Several processes can do so at the same time.
 
         Parameters
         ----------
@@ -476,22 +506,18 @@ class Installer:
         for key in dirs + ['source']:
             if key in config:
                 config[key] = make_list(config[key])
-        if update and Path(self.config_fn).is_file():
-            base_config = self._load_config(self.config_fn)
-            config = {**base_config, **config}
-            for key in dirs + ['source']:
-                paths = make_list(config.get(key, []))
-                config[key] = paths + [path for path in make_list(base_config.get(key, [])) if path not in paths]
-        Path(self.config_fn).parent.mkdir(parents=True, exist_ok=True)
-        with open(self.config_fn, 'w') as file:
-            yaml.safe_dump(config, file, default_flow_style=False, sort_keys=False)
-        Path(self.profile_fn).parent.mkdir(parents=True, exist_ok=True)
-        with open(self.profile_fn, 'w') as file:
-            file.write('#!/bin/bash\n')
-            for key, keybash in zip(dirs, ['PYTHONPATH', 'PATH', 'LD_LIBRARY_PATH']):
-                if key in config:
-                    file.write(f"export {keybash}={':'.join(config[key] + [f'${keybash}'])}\n")
-            file.writelines(f'source {source_fn}\n' for source_fn in config.get('source', []))
+        Path(self.config_dir).mkdir(parents=True, exist_ok=True)
+        with lock_directory(self.config_dir):  # from reading to writing, not to lose what another process adds in between
+            if update and Path(self.config_fn).is_file():
+                base_config = self._load_config(self.config_fn)
+                config = {**base_config, **config}
+                for key in dirs + ['source']:
+                    paths = make_list(config.get(key, []))
+                    config[key] = paths + [path for path in make_list(base_config.get(key, [])) if path not in paths]
+            write_text(self.config_fn, yaml.safe_dump(config, default_flow_style=False, sort_keys=False))
+            exports = [f"export {keybash}={':'.join(config[key] + [f'${keybash}'])}" for key, keybash in zip(dirs, ['PYTHONPATH', 'PATH', 'LD_LIBRARY_PATH']) if key in config]
+            sources = [f'source {source_fn}' for source_fn in config.get('source', [])]
+            write_text(self.profile_fn, '\n'.join(['#!/bin/bash', *exports, *sources]) + '\n')
 
     def setenv(self):
         """Set environment (i.e. set paths). Called in desilike's __init__.py."""

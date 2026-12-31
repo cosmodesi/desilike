@@ -2912,7 +2912,7 @@ class FOLPSPTSpectrum3Poles(FOLPSPTSpectrum2Poles):
 
     def __post_init__(self, k=None, template=None, ells=None, mu=6, kernels='fk', rbao=104.,
                       A_full=True, remove_DeltaP=False, model='FOLPSD', damping='lor',
-                      precision=(4, 16, 4), renormalized=True, interpolation_method='linear',
+                      precision=None, renormalized=True, interpolation_method='linear',
                       scaling=None, nfftlog=128, nk=480, **kwargs):
         # Non-node setup only.  Deliberately not the parent's: that builds a ProjectToPoles over
         # ``ells``, which this calculator never uses and which cannot even be constructed when
@@ -3487,7 +3487,7 @@ class FOLPSTracerCorrelation2Poles(Calculator):
 #@jax.jit(static_argnames=['multipoles', 'precision', 'damping', 'interpolation_method', 'bias_scheme', 'model', 'renormalized'])
 def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
                               f0, qpar, qper, multipoles=('B000', 'B202'),
-                              precision=(4, 16, 4), damping='lor',
+                              precision=(4, 12, 4), quadrature='mapped', damping='lor',
                               interpolation_method='linear',
                               bias_scheme='folps', model='FOLPSD',
                               renormalized=True, use_fk=False, redshift_smearing=None,
@@ -3501,6 +3501,8 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
     bpars = jnp.asarray(pars)
 
     ells, provided = _resolve_spectrum3_multipoles(multipoles, basis=basis)
+    # only what is not folps' default, which older versions of folps do not take
+    sugiyama_options = {} if quadrature == 'legendre' else {'quadrature': quadrature}
 
     BispectrumClass = (
         folpsv2.BispectrumCalculator_fk
@@ -3554,6 +3556,7 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
             renormalize=renormalized,
             interpolation_method=interpolation_method,
             mg_kernel_fn=mg_kernel_fn,
+            **sugiyama_options,
         )
     else:
         result = bispectrum.Sugiyama_Bell(
@@ -3569,6 +3572,7 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
             bias_scheme=bias_scheme,
             renormalize=renormalized,
             interpolation_method=interpolation_method,
+            **sugiyama_options,
         )
 
     toret = []
@@ -3646,11 +3650,11 @@ class FOLPSTracerSpectrum3Poles(Calculator):
         Number density [(Mpc/h)^-3]. Stochastic parameters are in units of ``1/nbar``.
     model : str, default='FOLPSD'
     damping : str, default='lor'
-    precision : tuple, default=(4, 16, 4)
-        Gauss-Legendre orders ``(Nphi, Nx, Nmu)`` for the angular integration.  The Scoccimarro
-        basis has no ``Nx`` axis -- the triangle fixes that angle -- so it takes ``(Nphi, Nmu)``,
-        and a 3-tuple given there drops its middle entry.  The measurements below are for the
-        Sugiyama basis; the two shared axes are the ones they find already converged.
+    precision : tuple, default=None
+        Numbers of nodes ``(Nphi, Nx, Nmu)`` for the angular integration in the Sugiyama basis. Default is ``(4, 12, 4)`` for
+        ``quadrature='mapped'`` and ``(4, 16, 4)`` for ``quadrature='legendre'``. The Scoccimarro
+        basis has no ``Nx`` axis -- the triangle fixes that angle -- so it takes ``(Nphi, Nmu)``, ``(10, 10)`` by default.
+        The measurements below are for 'legendre' in the Sugiyama basis.
 
         The three axes are not equally hard.  Scored in :math:`\Delta\chi^2` through the real
         LRG3 window and the joint P+B covariance, against a converged ``(20, 40, 40)`` rule and
@@ -3670,10 +3674,12 @@ class FOLPSTracerSpectrum3Poles(Calculator):
 
         ``Nphi`` and ``Nmu`` converge spectrally and are ten orders of magnitude past any useful
         budget at the old ``(8, 10, 10)``; ``Nx`` converges slowly and carries the whole error.
-        So the old default was mis-allocated rather than over-resolved: ``(4, 16, 4)`` is 256
-        nodes against 800, **2.8x faster and 22x more accurate** (max :math:`\Delta\chi^2`
-        1.98 -> 0.089, p99 0.90 -> 0.037).  Raise to ``(5, 20, 4)`` for max 0.022 at 1.6x, or
-        back to ``(8, 10, 10)`` to reproduce older runs.
+        ``(4, 16, 4)`` is 256 nodes against 800, **2.8x faster and 22x more accurate** than ``(8, 10, 10)`` (max :math:`\Delta\chi^2`
+        1.98 -> 0.089, p99 0.90 -> 0.037). To reproduce older runs, take ``quadrature='legendre'`` with one of these.
+    quadrature : str, default='mapped'
+        Rule of the angular integration in the Sugiyama basis: 'legendre' for Gauss-Legendre rules, or 'mapped', with errors on the bispectrum
+        5 to 20 times smaller for 5 times fewer evaluations, since (k1, k2) and (k2, k1) are evaluated once; see ``folps.get_angular_quadrature``.
+        With a version of folps that does not have it, 'legendre' is used, with a warning.
     renormalized : bool, default=True
     interpolation_method : str, default='linear'
     redshift_smearing : callable or None, default=None
@@ -3784,7 +3790,7 @@ class FOLPSTracerSpectrum3Poles(Calculator):
 
     def __post_init__(self, k=None, pt=None, ells=((0, 0, 0), (2, 0, 2)), template=None,
                       prior_basis='physical_aap', fsat=None, sigv=None, rvir=None,
-                      nbar=1e-4, model='FOLPSD', damping='lor', precision=(4, 16, 4),
+                      nbar=1e-4, model='FOLPSD', damping='lor', precision=None, quadrature='mapped',
                       renormalized=True, interpolation_method='linear', redshift_smearing=None,
                       tracers=None, basis=None, **kwargs):
         # Non-node setup only.
@@ -3793,7 +3799,11 @@ class FOLPSTracerSpectrum3Poles(Calculator):
         settings = get_physical_stochastic_settings()
         self._fsat = float(fsat) if fsat is not None else settings['fsat']
         self._sigv = float(sigv) if sigv is not None else settings['sigv']
-        precision = tuple(precision)
+        quadrature = str(quadrature)
+        if quadrature == 'mapped' and self._basis != 'scoccimarro' and not hasattr(_import_folps(), 'get_angular_quadrature'):
+            warnings.warn("this version of folps does not have quadrature='mapped': using 'legendre'; update folps, or set quadrature='legendre'", stacklevel=2)
+            quadrature = 'legendre'
+        precision = tuple(precision or {'mapped': (4, 12, 4), 'legendre': (4, 16, 4)}[quadrature])
         if self._basis == 'scoccimarro':
             if len(precision) == 3:
                 # A 3-tuple is a Sugiyama (Nphi, Nx, Nmu), which says nothing about this basis:
@@ -3807,7 +3817,7 @@ class FOLPSTracerSpectrum3Poles(Calculator):
                                  f'{precision[-1]:d} Gauss-Legendre nodes are the roots of '
                                  f'P_{precision[-1]:d}, so that projection is identically zero')
         self._options = dict(model=str(model), damping=str(damping),
-                             precision=precision, renormalized=bool(renormalized),
+                             precision=precision, quadrature=quadrature, renormalized=bool(renormalized),
                              interpolation_method=str(interpolation_method), basis=self._basis)
 
     def __call__(self):

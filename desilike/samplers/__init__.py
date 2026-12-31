@@ -13,7 +13,7 @@ from .proposals import (BaseProposal, PriorProposal, SamplesProposal, GaussianPr
 _KERNEL_MODULES = {
     'Emcee': 'emcee', 'Zeus': 'zeus', 'MH': 'mhmcmc',
     'BlackjaxHMC': 'blackjax', 'BlackjaxNUTS': 'blackjax', 'BlackjaxMCLMC': 'blackjax',
-    'BlackjaxLAPS': 'blackjax', 'BlackjaxNSS': 'blackjax',
+    'BlackjaxLAPS': 'blackjax', 'BlackjaxChEES': 'blackjax', 'BlackjaxNSS': 'blackjax',
     'NumpyroNUTS': 'numpyro', 'NumpyroHMC': 'numpyro', 'NumpyroBarkerMH': 'numpyro',
     'NumpyroSA': 'numpyro', 'NumpyroAIES': 'numpyro', 'NumpyroESS': 'numpyro',
     'Dynesty': 'dynesty', 'Nautilus': 'nautilus', 'PocoMC': 'pocomc', 'SMC': 'smc',
@@ -39,6 +39,7 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(set(globals()) | set(_KERNEL_MODULES))
+
 
 __all__ = [
     'MH',

@@ -1,7 +1,7 @@
 """Proposal distributions: the beta = 0 end of a tempered / bridged sampling path.
 
 A proposal replaces the prior as the starting distribution handed to population kernels
-(see :meth:`~desilike.samplers.base.BaseSampler._set_proposal`). It does not change the
+(see :meth:`~desilike.samplers.base.BaseSampler._prepare_proposal`). It does not change the
 inferred posterior: kernels receive the likelihood as ``log_posterior - log_proposal``, so
 the tempered target ``proposal * likelihood^beta`` is the exact posterior at ``beta = 1``
 for any proposal. What it changes is the *distance* the sampler has to anneal over, and
@@ -31,7 +31,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..parameter import VariableCollection, _cumsize_params
+from ..parameter import VariableCollection
 from ..samples import diagnostics
 
 
@@ -66,7 +66,7 @@ class BaseProposal:
     @property
     def ndim(self):
         """Width of the flat parameter vector this proposal is bound to."""
-        return int(_cumsize_params(self.params)[-1])
+        return int(np.cumsum([0] + [param.size for param in self.params])[-1])
 
     def limits(self):
         """Return the ``(ndim, 2)`` hard prior limits of the bound parameters."""
@@ -103,19 +103,19 @@ class PriorProposal(BaseProposal):
     """
 
     def logpdf(self, x):
-        cumsize = _cumsize_params(self.params)
+        cumsize = np.cumsum([0] + [param.size for param in self.params])
         result = jnp.zeros(())
-        for i, param in enumerate(self.params):
+        for param_idx, param in enumerate(self.params):
             if param.prior is not None:
-                chunk = x[cumsize[i]:cumsize[i + 1]]
+                chunk = x[cumsize[param_idx]:cumsize[param_idx + 1]]
                 chunk = chunk.reshape(param.shape) if param.shape else chunk[0]
                 result = result + param.prior.logpdf(chunk)
         return result
 
     def ppf(self, u):
-        cumsize = _cumsize_params(self.params)
-        return jnp.concatenate([jnp.atleast_1d(param.prior.ppf(u[cumsize[i]:cumsize[i + 1]]))
-                                for i, param in enumerate(self.params)])
+        cumsize = np.cumsum([0] + [param.size for param in self.params])
+        return jnp.concatenate([jnp.atleast_1d(param.prior.ppf(u[cumsize[param_idx]:cumsize[param_idx + 1]]))
+                                for param_idx, param in enumerate(self.params)])
 
 
 
@@ -168,12 +168,12 @@ class SamplesProposal(BaseProposal):
             if missing:
                 raise ValueError(f'density does not know about parameters {missing}.')
 
-            cumsize = _cumsize_params(self.params)
+            cumsize = np.cumsum([0] + [param.size for param in self.params])
 
             def logpdf(x):
-                values = {param.name: (x[cumsize[i]:cumsize[i + 1]].reshape(param.shape) if param.shape
-                                       else x[cumsize[i]])
-                          for i, param in enumerate(self.params)}
+                values = {param.name: (x[cumsize[param_idx]:cumsize[param_idx + 1]].reshape(param.shape) if param.shape
+                                       else x[cumsize[param_idx]])
+                          for param_idx, param in enumerate(self.params)}
                 return density(values, return_derived=False)
 
             self._logpdf = logpdf
@@ -339,8 +339,8 @@ class ProductProposal(BaseProposal):
 
     def init(self, params):
         super().init(params)
-        cumsize = _cumsize_params(self.params)
-        columns = {param.name: i for i, param in enumerate(self.params)}
+        cumsize = np.cumsum([0] + [param.size for param in self.params])
+        columns = {param.name: param_idx for param_idx, param in enumerate(self.params)}
 
         def block(factor, params):
             factor.init(params)

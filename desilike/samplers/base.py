@@ -16,11 +16,11 @@ import numpy as np
 from scipy.special import logsumexp
 
 from ..base import build, CompiledGraph
-from ..parameter import VariableCollection, _cumsize_params, _flat_to_dict
+from ..parameter import VariableCollection, _flat_to_dict
 from ..samples import MCSamples, Covariance, diagnostics
-from ..distributed import default_mpicomm, get_mpicomm
+from ..distributed import default_mpicomm
 from ..conditioning import AffineConditioner
-from ..context import resolve_constraints, use_constraints
+from ..context import capture, resolve_constraints, use_settings
 from .pool import make_pool
 
 
@@ -77,35 +77,6 @@ def _logp_difference(log_post, log_prior):
     """
     difference = log_post - log_prior
     return jnp.where(jnp.isfinite(difference), difference, -jnp.inf)
-
-
-def _batched(core, returns_tuple):
-    """Wrap a single-sample core into a batched evaluator.
-
-    The vectorized pool calls the returned function once on a stacked
-    ``(N, ndim)`` batch and iterates the result, so it yields ``N``
-    per-sample results: an ``(N, ...)`` array for the array-returning cores,
-    or a list of ``N`` ``(log, derived)`` tuples for the posterior/likelihood
-    cores.  A single ``(ndim,)`` sample is also accepted (promoted to a batch
-    of one, leading axis squeezed on return) so callers that evaluate one
-    point at a time outside the pool — e.g. mhmcmc's standalone sampler —
-    still work.
-    """
-    vfn = jax.jit(jax.vmap(core))
-    if returns_tuple:
-        def batched(batch):
-            batch = jnp.asarray(batch)
-            single = batch.ndim == 1
-            log, derived = vfn(batch[None] if single else batch)
-            results = list(zip(np.asarray(log), np.asarray(derived)))
-            return results[0] if single else results
-        return batched
-    def batched_array(batch):
-        batch = jnp.asarray(batch)
-        single = batch.ndim == 1
-        out = vfn(batch[None] if single else batch)
-        return out[0] if single else out
-    return batched_array
 
 
 # ── Kernel ABCs ───────────────────────────────────────────────────────────────
@@ -402,23 +373,27 @@ class BaseSampler(ABC):
         # pipeline once.
         posterior = posterior if isinstance(posterior, CompiledGraph) else build(posterior)
 
-        # ── parameter sets ────────────────────────────────────────────────────
-        self.varied_params = posterior.params.select(varied=True, derived=False)
+        # ── settings and parameter sets ───────────────────────────────────────
+        # The settings active now (desilike.context.override) are this sampler's, also once that override has exited: the
+        # posterior is evaluated with them made active again, and the sampler reads its own copy of the parameters, taken under
+        # them. Constraints default to hard, which gives the exact truncated posterior, as the -inf masking of out-of-range calculators
+        # always did.
+        self._settings = capture('hard')
+        self.constraints = resolve_constraints('hard')
+        self.params = VariableCollection([param.clone() for param in posterior.params])
+        self.varied_params = self.params.select(varied=True, derived=False)
         if not self.varied_params:
             raise ValueError('No varied parameters found in the posterior.')
         # Derived = pure derived outputs (logposterior etc.) + analytically solved params.
-        self.derived_params = posterior.params.select(derived=True) + posterior.params.select(solved=True)
+        self.derived_params = self.params.select(derived=True) + self.params.select(solved=True)
         # Flat count of derived scalar values (for array_to_samples bookkeeping)
-        self.nderived = int(_cumsize_params(self.derived_params)[-1])
+        self.nderived = int(np.cumsum([0] + [param.size for param in self.derived_params])[-1])
 
         # ── conditioner transform ─────────────────────────────────────────────
         if conditioner is None:
             conditioner = AffineConditioner()
         self.conditioner = conditioner
         self.conditioner.init(self.varied_params)
-        # Constraint settings: those active at construction, else hard -- the exact truncated
-        # posterior, as the -inf masking of out-of-range calculators always gave.
-        self.constraints = resolve_constraints('hard')
         self._proposal_custom = None  # sentinel: no proposal (the prior is the beta = 0 distribution)
 
         # ── MPI communicator ─────────────────────────────────────────────────
@@ -442,14 +417,14 @@ class BaseSampler(ABC):
         self.output_dir = output_dir
 
         if self.mpicomm.rank == 0:
-            self.logger.info('Varied parameters: %s', self.varied_params.names())
+            self.logger.info(f'Varied parameters: {self.varied_params.names()}')
             if self.output_dir is not None:
-                self.logger.info('Samples will be written to: %s', self.output_dir)
-            best_params = [param.name for param in posterior.params.select(solved=True) if param.derived == 'best']
+                self.logger.info(f'Samples will be written to: {self.output_dir}')
+            best_params = [param.name for param in self.params.select(solved=True) if param.derived == 'best']
             if best_params:
-                self.logger.info("Parameters %s are solved at their best fit (derived='best'), not marginalized: for parameters entering "
+                self.logger.info(f"Parameters {best_params} are solved at their best fit (derived='best'), not marginalized: for parameters entering "
                                  "the model linearly, as marginalizing them with a Jeffreys-like prior (proportional to |F|^(1/2), "
-                                 "F their Fisher matrix). For their marginalization with their own prior, set derived='marg'.", best_params)
+                                 "F their Fisher matrix). For their marginalization with their own prior, set derived='marg'.")
 
         self.samples = None
 
@@ -461,21 +436,25 @@ class BaseSampler(ABC):
 
         self.set_rng(rng=rng)
 
-    def _set_proposal(self, proposal):
-        """Install *proposal* as the starting / annealing distribution for population kernels.
+    def _prepare_proposal(self, proposal):
+        """Validate *proposal* and bind it to :attr:`varied_params`; return it ready to draw from.
 
-        The proposal replaces the prior as the beta = 0 distribution of the tempered path.
-        This does **not** change the inferred posterior: kernels receive the likelihood as
-        ``log_posterior - log_proposal`` (see :meth:`_likelihood_logpdf_one`), so the
-        tempered target ``proposal * likelihood^beta`` equals the exact posterior at
-        beta = 1 for *any* proposal, and the kernel's evidence estimate remains the true
-        one.  The proposal only shapes the annealing path.
+        A population kernel installs the result as its starting / annealing distribution, the beta = 0 distribution of the tempered
+        path in place of the prior. This does **not** change the inferred posterior: kernels receive the likelihood as
+        ``log_posterior - log_proposal`` (see :meth:`_likelihood_logpdf_one`), so the tempered target ``proposal * likelihood^beta``
+        equals the exact posterior at beta = 1 for *any* proposal, and the kernel's evidence estimate remains the true one. The
+        proposal only shapes the annealing path. An ensemble kernel wants only the binding (somewhere live to start), with its target
+        left alone.
 
         **The proposal must over-cover the posterior.** Measured on an analytic Gaussian
         target (`test_pocomc_proposal_accuracy`): a proposal 1.5-2x wider than the
         posterior (shifted by 1 sigma) recovers moments to better than 0.06 sigma, while a
         proposal 30% *narrower* leaves 5-17% residual under-dispersion that PocoMC's
         rejuvenation does not repair.  Inflate: 1.5-2x the estimated covariance.
+
+        The binding is not optional for either kind of kernel. A proposal arrives knowing nothing of this sampler's parameters, so
+        without the ``init`` call below its ``params`` stay None and the first draw dies in ``ndim`` with
+        ``'NoneType' object is not iterable``, a long way from here.
 
         Parameters
         ----------
@@ -498,20 +477,7 @@ class BaseSampler(ABC):
               that need a ``ppf`` raise a clear error when only ``rvs`` is available; see
               :meth:`prior_rvs`.
         """
-        self._proposal_custom = self._prepare_proposal(proposal)
-
-    def _prepare_proposal(self, proposal):
-        """Validate *proposal* and bind it to :attr:`varied_params`; return it ready to draw from.
-
-        Split out of :meth:`_set_proposal` because binding and *using as the target* are two
-        different things: a population kernel wants both, while an ensemble kernel wants only the
-        first -- somewhere live to start, with its target left alone. The binding is not optional
-        for either. A proposal arrives knowing nothing of this sampler's parameters, so without
-        the ``init`` call below its ``params`` stay None and the first draw dies in ``ndim`` with
-        ``'NoneType' object is not iterable``, a long way from here.
-        """
-        from ..samples import Covariance as _Covariance
-        if isinstance(proposal, _Covariance):
+        if isinstance(proposal, Covariance):
             from .proposals import GaussianProposal, ProductProposal
             if not any(param.name in proposal for param in self.varied_params):
                 raise ValueError('None of the varied parameters are present in the proposal Covariance.')
@@ -548,7 +514,7 @@ class BaseSampler(ABC):
     @property
     def ndim(self):
         """Total number of scalar dimensions across all varied parameters."""
-        return int(_cumsize_params(self.varied_params)[-1])
+        return int(np.cumsum([0] + [param.size for param in self.varied_params])[-1])
 
     def set_pool(self, mpicomm, batch_size=None, enforce_batch_size=False):
         """Create the pool and register the batched evaluators.
@@ -567,8 +533,31 @@ class BaseSampler(ABC):
                  ('posterior_logpdf_with_derived',  self._posterior_logpdf_with_derived_one,  True),
                  ('likelihood_logpdf',              self._likelihood_logpdf_one,              False),
                  ('likelihood_logpdf_with_derived', self._likelihood_logpdf_with_derived_one, True)]
+
+        def batched(core, returns_tuple):
+            # The vectorized pool calls the returned function once on a stacked (N, ndim) batch and iterates the result, so it yields N
+            # per-sample results: an (N, ...) array for the array-returning cores, or a list of N (log, derived) tuples for the
+            # posterior / likelihood cores. A single (ndim,) sample is also accepted (promoted to a batch of one, leading axis squeezed
+            # on return), so that callers evaluating one point at a time outside the pool (mhmcmc's standalone sampler) still work.
+            vectorized_core = jax.jit(jax.vmap(core))
+            if returns_tuple:
+                def batched_tuple(batch):
+                    batch = jnp.asarray(batch)
+                    single = batch.ndim == 1
+                    log, derived = vectorized_core(batch[None] if single else batch)
+                    results = list(zip(np.asarray(log), np.asarray(derived)))
+                    return results[0] if single else results
+                return batched_tuple
+
+            def batched_array(batch):
+                batch = jnp.asarray(batch)
+                single = batch.ndim == 1
+                output = vectorized_core(batch[None] if single else batch)
+                return output[0] if single else output
+            return batched_array
+
         for name, core, returns_tuple in specs:
-            setattr(self, name, self.pool.save_function(_batched(core, returns_tuple), name))
+            setattr(self, name, self.pool.save_function(batched(core, returns_tuple), name))
 
     @property
     def prior_bounds(self):
@@ -593,9 +582,9 @@ class BaseSampler(ABC):
                     f'proposal {type(self._proposal_custom).__name__} exposes no ppf, so it cannot be '
                     'inverted from the unit cube. Use a kernel that draws through rvs (e.g. SMC).')
             return self.conditioner.inverse(jnp.asarray(ppf(sample)))
-        cumsize = _cumsize_params(self.varied_params)
-        parts = [jnp.atleast_1d(param.prior.ppf(sample[cumsize[i]:cumsize[i + 1]]))
-                 for i, param in enumerate(self.varied_params)]
+        cumsize = np.cumsum([0] + [param.size for param in self.varied_params])
+        parts = [jnp.atleast_1d(param.prior.ppf(sample[cumsize[param_idx]:cumsize[param_idx + 1]]))
+                 for param_idx, param in enumerate(self.varied_params)]
         return self.conditioner.inverse(jnp.concatenate(parts))
 
     def prior_rvs(self, size, rng):
@@ -662,18 +651,18 @@ class BaseSampler(ABC):
         logdet = self.conditioner.log_abs_det_jacobian(sample)
         if self._proposal_custom is not None:
             return self._proposal_custom.logpdf(x_orig) + logdet
-        cumsize = _cumsize_params(self.varied_params)
+        cumsize = np.cumsum([0] + [param.size for param in self.varied_params])
         result = logdet
-        for i, param in enumerate(self.varied_params):
+        for param_idx, param in enumerate(self.varied_params):
             if param.prior is not None:
-                chunk = x_orig[cumsize[i]:cumsize[i + 1]]
+                chunk = x_orig[cumsize[param_idx]:cumsize[param_idx + 1]]
                 chunk = chunk.reshape(param.shape) if param.shape else chunk[0]
                 result = result + param.prior.logpdf(chunk)
         return result
 
     def _posterior_logpdf_one(self, sample):
         """Return ``log_posterior`` for a single rescaled-space ``(ndim,)`` sample."""
-        with use_constraints(self.constraints):
+        with use_settings(*self._settings):
             logpost = self.posterior(_flat_to_dict(self.conditioner.forward(sample), self.varied_params), return_derived=False)
         return logpost + self.conditioner.log_abs_det_jacobian(sample)
 
@@ -681,19 +670,16 @@ class BaseSampler(ABC):
         """Return ``(log_posterior, derived_flat)`` for a single rescaled-space ``(ndim,)`` sample."""
         logdet = self.conditioner.log_abs_det_jacobian(sample)
         sample = _flat_to_dict(self.conditioner.forward(sample), self.varied_params)
-        with use_constraints(self.constraints):
-            return self._posterior_logpdf_with_derived_eval(sample, logdet)
-
-    def _posterior_logpdf_with_derived_eval(self, sample, logdet):
-        """Body of :meth:`_posterior_logpdf_with_derived_one`, run under the sampler's constraint settings."""
-        if self.nderived:
-            log_post, derived_dict = self.posterior(sample, return_derived=True)
-            derived_flat = jnp.concatenate([
-                jnp.ravel(jnp.asarray(derived_dict.get(param.name, jnp.zeros(param.shape))))
-                for param in self.derived_params])
-        else:
-            log_post = self.posterior(sample, return_derived=False)
-            derived_flat = jnp.zeros(0)
+        # run under the sampler's constraint settings
+        with use_settings(*self._settings):
+            if self.nderived:
+                log_post, derived_dict = self.posterior(sample, return_derived=True)
+                derived_flat = jnp.concatenate([
+                    jnp.ravel(jnp.asarray(derived_dict.get(param.name, jnp.zeros(param.shape))))
+                    for param in self.derived_params])
+            else:
+                log_post = self.posterior(sample, return_derived=False)
+                derived_flat = jnp.zeros(0)
         return log_post + logdet, derived_flat
 
     def _likelihood_logpdf_one(self, sample):
@@ -732,19 +718,19 @@ class BaseSampler(ABC):
         samples = np.asarray(self.conditioner.forward(samples))
         data = []
         # ── varied params ─────────────────────────────────────────────────────
-        cumsize = _cumsize_params(self.varied_params)
+        cumsize = np.cumsum([0] + [param.size for param in self.varied_params])
         # `copy` + `_value`, not `clone(value=...)`: clone round-trips through
         # `__getstate__`, which serialises prior, ref and fd to dicts for `__init__` to
         # rebuild. This runs once per parameter per step and was most of the step time.
-        for i, param in enumerate(self.varied_params):
-            slice_arr = samples[..., cumsize[i]:cumsize[i + 1]].reshape(samples.shape[:-1] + param.shape)
+        for param_idx, param in enumerate(self.varied_params):
+            slice_arr = samples[..., cumsize[param_idx]:cumsize[param_idx + 1]].reshape(samples.shape[:-1] + param.shape)
             param = copy.copy(param)
             param._value = slice_arr
             data.append(param)
         # ── derived params ────────────────────────────────────────────────────
-        cumsize = _cumsize_params(self.derived_params)
-        for i, param in enumerate(self.derived_params):
-            slice_arr = derived[..., cumsize[i]:cumsize[i + 1]].reshape(derived.shape[:-1] + param.shape)
+        cumsize = np.cumsum([0] + [param.size for param in self.derived_params])
+        for param_idx, param in enumerate(self.derived_params):
+            slice_arr = derived[..., cumsize[param_idx]:cumsize[param_idx + 1]].reshape(derived.shape[:-1] + param.shape)
             param = copy.copy(param)
             param._value = slice_arr
             data.append(param)
@@ -909,7 +895,7 @@ class MCMCSampler(BaseSampler):
                          conditioner=conditioner, batch_size=batch_size,
                          enforce_batch_size=kernel.enforce_batch_size)
         # For the INITIAL DRAW only, and stored apart from `_proposal_custom` on purpose. Setting
-        # that one would also redirect `prior_logpdf` and `prior_ppf` (see :meth:`_set_proposal`),
+        # that one would also redirect `prior_logpdf` and `prior_ppf` (see :meth:`_prepare_proposal`),
         # which is sound only for a population kernel evaluating `log_posterior - log_proposal` --
         # here it would change the target. What is wanted is narrower: somewhere live to start.
         # Without it `initialize_samples` draws each parameter from its own `ref`, a product of
@@ -972,13 +958,6 @@ class MCMCSampler(BaseSampler):
         all_rpg = self.mpicomm.allgather(self._runs_per_group if self.pool.main else 0)
         self._runs_per_group_all = {rank: all_rpg[rank] for rank in self._pool_mains}
 
-    def _compute_derived(self, samples):
-        """Compute derived parameters for a ``(n, ndim)`` batch of rescaled-space samples."""
-        if not self.nderived:
-            return np.zeros((len(samples), 0))
-        results = self.pool.map(self.posterior_logpdf_with_derived, samples)
-        return np.array([result[1] for result in results])
-
     def initialize_samples(self, max_init_attempts=100, shape=None, local_idx=0):
         """Draw initial position for local samples *local_idx* with finite log-posterior."""
         if max_init_attempts is None:
@@ -996,7 +975,7 @@ class MCMCSampler(BaseSampler):
                     batch_shape = shape or (1,)
                     batch_samples = np.zeros(batch_shape + (self.ndim,))
                     key = jax.random.PRNGKey(int(rng_local.integers(2**32)))
-                    cumsize = _cumsize_params(self.varied_params)
+                    cumsize = np.cumsum([0] + [param.size for param in self.varied_params])
                     rvs = getattr(self._init_proposal, 'rvs', None)
                     if callable(rvs):
                         # One correlated draw for every parameter at once, rather than a product
@@ -1015,14 +994,14 @@ class MCMCSampler(BaseSampler):
                         params_to_draw = []
                     else:
                         params_to_draw = list(enumerate(self.varied_params))
-                    for i, param in params_to_draw:
-                        sl = slice(cumsize[i], cumsize[i + 1])
+                    for param_idx, param in params_to_draw:
+                        param_slice = slice(cumsize[param_idx], cumsize[param_idx + 1])
                         if param.ref is not None and param.ref.is_proper():
                             key, subkey = jax.random.split(key)
                             drawn = np.asarray(param.ref.sample(subkey, shape=batch_shape))
-                            batch_samples[..., sl] = drawn.reshape(batch_shape + (param.size,))
+                            batch_samples[..., param_slice] = drawn.reshape(batch_shape + (param.size,))
                         else:
-                            batch_samples[..., sl] = np.asarray(param.value).ravel()
+                            batch_samples[..., param_slice] = np.asarray(param.value).ravel()
 
                     batch_samples = np.asarray(self.conditioner.inverse(batch_samples))
 
@@ -1092,10 +1071,10 @@ class MCMCSampler(BaseSampler):
         """Return stacked state for the given local runs as ``(positions, deriveds, log_posts)``."""
         if local_indices is None:
             local_indices = range(self._batch_nparallel)
-        states = [self._get_state(k) for k in local_indices]
-        return (np.stack([s[0] for s in states]),
-                np.stack([s[1] for s in states]),
-                np.array([s[2] for s in states]))
+        states = [self._get_state(local_idx) for local_idx in local_indices]
+        return (np.stack([state[0] for state in states]),
+                np.stack([state[1] for state in states]),
+                np.array([state[2] for state in states]))
 
     @property
     def state(self):
@@ -1122,7 +1101,7 @@ class MCMCSampler(BaseSampler):
         passed_all = True
         all_samples = self.chains
         if self.mpicomm.rank == 0:
-            trimmed = [s.remove_burnin(burn_in) for s in all_samples]
+            trimmed = [samples.remove_burnin(burn_in) for samples in all_samples]
             if not quiet:
                 self.logger.info('Diagnostics:')
 
@@ -1133,7 +1112,7 @@ class MCMCSampler(BaseSampler):
             except ValueError:
                 geweke_value = float('inf')
             iact = float(np.max(diagnostics.integrated_autocorrelation_time(trimmed, check_valid='ignore')))
-            ess_value = sum(s.size for s in trimmed) / iact
+            ess_value = sum(samples.size for samples in trimmed) / iact
             nact_value = len(trimmed[0]) / iact  # all chains have the same length
 
             for stat_name, threshold, is_upper_bound, value in [
@@ -1225,9 +1204,9 @@ class MCMCSampler(BaseSampler):
         if self.pool.main and len(self._kernels) < n_batches:
             for batch_idx in range(1, n_batches):
                 batch_start = batch_idx * self._batch_nparallel
-                k_new = copy.deepcopy(self._kernels[0])
-                k_new._rng = self._group_rngs[batch_start]
-                self._kernels.append(k_new)
+                kernel_copy = copy.deepcopy(self._kernels[0])
+                kernel_copy._rng = self._group_rngs[batch_start]
+                self._kernels.append(kernel_copy)
 
         # Nominal number of steps per kernel call. The first call is short by the samples already
         # present (typically the initial position, i.e. one step), and a kernel that compiles its
@@ -1264,8 +1243,7 @@ class MCMCSampler(BaseSampler):
                                          're-adapting rather than starting from `ref` with a '
                                          'metric tuned elsewhere.')
                     if resumed and batch_idx in saved and self._kernels[batch_idx].set_state(saved[batch_idx]):
-                        self.logger.info('Reusing adapted kernel state from %s; skipping warmup.',
-                                         self.output_dir)
+                        self.logger.info(f'Reusing adapted kernel state from {self.output_dir}; skipping warmup.')
                         continue
                     self._kernels[batch_idx].adapt(self._get_state(batch_start), **adaptation)
                 self.pool.stop_wait()
@@ -1307,15 +1285,20 @@ class MCMCSampler(BaseSampler):
                             derived_b = derived_b[np.newaxis]
                         extras_b = {'logposterior': extras_b['logposterior'][np.newaxis]}
 
-                    for k_off, local_idx in enumerate(local_indices):
-                        samples_k = samples_b[k_off]
-                        derived_k = derived_b[k_off] if derived_b is not None else None
-                        if derived_k is None:
-                            derived_k = self._compute_derived(
-                                samples_k.reshape(-1, self.ndim)
-                            ).reshape(samples_k.shape[:-1] + (-1,))
-                        self.extend(samples_k, derived_k,
-                                    extras_b['logposterior'][k_off],
+                    for run_offset, local_idx in enumerate(local_indices):
+                        run_samples = samples_b[run_offset]
+                        run_derived = derived_b[run_offset] if derived_b is not None else None
+                        if run_derived is None:
+                            # the kernel returned no derived parameters: compute them for the (n, ndim) rescaled-space samples
+                            flat_samples = run_samples.reshape(-1, self.ndim)
+                            if self.nderived:
+                                results = self.pool.map(self.posterior_logpdf_with_derived, flat_samples)
+                                run_derived = np.array([result[1] for result in results])
+                            else:
+                                run_derived = np.zeros((len(flat_samples), 0))
+                            run_derived = run_derived.reshape(run_samples.shape[:-1] + (-1,))
+                        self.extend(run_samples, run_derived,
+                                    extras_b['logposterior'][run_offset],
                                     local_idx=local_idx)
                 self.pool.stop_wait()
             else:
@@ -1430,7 +1413,8 @@ class PopulationSampler(BaseSampler):
                          conditioner=conditioner, batch_size=batch_size,
                          enforce_batch_size=kernel.enforce_batch_size)
         if proposal is not None:
-            self._set_proposal(proposal)
+            # the proposal replaces the prior as the beta = 0 distribution of the tempered path
+            self._proposal_custom = self._prepare_proposal(proposal)
 
         # Where the kernel may checkpoint, for the first (or only) local run. Named, not
         # created: a kernel that writes state makes it when it writes, so one that does not --
@@ -1586,7 +1570,7 @@ def Sampler(posterior, kernel, nparallel=1, rng=None, output_dir=None,
         Gaussian centred on ``proposal.center`` with covariance ``proposal.value``
         (hard per-parameter prior bounds enforced on top); any other object must
         expose ``logpdf(x)`` and ``ppf(u)`` in original parameter space (see
-        :meth:`BaseSampler._set_proposal`).  The inferred posterior and the evidence
+        :meth:`BaseSampler._prepare_proposal`).  The inferred posterior and the evidence
         are unchanged for any proposal (kernels receive the likelihood as
         ``log_posterior - log_proposal``); the proposal only shortens the annealing
         path, and must over-cover the posterior (inflate a fitted covariance by

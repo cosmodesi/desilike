@@ -449,3 +449,24 @@ def test_profiler_does_not_recompile_a_compiled_graph(likelihood):
     construct the profiler, and `build` is not free -- it executes every node."""
     profiler = profilers.Profiler(likelihood, kernel=profilers.Scipy(), rng=42)
     assert profiler.likelihood is likelihood
+
+
+def test_finite_covariance_unconstrained_parameter():
+    """Finite differences recover the errors of a Gaussian, also when the second pass, with steps from the errors of the first one, leaves the prior."""
+
+    class Likelihood(BaseGaussianLikelihood):
+
+        def __init__(self, x, y):
+            self.x, self.y = x, y
+            self.flatdata, self.precision = jnp.array([0., MU_Y]), jnp.diag(jnp.array([1. / 10.**2, 1. / SY**2]))
+
+        def __call__(self):
+            self.flattheory = jnp.array([self.x, self.y])
+            return super().__call__()
+
+    # the error of x is 10, much more than its limits
+    x = Parameter('x', value=0., prior=dict(dist='uniform', limits=[-1, 1]), ref=dict(dist='norm', loc=0., scale=0.1))
+    y = Parameter('y', value=MU_Y, prior=dict(dist='uniform', limits=[-1, 1]), ref=dict(dist='norm', loc=MU_Y, scale=SY))
+    profiles = Profiles(params=[x, y], best={'x': np.zeros(1), 'y': np.full(1, MU_Y)}, error={'x': np.full(1, 0.5), 'y': np.full(1, 0.02)}, logpdf=np.zeros(1))
+    profiles = make_profiler('scipy', build(Posterior(Likelihood(x, y), Prior(x, y))), profiles=profiles).covariance(method='finite')
+    assert np.allclose([profiles.error['x'][0], profiles.error['y'][0]], [10., SY], rtol=1e-3)

@@ -28,7 +28,7 @@ class ParameterDict(dict):
     @staticmethod
     def _key(key):
         if isinstance(key, tuple):
-            return tuple(k.name if hasattr(k, 'name') else k for k in key)
+            return tuple(item.name if hasattr(item, 'name') else item for item in key)
         return key.name if hasattr(key, 'name') else key
 
     def __getitem__(self, key):
@@ -167,23 +167,23 @@ class Profiles:
             index = [index]
         new = copy.copy(self)
         for name in ('start', 'best', 'error'):
-            d = getattr(self, name)
-            if d is not None:
-                setattr(new, name, {k: v[index] for k, v in d.items()})
+            slot = getattr(self, name)
+            if slot is not None:
+                setattr(new, name, {key: value[index] for key, value in slot.items()})
         if self.logpdf is not None:
             new.logpdf = self.logpdf[index]
         if self.interval is not None:
-            new.interval = {k: (lo[index], hi[index])
-                            for k, (lo, hi) in self.interval.items()}
+            new.interval = {key: (lower[index], upper[index])
+                            for key, (lower, upper) in self.interval.items()}
         if squeeze and was_scalar:
             for name in ('start', 'best', 'error'):
-                d = getattr(new, name)
-                if d is not None:
-                    setattr(new, name, {k: v[0] for k, v in d.items()})
+                slot = getattr(new, name)
+                if slot is not None:
+                    setattr(new, name, {key: value[0] for key, value in slot.items()})
             if new.logpdf is not None:
                 new.logpdf = new.logpdf[0]
             if new.interval is not None:
-                new.interval = {k: (lo[0], hi[0]) for k, (lo, hi) in new.interval.items()}
+                new.interval = {key: (lower[0], upper[0]) for key, (lower, upper) in new.interval.items()}
         return new
 
     def select(self, **kwargs):
@@ -208,13 +208,13 @@ class Profiles:
         new = copy.copy(self)
         new.params = selected
         for name in ('start', 'best', 'error', 'interval', 'profile', 'grid'):
-            d = getattr(self, name)
-            if d is None:
+            slot = getattr(self, name)
+            if slot is None:
                 continue
-            setattr(new, name, {k: v for k, v in d.items() if k in names})
+            setattr(new, name, {key: value for key, value in slot.items() if key in names})
         if self.contour is not None:
-            new.contour = {cl: {(p1, p2): xy for (p1, p2), xy in pairs.items()
-                                if p1 in names and p2 in names}
+            new.contour = {cl: {(name1, name2): xy for (name1, name2), xy in pairs.items()
+                                if name1 in names and name2 in names}
                            for cl, pairs in self.contour.items()}
         return new
 
@@ -242,47 +242,47 @@ class Profiles:
         # Concatenate per-run plain dicts along axis 0. A run may lack an entry (no error when
         # the minimiser returned no covariance): pad it with NaN, so that row i stays run i.
         for name in ('start', 'best', 'error'):
-            self_d, other_d = getattr(self, name) or {}, getattr(other, name) or {}
-            if not other_d and not self_d:
+            self_slot, other_slot = getattr(self, name) or {}, getattr(other, name) or {}
+            if not other_slot and not self_slot:
                 continue
             merged = {}
-            for k in dict.fromkeys(list(self_d) + list(other_d)):
-                tail = np.shape((self_d if k in self_d else other_d)[k])[1:]
-                parts = [np.asarray(d[k]) if k in d else np.full((nruns,) + tail, np.nan)
-                         for d, nruns in [(self_d, self_nruns), (other_d, other_nruns)]]
-                merged[k] = np.concatenate(parts, axis=0)
+            for key in dict.fromkeys(list(self_slot) + list(other_slot)):
+                tail = np.shape((self_slot if key in self_slot else other_slot)[key])[1:]
+                parts = [np.asarray(slot[key]) if key in slot else np.full((nruns,) + tail, np.nan)
+                         for slot, nruns in [(self_slot, self_nruns), (other_slot, other_nruns)]]
+                merged[key] = np.concatenate(parts, axis=0)
             setattr(self, name, merged)
 
-        # Interval: concatenate (lo, hi) tuples along axis 0
+        # Interval: concatenate (lower, upper) tuples along axis 0
         if other.interval is not None:
             if self.interval is None:
-                self.interval = {k: (lo.copy(), hi.copy())
-                                 for k, (lo, hi) in other.interval.items()}
+                self.interval = {key: (lower.copy(), upper.copy())
+                                 for key, (lower, upper) in other.interval.items()}
             else:
                 merged = {}
-                for k in dict.fromkeys(list(self.interval) + list(other.interval)):
-                    if k in self.interval and k in other.interval:
-                        lo_s, hi_s = self.interval[k]
-                        lo_o, hi_o = other.interval[k]
-                        merged[k] = (np.concatenate([lo_s, lo_o], axis=0),
-                                     np.concatenate([hi_s, hi_o], axis=0))
-                    elif k in self.interval:
-                        merged[k] = self.interval[k]
+                for key in dict.fromkeys(list(self.interval) + list(other.interval)):
+                    if key in self.interval and key in other.interval:
+                        self_lower, self_upper = self.interval[key]
+                        other_lower, other_upper = other.interval[key]
+                        merged[key] = (np.concatenate([self_lower, other_lower], axis=0),
+                                       np.concatenate([self_upper, other_upper], axis=0))
+                    elif key in self.interval:
+                        merged[key] = self.interval[key]
                     else:
-                        merged[k] = other.interval[k]
+                        merged[key] = other.interval[key]
                 self.interval = merged
 
         # Profile / grid: merge — existing entries in self win
         for name in ('profile', 'grid'):
-            other_d = getattr(other, name)
-            if other_d is None:
+            other_slot = getattr(other, name)
+            if other_slot is None:
                 continue
-            self_d = getattr(self, name)
-            if self_d is None:
-                setattr(self, name, dict(other_d))
+            self_slot = getattr(self, name)
+            if self_slot is None:
+                setattr(self, name, dict(other_slot))
             else:
-                for k, v in other_d.items():
-                    self_d.setdefault(k, v)
+                for key, value in other_slot.items():
+                    self_slot.setdefault(key, value)
 
         # Contour: merge nested dicts — existing entries in self win
         if other.contour is not None:
@@ -305,8 +305,8 @@ class Profiles:
     def concatenate(cls, *others):
         """Concatenate multiple :class:`Profiles` instances.
 
-        Accepts either ``Profiles.concatenate(p1, p2, …)`` or
-        ``Profiles.concatenate([p1, p2, …])``.
+        Accepts either ``Profiles.concatenate(profiles1, profiles2, …)`` or
+        ``Profiles.concatenate([profiles1, profiles2, …])``.
         """
         if not others:
             return cls()
@@ -327,9 +327,9 @@ class Profiles:
         if self.params is not None:
             yield 'params', self.params
         for name in _SLOT_NAMES:
-            val = getattr(self, name, None)
-            if val is not None:
-                yield name, val
+            value = getattr(self, name, None)
+            if value is not None:
+                yield name, value
 
     # ── copy ──────────────────────────────────────────────────────────────────
 
@@ -338,13 +338,13 @@ class Profiles:
         object.__setattr__(new, 'attrs', dict(self.attrs))
         object.__setattr__(new, 'params', self.params)  # shared VariableCollection reference
         for name in ('start', 'best', 'error', 'grid'):
-            d = getattr(self, name, None)
-            object.__setattr__(new, name, ParameterDict(d) if d is not None else None)
-        lp = getattr(self, 'logpdf', None)
-        object.__setattr__(new, 'logpdf', lp.copy() if lp is not None else None)
+            slot = getattr(self, name, None)
+            object.__setattr__(new, name, ParameterDict(slot) if slot is not None else None)
+        logpdf = getattr(self, 'logpdf', None)
+        object.__setattr__(new, 'logpdf', logpdf.copy() if logpdf is not None else None)
         for name in ('interval', 'profile'):
-            d = getattr(self, name, None)
-            object.__setattr__(new, name, ParameterDict(d) if d is not None else None)
+            slot = getattr(self, name, None)
+            object.__setattr__(new, name, ParameterDict(slot) if slot is not None else None)
         if self.contour is not None:
             object.__setattr__(new, 'contour', {cl: ParameterDict(pairs) for cl, pairs in self.contour.items()})
         else:
@@ -362,7 +362,7 @@ class Profiles:
         state = {}
         if to_file:
             state['attrs'] = {'__class__': self._name,
-                              **{str(k): str(v) for k, v in self.attrs.items()}}
+                              **{str(key): str(value) for key, value in self.attrs.items()}}
         else:
             state['attrs'] = dict(self.attrs)
 
@@ -371,31 +371,31 @@ class Profiles:
 
         # Plain per-run dicts: already arrays
         for name in ('start', 'best', 'error', 'grid'):
-            d = getattr(self, name, None)
-            if d is not None:
-                state[name] = {k: np.asarray(v) for k, v in d.items()}
+            slot = getattr(self, name, None)
+            if slot is not None:
+                state[name] = {key: np.asarray(value) for key, value in slot.items()}
 
         # logpdf: plain 1-D array
-        lp = getattr(self, 'logpdf', None)
-        if lp is not None:
-            state['logpdf'] = np.asarray(lp)
+        logpdf = getattr(self, 'logpdf', None)
+        if logpdf is not None:
+            state['logpdf'] = np.asarray(logpdf)
 
-        # Interval: (lo, hi) → (2, n_runs, …) when to_file
+        # Interval: (lower, upper) → (2, n_runs, …) when to_file
         if self.interval is not None:
             if to_file:
                 state['interval'] = {
-                    k: np.stack([np.asarray(lo), np.asarray(hi)], axis=0)
-                    for k, (lo, hi) in self.interval.items()
+                    key: np.stack([np.asarray(lower), np.asarray(upper)], axis=0)
+                    for key, (lower, upper) in self.interval.items()
                 }
             else:
                 state['interval'] = dict(self.interval)
 
-        # Profile: (scan_vals, lp_vals) → (2, n_scan, …) when to_file
+        # Profile: (scan_values, logpdf_values) → (2, n_scan, …) when to_file
         if self.profile is not None:
             if to_file:
                 state['profile'] = {
-                    k: np.stack([np.asarray(s), np.asarray(lp)], axis=0)
-                    for k, (s, lp) in self.profile.items()
+                    key: np.stack([np.asarray(scan), np.asarray(scan_logpdf)], axis=0)
+                    for key, (scan, scan_logpdf) in self.profile.items()
                 }
             else:
                 state['profile'] = dict(self.profile)
@@ -404,19 +404,19 @@ class Profiles:
         if self.covariance is not None:
             state['covariance'] = self.covariance.__getstate__(to_file=to_file)
 
-        # Contour: contour[cl][(p1, p2)] = (x, y)
-        # to_file → {str(cl): {f'{p1}::{p2}': (2, n_pts) array}}
+        # Contour: contour[cl][(name1, name2)] = (x, y)
+        # to_file → {str(cl): {f'{name1}::{name2}': (2, n_pts) array}}
         if self.contour is not None:
             if to_file:
-                contour_s = {}
+                contour_state = {}
                 for cl, pairs in self.contour.items():
-                    contour_s[str(cl)] = {
-                        f'{p1}::{p2}': np.stack(
-                            [np.asarray(x), np.asarray(y)], axis=0
+                    contour_state[str(cl)] = {
+                        f'{name1}::{name2}': np.stack(
+                            [np.asarray(x_values), np.asarray(y_values)], axis=0
                         )
-                        for (p1, p2), (x, y) in pairs.items()
+                        for (name1, name2), (x_values, y_values) in pairs.items()
                     }
-                state['contour'] = contour_s
+                state['contour'] = contour_state
             else:
                 state['contour'] = {cl: dict(pairs)
                                     for cl, pairs in self.contour.items()}
@@ -426,21 +426,21 @@ class Profiles:
     def __setstate__(self, state):
         is_file = '__class__' in state.get('attrs', {})
         object.__setattr__(self, 'attrs',
-                           {k: v for k, v in state.get('attrs', {}).items() if k != '__class__'})
+                           {key: value for key, value in state.get('attrs', {}).items() if key != '__class__'})
 
         # params
         if 'params' in state:
-            vc = VariableCollection.__new__(VariableCollection)
-            vc.__setstate__(state['params'])
-            object.__setattr__(self, 'params', vc)
+            params = VariableCollection.__new__(VariableCollection)
+            params.__setstate__(state['params'])
+            object.__setattr__(self, 'params', params)
         else:
             object.__setattr__(self, 'params', None)
 
         # Plain per-run dicts
         for name in ('start', 'best', 'error', 'grid'):
-            d = state.get(name)
-            val = ParameterDict({k: np.asarray(v) for k, v in d.items()}) if d is not None else None
-            object.__setattr__(self, name, val)
+            slot_state = state.get(name)
+            value = ParameterDict({key: np.asarray(array) for key, array in slot_state.items()}) if slot_state is not None else None
+            object.__setattr__(self, name, value)
 
         # logpdf: dedicated 1-D array; fall back to best['logpdf'] for old files
         if 'logpdf' in state:
@@ -452,19 +452,19 @@ class Profiles:
             else:
                 object.__setattr__(self, 'logpdf', None)
 
-        # Interval: (2, n_runs, …) → (lo, hi) from file
-        d = state.get('interval')
-        if d is not None:
-            val = ParameterDict({k: (arr[0], arr[1]) for k, arr in d.items()} if is_file else d)
-            object.__setattr__(self, 'interval', val)
+        # Interval: (2, n_runs, …) → (lower, upper) from file
+        slot_state = state.get('interval')
+        if slot_state is not None:
+            value = ParameterDict({key: (array[0], array[1]) for key, array in slot_state.items()} if is_file else slot_state)
+            object.__setattr__(self, 'interval', value)
         else:
             object.__setattr__(self, 'interval', None)
 
-        # Profile: (2, n_scan, …) → (scan_vals, lp_vals) from file
-        d = state.get('profile')
-        if d is not None:
-            val = ParameterDict({k: (arr[0], arr[1]) for k, arr in d.items()} if is_file else d)
-            object.__setattr__(self, 'profile', val)
+        # Profile: (2, n_scan, …) → (scan_values, logpdf_values) from file
+        slot_state = state.get('profile')
+        if slot_state is not None:
+            value = ParameterDict({key: (array[0], array[1]) for key, array in slot_state.items()} if is_file else slot_state)
+            object.__setattr__(self, 'profile', value)
         else:
             object.__setattr__(self, 'profile', None)
 
@@ -478,12 +478,12 @@ class Profiles:
         else:
             object.__setattr__(self, 'covariance', None)
 
-        # Contour: str keys → (cl, (p1, p2)) keys from file
-        d = state.get('contour')
-        if d is not None:
+        # Contour: str keys → (cl, (name1, name2)) keys from file
+        contour_state = state.get('contour')
+        if contour_state is not None:
             if is_file:
                 contour = {}
-                for cl_key, pairs in d.items():
+                for cl_key, pairs in contour_state.items():
                     try:
                         cl = int(cl_key)
                     except ValueError:
@@ -492,13 +492,13 @@ class Profiles:
                         except ValueError:
                             cl = cl_key
                     contour[cl] = ParameterDict()
-                    for pair_key, arr in pairs.items():
-                        p1, p2 = pair_key.split('::', 1)
-                        contour[cl][(p1, p2)] = (arr[0], arr[1])
+                    for pair_key, array in pairs.items():
+                        name1, name2 = pair_key.split('::', 1)
+                        contour[cl][(name1, name2)] = (array[0], array[1])
                 object.__setattr__(self, 'contour', contour)
             else:
                 object.__setattr__(self, 'contour',
-                                   {cl: ParameterDict(pairs) for cl, pairs in d.items()})
+                                   {cl: ParameterDict(pairs) for cl, pairs in contour_state.items()})
         else:
             object.__setattr__(self, 'contour', None)
 
@@ -525,23 +525,23 @@ class Profiles:
         if self.logpdf is not None and not np.array_equal(self.logpdf, other.logpdf):
             return False
         for name in ('start', 'best', 'error', 'grid'):
-            sd, od = getattr(self, name), getattr(other, name)
-            if (sd is None) != (od is None):
+            self_slot, other_slot = getattr(self, name), getattr(other, name)
+            if (self_slot is None) != (other_slot is None):
                 return False
-            if sd is not None:
-                if set(sd) != set(od):
+            if self_slot is not None:
+                if set(self_slot) != set(other_slot):
                     return False
-                if not all(np.array_equal(sd[k], od[k]) for k in sd):
+                if not all(np.array_equal(self_slot[key], other_slot[key]) for key in self_slot):
                     return False
         for name in ('interval', 'profile'):
-            sd, od = getattr(self, name), getattr(other, name)
-            if (sd is None) != (od is None):
+            self_slot, other_slot = getattr(self, name), getattr(other, name)
+            if (self_slot is None) != (other_slot is None):
                 return False
-            if sd is not None:
-                if set(sd) != set(od):
+            if self_slot is not None:
+                if set(self_slot) != set(other_slot):
                     return False
-                for k in sd:
-                    if not all(np.array_equal(a, b) for a, b in zip(sd[k], od[k])):
+                for key in self_slot:
+                    if not all(np.array_equal(self_value, other_value) for self_value, other_value in zip(self_slot[key], other_slot[key])):
                         return False
         if (self.contour is None) != (other.contour is None):
             return False
@@ -552,9 +552,9 @@ class Profiles:
                 if set(self.contour[cl]) != set(other.contour[cl]):
                     return False
                 for pair in self.contour[cl]:
-                    sx, sy = self.contour[cl][pair]
-                    ox, oy = other.contour[cl][pair]
-                    if not (np.array_equal(sx, ox) and np.array_equal(sy, oy)):
+                    self_x, self_y = self.contour[cl][pair]
+                    other_x, other_y = other.contour[cl][pair]
+                    if not (np.array_equal(self_x, other_x) and np.array_equal(self_y, other_y)):
                         return False
         return True
 
@@ -585,12 +585,12 @@ class Profiles:
         str or tuple[list, list]
             Formatted table, or ``(rows, headers)`` when ``tablefmt='list'``.
         """
-        import tabulate as _tabulate
+        import tabulate
 
         if self.best is None:
             raise ValueError('No best available on this Profiles object')
 
-        idx = self.argmax
+        best_idx = self.argmax
 
         if params is None:
             if self.params is not None:
@@ -600,16 +600,17 @@ class Profiles:
 
         allowed = ['best', 'error', 'interval']
         if quantities is None:
-            quantities = [q for q in allowed if getattr(self, q) is not None]
+            quantities = [quantity for quantity in allowed if getattr(self, quantity) is not None]
 
         is_latex = 'latex' in tablefmt
 
-        def _fmt(val, ref=None):
+        def format_value(value, ref=None):
+            # sigfigs significant figures of value, or of ref (the error) when given
             if ref is None or ref == 0.:
-                return f'{val:.{sigfigs}g}'
-            mag = np.int32(np.floor(np.log10(abs(ref)))) - (sigfigs - 1)
-            rounded = np.round(float(val), -mag)
-            decimals = np.max([0, -mag])
+                return f'{value:.{sigfigs}g}'
+            magnitude = np.int32(np.floor(np.log10(abs(ref)))) - (sigfigs - 1)
+            rounded = np.round(float(value), -magnitude)
+            decimals = np.max([0, -magnitude])
             return f'{rounded:.{decimals}f}'
 
         rows = []
@@ -629,7 +630,7 @@ class Profiles:
             for elem_idx in (np.ndindex(var_shape) if var_shape else [()]):
                 row = []
                 if var_shape:
-                    row.append(f'{pname}[{", ".join(str(i) for i in elem_idx)}]')
+                    row.append(f'{pname}[{", ".join(str(index) for index in elem_idx)}]')
                 elif is_latex and param is not None and hasattr(param, 'latex'):
                     row.append(param.latex(inline=True))
                 else:
@@ -637,25 +638,25 @@ class Profiles:
 
                 ref_err = None
                 if self.error is not None and pname in self.error:
-                    ref_err = abs(float(np.asarray(self.error[pname][idx])[elem_idx]))
+                    ref_err = abs(float(np.asarray(self.error[pname][best_idx])[elem_idx]))
 
-                for q in quantities:
-                    slot = getattr(self, q, None)
+                for quantity in quantities:
+                    slot = getattr(self, quantity, None)
                     if slot is None or pname not in slot:
                         row.append('')
                         continue
-                    if q in ('best', 'error'):
-                        val = float(np.asarray(slot[pname][idx])[elem_idx])
-                        s = _fmt(val, ref_err)
-                        row.append(f'${s}$' if is_latex else s)
-                    elif q == 'interval':
-                        lo, hi = slot[pname]
-                        lo_v = float(np.asarray(lo[idx])[elem_idx]) if np.ndim(lo) > 0 else float(lo)
-                        hi_v = float(np.asarray(hi[idx])[elem_idx]) if np.ndim(hi) > 0 else float(hi)
-                        lo_s, hi_s = _fmt(lo_v, ref_err), _fmt(hi_v, ref_err)
-                        s = (f'$[{lo_s},\\,{hi_s}]$' if is_latex
-                             else f'[{lo_s}, {hi_s}]')
-                        row.append(s)
+                    if quantity in ('best', 'error'):
+                        formatted = format_value(float(np.asarray(slot[pname][best_idx])[elem_idx]), ref_err)
+                        row.append(f'${formatted}$' if is_latex else formatted)
+                    elif quantity == 'interval':
+                        lower, upper = slot[pname]
+                        # computed once, at the best fit of all the runs (a leading axis of 1, see `Profiler.interval`), else one per run
+                        interval_idx = best_idx if np.ndim(lower) > 0 and len(lower) > 1 else 0
+                        lower_value = float(np.asarray(lower[interval_idx])[elem_idx]) if np.ndim(lower) > 0 else float(lower)
+                        upper_value = float(np.asarray(upper[interval_idx])[elem_idx]) if np.ndim(upper) > 0 else float(upper)
+                        lower_formatted, upper_formatted = format_value(lower_value, ref_err), format_value(upper_value, ref_err)
+                        row.append(f'$[{lower_formatted},\\,{upper_formatted}]$' if is_latex
+                                   else f'[{lower_formatted}, {upper_formatted}]')
                 rows.append(row)
 
         chi2_str = f'{self.chi2min:.2f}'
@@ -665,15 +666,15 @@ class Profiles:
             chi2_str += f' / ({int(ndata):d} - {int(nvaried):d})'
         elif self.attrs.get('ndof') is not None:
             chi2_str += f' / {int(self.attrs["ndof"]):d}'
-        header_chi2 = (r'$\chi^2 = ' + chi2_str + '$') if is_latex else f'chi2 = {chi2_str}'
+        header_chi2 = rf'$\chi^2 = {chi2_str}$' if is_latex else f'chi2 = {chi2_str}'
         headers = [header_chi2] + quantities
 
         if 'list' in tablefmt:
             return rows, headers
 
-        tab = _tabulate.tabulate(rows, headers=headers, tablefmt=tablefmt)
+        table = tabulate.tabulate(rows, headers=headers, tablefmt=tablefmt)
         if fn is not None:
             os.makedirs(os.path.dirname(fn) or '.', exist_ok=True)
-            with open(fn, 'w') as f:
-                f.write(tab)
-        return tab
+            with open(fn, 'w') as file:
+                file.write(table)
+        return table

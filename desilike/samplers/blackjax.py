@@ -1,10 +1,9 @@
-"""BlackJAX HMC, NUTS, MCLMC and LAPS kernels, and nested slice sampling."""
+"""BlackJAX HMC, NUTS, MCLMC, LAPS and ChEES-HMC kernels, and nested slice sampling."""
 
 import logging
 import os
 import pickle
 import time
-from functools import partial
 
 import numpy as np
 import jax
@@ -20,77 +19,118 @@ from .base import Kernel, PopulationKernel
 
 
 def make_steps_factory(step):
-    """Return a JIT-compiled function that advances a BlackJAX state by N steps.
+    """Return a JIT-compiled function that advances a BlackJAX state by N steps, at kernel parameters given as arguments.
 
     Parameters
     ----------
     step : callable
-        The BlackJAX kernel step function ``(rng_key, state) -> (state, info)``.
+        The kernel step ``(rng_key, state, kernel_args) -> (state, info)``, with ``kernel_args`` a dictionary of arrays.
 
     Returns
     -------
     callable
-        ``(state, rng_keys) -> (final_state, (all_states, last_info))``
+        ``(state, rng_keys, kernel_args) -> (final_state, (all_states, last_info))``
     """
 
-    def make_one_step(state, rng_key):
-        state, info = step(rng_key, state)
-        return state, (state, info)
-
+    # The kernel parameters (step size, inverse mass matrix, trajectory length) are arguments of the compiled program, not constants
+    # of it. The program is then the same before and after adaptation and from one run to the next, so it is compiled once and found
+    # again in JAX's persistent compilation cache.
     def make_steps(args):
-        state, rng_keys = args
+        state, rng_keys, kernel_args = args
+
+        def make_one_step(state, rng_key):
+            state, info = step(rng_key, state, kernel_args)
+            return state, (state, info)
+
         return jax.lax.scan(make_one_step, state, rng_keys)
 
     return jax.jit(make_steps)
 
 
 def make_steps_vmap_factory(step):
-    """Return a JIT-compiled function that advances a batch of BlackJAX states by N steps via vmap.
+    """Return a JIT-compiled function that advances a batch of BlackJAX states by N steps via vmap, all chains at the same kernel
+    parameters, which are arguments of the compiled program (see :func:`make_steps_factory`).
 
     Parameters
     ----------
     step : callable
-        The BlackJAX kernel step function ``(rng_key, state) -> (state, info)``.
+        The kernel step ``(rng_key, state, kernel_args) -> (state, info)``, with ``kernel_args`` a dictionary of arrays.
 
     Returns
     -------
     callable
-        ``(batched_state, rng_keys) -> (final_states, (all_states, last_info))``
+        ``(batched_state, rng_keys, kernel_args) -> (final_states, (all_states, last_info))``
         where batched_state has a leading chain dimension and rng_keys has shape
         ``(nchains, n_steps, 2)``.
     """
 
-    def make_one_step(state, rng_key):
-        state, info = step(rng_key, state)
-        return state, (state, info)
+    def scan_one_chain(state, rng_keys, kernel_args):
 
-    def scan_one_chain(args):
-        state, rng_keys = args
+        def make_one_step(state, rng_key):
+            state, info = step(rng_key, state, kernel_args)
+            return state, (state, info)
+
         return jax.lax.scan(make_one_step, state, rng_keys)
 
-    batched = jax.vmap(scan_one_chain)
+    batched = jax.vmap(scan_one_chain, in_axes=(0, 0, None))
 
     @jax.jit
     def make_steps(args):
-        states, rng_keys = args
-        return batched((states, rng_keys))
+        states, rng_keys, kernel_args = args
+        return batched(states, rng_keys, kernel_args)
 
     return make_steps
 
 
 def _log_adaptation(logger, kernel_args):
     if 'step_size' in kernel_args:
-        logger.info('step_size: %.3g', float(kernel_args['step_size']))
+        logger.info(f"step_size: {float(kernel_args['step_size']):.3g}")
     if 'inverse_mass_matrix' in kernel_args:
-        imm = np.asarray(kernel_args['inverse_mass_matrix'])
-        if imm.ndim == 2:
-            eig = np.linalg.eigvalsh(imm)
-            logger.info('inverse_mass_matrix eigenvalues: min %.3g, max %.3g, cond %.3g, det^{1/n} %.3g',
-                        eig.min(), eig.max(), eig.max() / eig.min(), eig.prod() ** (1. / len(eig)))
+        inverse_mass_matrix = np.asarray(kernel_args['inverse_mass_matrix'])
+        if inverse_mass_matrix.ndim == 2:
+            eigenvalues = np.linalg.eigvalsh(inverse_mass_matrix)
+            logger.info(f'inverse_mass_matrix eigenvalues: min {eigenvalues.min():.3g}, max {eigenvalues.max():.3g}, '
+                        f'cond {eigenvalues.max() / eigenvalues.min():.3g}, det^{{1/n}} {eigenvalues.prod() ** (1. / len(eigenvalues)):.3g}')
         else:
-            imm = imm.ravel()
-            logger.info('inverse_mass_matrix: min %.3g, max %.3g, det^{1/n} %.3g',
-                        imm.min(), imm.max(), imm.prod() ** (1. / len(imm)))
+            inverse_mass_matrix = inverse_mass_matrix.ravel()
+            logger.info(f'inverse_mass_matrix: min {inverse_mass_matrix.min():.3g}, max {inverse_mass_matrix.max():.3g}, '
+                        f'det^{{1/n}} {inverse_mass_matrix.prod() ** (1. / len(inverse_mass_matrix)):.3g}')
+
+
+def _fused_logdensity(logdensity):
+    """Return *logdensity* (a flat position to a scalar) with its gradient computed by one compiled ``jax.value_and_grad``, inside a
+    compiled step as outside one. Only reverse mode is defined, which is all the BlackJAX kernels here differentiate the density with.
+
+    Parameters
+    ----------
+    logdensity : callable
+        The log-density of a flat position.
+
+    Returns
+    -------
+    fused_logdensity : callable
+        The same log-density, whose gradient comes with its value.
+    """
+    # BlackJAX takes the gradient of the density outside jax.jit in places (the chains' initial states, and ChEES's warmup, which
+    # BlackjaxChEES.adapt runs eagerly). There JAX runs the forward and backward passes as two programs, and the forward pass's
+    # intermediates of every chain stay on the device in between: 64 walkers of the DR2 P + B posterior run out of memory on an 80 GB
+    # A100, where the compiled gradient of the same batch takes 20 GB. The custom_vjp below computes the value and the gradient in
+    # the forward pass, and its backward pass scales the gradient that returned.
+    value = jax.jit(logdensity)
+    value_and_grad = jax.jit(jax.value_and_grad(logdensity))
+
+    @jax.custom_vjp
+    def fused_logdensity(position):
+        return value(position)
+
+    def forward(position):
+        return value_and_grad(position)
+
+    def backward(gradient, cotangent):
+        return (cotangent * gradient,)
+
+    fused_logdensity.defvjp(forward, backward)
+    return fused_logdensity
 
 
 class _BlackJAXKernel(Kernel):
@@ -105,21 +145,14 @@ class _BlackJAXKernel(Kernel):
     def install(cls, installer):
         installer.pip('blackjax')
 
-    def _check_installed(self):
+    def init(self, posterior, rng, **context):
         if not BLACKJAX_INSTALLED:
             raise ImportError("The 'blackjax' package is required but not installed.")
-
-    def init(self, posterior, rng, **context):
-        self._check_installed()
         self._rng = rng
         self._nsamples_parallel = context.get('nsamples_parallel', 1)
 
         posterior_logpdf, _ = posterior
-
-        def _logpost_flat(flat):
-            return posterior_logpdf(flat[None])[0]
-
-        self._logposterior = jax.jit(_logpost_flat)
+        self._logposterior = _fused_logdensity(lambda flat: posterior_logpdf(flat[None])[0])
 
         kernel_type = getattr(blackjax, self._kernel_type_name)
         adaptation_fn = getattr(blackjax, self._adaptation_fn_name)
@@ -127,14 +160,20 @@ class _BlackJAXKernel(Kernel):
         self._kernel_cls = kernel_type
         self._adaptation_fn = adaptation_fn
 
-        kernel = kernel_type(self._logposterior, **self.kernel_args, **self.fixed_kernel_args)
-        if self._nsamples_parallel > 1:
-            self._make_steps = make_steps_vmap_factory(kernel.step)
-        else:
-            self._make_steps = make_steps_factory(kernel.step)
-        self._kernel = kernel
+        # This kernel, at the current parameters, serves its init. The steps take the parameters as arguments, so they are built once.
+        self._kernel = kernel_type(self._logposterior, **self._step_args(), **self.fixed_kernel_args)
+
+        def step(rng_key, state, kernel_args):
+            # one step of the kernel at *kernel_args*, traced
+            return self._kernel_cls(self._logposterior, **kernel_args, **self.fixed_kernel_args).step(rng_key, state)
+
+        self._make_steps = make_steps_vmap_factory(step) if self._nsamples_parallel > 1 else make_steps_factory(step)
         self._state = None   # initialised lazily on first run / after adapt
         self._total_likelihood_evaluations = 0
+
+    def _step_args(self):
+        """The kernel parameters, as arrays of fixed dtype. They are arguments of the compiled steps, which their values do not retrace."""
+        return {name: jnp.asarray(value, dtype=jnp.result_type(float)) for name, value in self.kernel_args.items()}
 
     def get_state(self):
         """Adapted metric, step size and chain state, for reuse by a resumed run.
@@ -160,21 +199,16 @@ class _BlackJAXKernel(Kernel):
             return False
         ndim = int(np.shape(np.asarray(state['chain_state'].position))[-1])
         if 'ndim' in state and int(state['ndim']) != ndim:
-            self.logger.warning('Saved kernel state is inconsistent (%d vs %d parameters); '
-                                're-adapting.', int(state['ndim']), ndim)
+            self.logger.warning(f"Saved kernel state is inconsistent ({int(state['ndim'])} vs {ndim} parameters); re-adapting.")
             return False
         if int(state.get('nchains', self._nsamples_parallel)) != self._nsamples_parallel:
-            self.logger.warning('Saved kernel state is for %d chains, this run has %d; '
-                                're-adapting.', int(state['nchains']), self._nsamples_parallel)
+            self.logger.warning(f"Saved kernel state is for {int(state['nchains'])} chains, this run has {self._nsamples_parallel}; re-adapting.")
             return False
         for key in list(self.kernel_args):
             if key in state:
                 value = state[key]
                 self.kernel_args[key] = float(value) if value.ndim == 0 else np.asarray(value)
-        self._kernel = self._kernel_cls(
-            self._logposterior, **self.kernel_args, **self.fixed_kernel_args)
-        self._make_steps = (make_steps_vmap_factory(self._kernel.step) if self._nsamples_parallel > 1
-                            else make_steps_factory(self._kernel.step))
+        self._kernel = self._kernel_cls(self._logposterior, **self._step_args(), **self.fixed_kernel_args)
         self._state = jax.tree_util.tree_map(jnp.asarray, state['chain_state'])
         _log_adaptation(self.logger, self.kernel_args)
         return True
@@ -186,44 +220,37 @@ class _BlackJAXKernel(Kernel):
             rng_key = jax.random.PRNGKey(int(self._rng.integers(2**32)))
             return self._kernel.init(initial_position, rng_key)
 
-    def _get_or_init_state(self, initial_position=None):
-        if self._state is None:
-            if self._nsamples_parallel > 1:
-                # initial_position: (nchains, ndim)
-                self._state = jax.vmap(self._init_state_single)(initial_position)
-            else:
-                self._state = self._init_state_single(initial_position)
-        return self._state
-
     def run(self, n_steps, state):
         position, _, _ = state
         rng_key = jax.random.PRNGKey(int(self._rng.integers(2**32)))
+        # The chain state is initialised at the first run (or after adapt, which leaves it None) from the position handed in.
+        if self._state is None:
+            # With parallel chains, position is (nchains, ndim).
+            self._state = jax.vmap(self._init_state_single)(position) if self._nsamples_parallel > 1 else self._init_state_single(position)
+        current_state = self._state
 
         if self._nsamples_parallel > 1:
-            current_state = self._get_or_init_state(initial_position=position)
             # rng_keys: (nchains, n_steps, 2)
             rng_keys = jax.random.split(rng_key, self._nsamples_parallel * n_steps)
             rng_keys = rng_keys.reshape(self._nsamples_parallel, n_steps, -1)
-            self._state, (all_states, last_info) = self._make_steps((current_state, rng_keys))
+            self._state, (all_states, last_info) = self._make_steps((current_state, rng_keys, self._step_args()))
             samples  = np.asarray(all_states.position).reshape(self._nsamples_parallel, n_steps, -1)
             log_post = np.asarray(all_states.logdensity).reshape(self._nsamples_parallel, n_steps)
         else:
-            current_state = self._get_or_init_state(initial_position=position)
             rng_keys = jax.random.split(rng_key, n_steps)
-            self._state, (all_states, last_info) = self._make_steps((current_state, rng_keys))
+            self._state, (all_states, last_info) = self._make_steps((current_state, rng_keys, self._step_args()))
             samples  = np.asarray(all_states.position).reshape(n_steps, -1)
             log_post = np.asarray(all_states.logdensity).reshape(n_steps)
 
         if hasattr(last_info, 'num_integration_steps'):
             nsteps = np.asarray(last_info.num_integration_steps).ravel()
             self._total_likelihood_evaluations += int(nsteps.sum())
-            self.logger.info('number of integration steps: mean %.1f, max %d',
-                             nsteps.mean(), nsteps.max())
+            self.logger.info(f'number of integration steps: mean {nsteps.mean():.1f}, max {int(nsteps.max())}')
         if hasattr(last_info, 'acceptance_rate'):
-            arate = np.asarray(last_info.acceptance_rate).ravel()
-            self.logger.info('acceptance rate: mean %.3f', arate.mean())
+            acceptance_rate = np.asarray(last_info.acceptance_rate).ravel()
+            self.logger.info(f'acceptance rate: mean {acceptance_rate.mean():.3f}')
         if self._total_likelihood_evaluations:
-            self.logger.info('total likelihood evaluations(~): %d', self._total_likelihood_evaluations)
+            self.logger.info(f'total likelihood evaluations(~): {self._total_likelihood_evaluations}')
 
         return samples, None, {'logposterior': log_post}
 
@@ -273,18 +300,11 @@ class BlackjaxHMC(_BlackJAXKernel):
             self._kernel_cls, self._logposterior,
             **self.fixed_kernel_args, **kwargs).run(
             rng_key, single_state.position, num_steps=steps)
-        self.kernel_args.update({k: v for k, v in parameters.items()
-                                  if k not in self.fixed_kernel_args})
-        self._kernel = self._kernel_cls(
-            self._logposterior, **self.kernel_args, **self.fixed_kernel_args)
-        if self._nsamples_parallel > 1:
-            self._make_steps = make_steps_vmap_factory(self._kernel.step)
-            # Leave self._state = None so _get_or_init_state re-initialises from
-            # the batched position on the first run() call.
-            self._state = None
-        else:
-            self._make_steps = make_steps_factory(self._kernel.step)
-            self._state = single_state
+        self.kernel_args.update({name: value for name, value in parameters.items()
+                                  if name not in self.fixed_kernel_args})
+        self._kernel = self._kernel_cls(self._logposterior, **self._step_args(), **self.fixed_kernel_args)
+        # Leave self._state = None so that the first run() call initialises it from the batched position.
+        self._state = None if self._nsamples_parallel > 1 else single_state
         self.logger.info('Adaptation done.')
         _log_adaptation(self.logger, self.kernel_args)
 
@@ -332,16 +352,10 @@ class BlackjaxNUTS(_BlackJAXKernel):
             self._kernel_cls, self._logposterior,
             **self.fixed_kernel_args, **kwargs).run(
             rng_key, single_state.position, num_steps=steps)
-        self.kernel_args.update({k: v for k, v in parameters.items()
-                                  if k not in self.fixed_kernel_args})
-        self._kernel = self._kernel_cls(
-            self._logposterior, **self.kernel_args, **self.fixed_kernel_args)
-        if self._nsamples_parallel > 1:
-            self._make_steps = make_steps_vmap_factory(self._kernel.step)
-            self._state = None
-        else:
-            self._make_steps = make_steps_factory(self._kernel.step)
-            self._state = single_state
+        self.kernel_args.update({name: value for name, value in parameters.items()
+                                  if name not in self.fixed_kernel_args})
+        self._kernel = self._kernel_cls(self._logposterior, **self._step_args(), **self.fixed_kernel_args)
+        self._state = None if self._nsamples_parallel > 1 else single_state
         self.logger.info('Adaptation done.')
         _log_adaptation(self.logger, self.kernel_args)
 
@@ -361,6 +375,11 @@ class BlackjaxMCLMC(_BlackJAXKernel):
     def __init__(self, L=1., step_size=0.1, **kwargs):
         self.kernel_args = dict(L=L, step_size=step_size)
         self.fixed_kernel_args = dict(**kwargs)
+        self._mass_matrix = {}  # the adapted mass matrix, by the keyword of blackjax.mclmc taking it
+
+    def _step_args(self):
+        """The base's kernel parameters, with the adapted mass matrix, which is an argument of the compiled steps too."""
+        return {**super()._step_args(), **{name: jnp.asarray(value, dtype=jnp.result_type(float)) for name, value in self._mass_matrix.items()}}
 
     def adapt(self, state, **kwargs):
         """Adapt ``L`` and ``step_size`` via ``blackjax.mclmc_find_L_and_step_size``."""
@@ -375,7 +394,7 @@ class BlackjaxMCLMC(_BlackJAXKernel):
         single_state = self._init_state_single(init_position)
         rng_key = jax.random.PRNGKey(int(self._rng.integers(2**32)))
 
-        _mass_matrix_kwarg = (
+        mass_matrix_kwarg = (
             'inverse_mass_matrix'
             if 'inverse_mass_matrix' in inspect.signature(mclmc_mod.as_top_level_api).parameters
             else 'sqrt_diag_cov'
@@ -406,22 +425,15 @@ class BlackjaxMCLMC(_BlackJAXKernel):
                 'cliff (e.g. to an emulator\'s trained box), or use a kernel that screens '
                 'impossible points (emcee, pocoMC, nautilus) instead.')
         self.kernel_args.update(dict(L=L, step_size=step_size))
-        adapted_mass_matrix = np.asarray(getattr(params, _mass_matrix_kwarg))
-        self._kernel = self._kernel_cls(
-            self._logposterior,
-            **self.kernel_args, **self.fixed_kernel_args,
-            **{_mass_matrix_kwarg: adapted_mass_matrix})
-        if self._nsamples_parallel > 1:
-            self._make_steps = make_steps_vmap_factory(self._kernel.step)
-            self._state = None
-        else:
-            self._make_steps = make_steps_factory(self._kernel.step)
-            self._state = single_state
+        adapted_mass_matrix = np.asarray(getattr(params, mass_matrix_kwarg))
+        self._mass_matrix = {mass_matrix_kwarg: adapted_mass_matrix}
+        self._kernel = self._kernel_cls(self._logposterior, **self._step_args(), **self.fixed_kernel_args)
+        self._state = None if self._nsamples_parallel > 1 else single_state
         self.logger.info('Adaptation done.')
-        self.logger.info('L: %.3g  step_size: %.3g', self.kernel_args['L'], self.kernel_args['step_size'])
-        imm = adapted_mass_matrix.ravel()
-        self.logger.info('mass_matrix (%s): min %.3g, max %.3g, det^{1/n} %.3g',
-                         _mass_matrix_kwarg, imm.min(), imm.max(), imm.prod() ** (1. / len(imm)))
+        self.logger.info(f"L: {self.kernel_args['L']:.3g}  step_size: {self.kernel_args['step_size']:.3g}")
+        mass_matrix = adapted_mass_matrix.ravel()
+        self.logger.info(f'mass_matrix ({mass_matrix_kwarg}): min {mass_matrix.min():.3g}, max {mass_matrix.max():.3g}, '
+                         f'det^{{1/n}} {mass_matrix.prod() ** (1. / len(mass_matrix)):.3g}')
 
 
 class BlackjaxLAPS(Kernel):
@@ -511,7 +523,7 @@ class BlackjaxLAPS(Kernel):
         from blackjax.mcmc.integrators import mclachlan_coefficients, omelyan_coefficients
 
         posterior_logpdf, _ = posterior
-        self._logdensity = lambda flat: posterior_logpdf(flat[None])[0]
+        self._logdensity = _fused_logdensity(lambda flat: posterior_logpdf(flat[None])[0])
         self._rng = rng
         self._ndim = context['ndim']
         devices = jax.devices()
@@ -581,8 +593,8 @@ class BlackjaxLAPS(Kernel):
             early_stop=self.early_stop)
         nsteps1 = len(info1['step_size'])
         self._total_likelihood_evaluations += nsteps1 * self.nwalkers
-        self.logger.info('Phase 1: %d unadjusted steps (of %d); r_max %.3g, equipartition %.3g.',
-                         nsteps1, num_steps1, float(info1['r_max'][-1]), float(info1['equi_diag'][-1]))
+        self.logger.info(f"Phase 1: {nsteps1} unadjusted steps (of {num_steps1}); r_max {float(info1['r_max'][-1]):.3g}, "
+                         f"equipartition {float(info1['equi_diag'][-1]):.3g}.")
 
         # Phase 2: adjusted MCLMC, step size bisected to the target acceptance.
         if self.diagonal_preconditioning:
@@ -598,11 +610,11 @@ class BlackjaxLAPS(Kernel):
             raise ValueError(f'num_steps2 = {num_steps2} buys no adjusted sample: it needs at least '
                              f'{calls_per_sample} gradient calls.')
         adaptation = laps.Adaptation(adapted, nsamples2 // 2, self.steps_per_sample, self._acc_prob)
-        kernel = self._build_adjusted_kernel(inverse_mass_matrix)
+        kernel = self._build_adjusted_kernel()
         chain_state, adapted, info2 = run_eca(
             jax.random.PRNGKey(int(self._rng.integers(2**32))),
             HMCState(integrator_state.position, integrator_state.logdensity, integrator_state.logdensity_grad),
-            lambda key, chain_state, params: kernel(key, chain_state, params.step_size),
+            lambda key, chain_state, params: kernel(key, chain_state, params.step_size, inverse_mass_matrix),
             adaptation, nsamples2, self.nwalkers, self._mesh, superchain_size=1)
         self._total_likelihood_evaluations += nsamples2 * calls_per_sample * self.nwalkers
 
@@ -613,22 +625,20 @@ class BlackjaxLAPS(Kernel):
                              'priors so the sampled region has no cliff.')
         self._params = dict(step_size=step_size, inverse_mass_matrix=np.asarray(inverse_mass_matrix))
         self._state = chain_state
-        self._sample = None
-        self.logger.info('Phase 2: %d adjusted samples; acceptance %.3f (target %.2f).',
-                         nsamples2, float(info2['acc_prob'][-1]), self._acc_prob)
+        self.logger.info(f"Phase 2: {nsamples2} adjusted samples; acceptance {float(info2['acc_prob'][-1]):.3f} (target {self._acc_prob:.2f}).")
         inverse_mass_matrix = self._params['inverse_mass_matrix']
-        self.logger.info('step_size %.3g, L %.3g, steps_per_sample %d; inverse_mass_matrix: min %.3g, max %.3g.',
-                         self._params['step_size'], self._params['step_size'] * self.steps_per_sample,
-                         self.steps_per_sample, inverse_mass_matrix.min(), inverse_mass_matrix.max())
+        self.logger.info(f"step_size {self._params['step_size']:.3g}, L {self._params['step_size'] * self.steps_per_sample:.3g}, "
+                         f'steps_per_sample {self.steps_per_sample}; inverse_mass_matrix: min {inverse_mass_matrix.min():.3g}, '
+                         f'max {inverse_mass_matrix.max():.3g}.')
 
-    def _build_adjusted_kernel(self, inverse_mass_matrix):
-        """The adjusted MCLMC step ``(key, state, step_size) -> (state, info)``, for the adaptation and the sampling."""
+    def _build_adjusted_kernel(self):
+        """The adjusted MCLMC step ``(key, state, step_size, inverse_mass_matrix) -> (state, info)``, for the adaptation and the sampling."""
         from blackjax.mcmc.adjusted_mclmc import build_kernel
         from blackjax.mcmc.integrators import generate_isokinetic_integrator
 
         kernel = build_kernel(integrator=generate_isokinetic_integrator(self._coefficients))
 
-        def step(key, state, step_size):
+        def step(key, state, step_size, inverse_mass_matrix):
             return kernel(rng_key=key, state=state, logdensity_fn=self._logdensity,
                           step_size=step_size, integration_steps_params=(self.steps_per_sample,),
                           inverse_mass_matrix=inverse_mass_matrix,
@@ -648,47 +658,288 @@ class BlackjaxLAPS(Kernel):
         if 'chain_state' not in state:
             return False
         if int(state['ndim']) != self._ndim or int(state['nwalkers']) != self.nwalkers:
-            self.logger.warning('Saved kernel state is for %d walkers in %d dimensions, this run has '
-                                '%d in %d; re-adapting.', int(state['nwalkers']), int(state['ndim']),
-                                self.nwalkers, self._ndim)
+            self.logger.warning(f"Saved kernel state is for {int(state['nwalkers'])} walkers in {int(state['ndim'])} dimensions, this run has "
+                                f'{self.nwalkers} in {self._ndim}; re-adapting.')
             return False
         self._params = dict(step_size=float(state['step_size']),
                             inverse_mass_matrix=np.asarray(state['inverse_mass_matrix']))
         self._state = jax.tree_util.tree_map(jnp.asarray, state['chain_state'])
-        self._sample = None
         inverse_mass_matrix = self._params['inverse_mass_matrix']
-        self.logger.info('step_size %.3g, L %.3g, steps_per_sample %d; inverse_mass_matrix: min %.3g, max %.3g.',
-                         self._params['step_size'], self._params['step_size'] * self.steps_per_sample,
-                         self.steps_per_sample, inverse_mass_matrix.min(), inverse_mass_matrix.max())
+        self.logger.info(f"step_size {self._params['step_size']:.3g}, L {self._params['step_size'] * self.steps_per_sample:.3g}, "
+                         f'steps_per_sample {self.steps_per_sample}; inverse_mass_matrix: min {inverse_mass_matrix.min():.3g}, '
+                         f'max {inverse_mass_matrix.max():.3g}.')
         return True
 
     def run(self, n_steps, state):
         if self._params is None:
-            self.logger.info('No adaptation requested; running LAPS warmup with num_steps1 = %d, '
-                             'num_steps2 = %d.', self.num_steps1, self.num_steps2)
+            self.logger.info(f'No adaptation requested; running LAPS warmup with num_steps1 = {self.num_steps1}, '
+                             f'num_steps2 = {self.num_steps2}.')
             self.adapt(state)
         if self._sample is None:
-            kernel = self._build_adjusted_kernel(jnp.asarray(self._params['inverse_mass_matrix']))
-            step_size = self._params['step_size']
+            kernel = self._build_adjusted_kernel()
 
-            def one_chain(chain_state, keys):
+            def one_chain(chain_state, keys, step_size, inverse_mass_matrix):
                 def body(chain_state, key):
-                    chain_state, info = kernel(key, chain_state, step_size)
+                    chain_state, info = kernel(key, chain_state, step_size, inverse_mass_matrix)
                     return chain_state, (chain_state.position, chain_state.logdensity, info.acceptance_rate)
                 return jax.lax.scan(body, chain_state, keys)
 
-            # The chain axis is sharded over the mesh on input; jit partitions the vmap along it.
-            self._sample = jax.jit(jax.vmap(one_chain))
+            # The chain axis is sharded over the mesh on input; jit partitions the vmap along it. The adapted step size and
+            # inverse mass matrix are replicated arguments, so the program is the same from run to run, found again in JAX's persistent cache.
+            self._sample = jax.jit(jax.vmap(one_chain, in_axes=(0, 0, None, None)))
         keys = jax.random.split(jax.random.PRNGKey(int(self._rng.integers(2**32))), self.nwalkers * n_steps)
         keys = keys.reshape(self.nwalkers, n_steps, -1)
+        replicated = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+        step_size, inverse_mass_matrix = (jax.device_put(jnp.asarray(self._params[name], dtype=jnp.result_type(float)), replicated)
+                                          for name in ('step_size', 'inverse_mass_matrix'))
         self._state, (positions, logdensity, acceptance) = self._sample(
-            jax.device_put(self._state, self._sharding), jax.device_put(keys, self._sharding))
+            jax.device_put(self._state, self._sharding), jax.device_put(keys, self._sharding), step_size, inverse_mass_matrix)
         self._total_likelihood_evaluations += n_steps * self.steps_per_sample * self._gradient_calls_per_step * self.nwalkers
-        self.logger.info('acceptance rate: mean %.3f; total likelihood evaluations(~): %d',
-                         float(np.mean(acceptance)), self._total_likelihood_evaluations)
+        self.logger.info(f'acceptance rate: mean {float(np.mean(acceptance)):.3f}; total likelihood evaluations(~): {self._total_likelihood_evaluations}')
         # (nwalkers, n_steps, ...) -> (n_steps, nwalkers, ...), the ensemble layout.
         samples = np.swapaxes(np.asarray(positions), 0, 1)
         log_post = np.swapaxes(np.asarray(logdensity), 0, 1)
+        return samples, None, {'logposterior': log_post}
+
+
+class BlackjaxChEES(Kernel):
+    """ChEES-HMC via BlackJAX: jittered HMC whose step size and trajectory length are tuned on an ensemble of chains.
+
+    At every step all ``nwalkers`` chains take the same number of leapfrog steps, ``ceil(h_i L)``, with ``h_i`` the
+    i-th term of a Halton sequence and ``L`` the mean trajectory length in steps.  A batch of chains therefore moves in
+    lockstep under ``jax.vmap``, where NUTS pays for the longest tree of the batch: this is the sampler for many chains
+    on a GPU, where a batch of points costs little more than one.
+
+    Warmup is ``blackjax.chees_adaptation``: dual averaging sets the step size from the chains' mean acceptance, Adam
+    sets the trajectory length by maximising the ChEES criterion (the change of the ensemble's expected squared
+    distance to its mean), and with ``mass_matrix='diagonal'`` the inverse mass matrix is the ensemble variance over
+    the last ``mass_matrix_window_fraction`` of warmup.  Sampling continues with ``blackjax.dhmc`` at the adapted, now
+    fixed, parameters, one sample per walker per step, so each walker is an ordinary chain for the convergence checks.
+
+    .. rubric:: References
+    - Hoffman, Radul & Sountsov 2021, https://proceedings.mlr.press/v130/hoffman21a.html
+    - https://github.com/blackjax-devs/blackjax (``blackjax.chees_adaptation``)
+    """
+
+    logger = logging.getLogger('BlackjaxChEES')
+    _sampler_cls = 'EnsembleSampler'
+    # Sampling uses this many bits of the Halton sequence. Bits above log2(i + 1) are zero, so warmup's values are reproduced for
+    # every counter warmup reaches; 30 bits stay within an int32 counter.
+    _halton_bits = 30
+
+    def __init__(self, nwalkers=None, num_warmup=1000, step_size=None, learning_rate=0.025, target_acceptance_rate=0.651,
+                 jitter_amount=1., decay_rate=0.5, max_leapfrog_steps=1000, mass_matrix='diagonal',
+                 mass_matrix_window_fraction=0.5):
+        """
+        Parameters
+        ----------
+        nwalkers : int or None
+            Number of chains, all run in one batch.  ``None`` defers to ``max(128, 4 * ndim)``.
+        num_warmup : int
+            Warmup steps, when :meth:`adapt` is given no ``steps``.
+        step_size : float or None
+            Initial step size of warmup.  ``None`` gives ``0.1 / sqrt(ndim)``, in the sampler's rescaled space.
+        learning_rate : float
+            Adam learning rate of the trajectory length.
+        target_acceptance_rate : float
+            Mean acceptance rate dual averaging aims at.
+        jitter_amount : float
+            Fraction of the trajectory length that is jittered: 1 draws it in ``(0, L]``, 0 keeps it at ``L``.
+        decay_rate : float
+            Weight of recent warmup steps in the averages of step size and trajectory length (1 weighs all equally).
+        max_leapfrog_steps : int
+            Cap on the mean trajectory length, in leapfrog steps.
+        mass_matrix : str or None
+            ``'diagonal'`` for the inverse mass matrix of the ensemble variance, ``None`` for the identity.
+        mass_matrix_window_fraction : float
+            Fraction of warmup, at its end, over which the ensemble variance is accumulated.
+        """
+        if mass_matrix not in ('diagonal', None):
+            raise ValueError(f"mass_matrix must be 'diagonal' or None, got {mass_matrix!r}.")
+        self.nwalkers = nwalkers
+        self.num_warmup = int(num_warmup)
+        self.step_size = step_size
+        self.learning_rate = float(learning_rate)
+        self.target_acceptance_rate = float(target_acceptance_rate)
+        self.jitter_amount = float(jitter_amount)
+        self.decay_rate = float(decay_rate)
+        self.max_leapfrog_steps = int(max_leapfrog_steps)
+        self.mass_matrix = mass_matrix
+        self.mass_matrix_window_fraction = float(mass_matrix_window_fraction)
+
+    @classmethod
+    def install(cls, installer):
+        installer.pip('blackjax>=1.6')
+
+    def init(self, posterior, rng, **context):
+        if not BLACKJAX_INSTALLED:
+            raise ImportError("The 'blackjax' package is required but not installed.")
+        posterior_logpdf, _ = posterior
+        self._logdensity = _fused_logdensity(lambda flat: posterior_logpdf(flat[None])[0])
+        self._rng = rng
+        self._ndim = context['ndim']
+        if self.nwalkers is None:
+            self.nwalkers = max(128, 4 * self._ndim)
+        self._params = None
+        self._state = None
+        self._step = None
+        self._total_likelihood_evaluations = 0
+
+    def adapt(self, state, steps=None):
+        """Run ChEES warmup from the current walkers.
+
+        Parameters
+        ----------
+        state : tuple
+            The current walkers, a 3-tuple whose first element holds their positions (``nwalkers * ndim`` values).
+        steps : int, optional
+            Number of warmup steps, ``num_warmup`` by default.
+        """
+        import optax
+        from blackjax.adaptation.base import get_filter_adapt_info_fn
+
+        num_warmup = int(steps or self.num_warmup)
+        position, _, _ = state
+        positions = jnp.asarray(np.asarray(position).reshape(self.nwalkers, self._ndim))
+        step_size = self.step_size if self.step_size is not None else 0.1 / np.sqrt(self._ndim)
+        filter_info = get_filter_adapt_info_fn(info_keys={'acceptance_rate', 'is_divergent', 'num_integration_steps'})
+        log_every = max(num_warmup // 20, 1)
+
+        def report(step, step_size, nsteps, acceptance, divergences):
+            if int(step) <= 10 or int(step) % log_every == 0 or int(step) == num_warmup:
+                self.logger.info(f'warmup step {int(step):d} / {num_warmup:d}: step_size {float(step_size):.3g}, {int(nsteps):d} leapfrog steps, '
+                                 f'acceptance {float(acceptance):.3f}, {int(divergences):d} divergent chains.')
+
+        # Warmup is one jitted program: the callback is what shows its progress.
+        def adaptation_info(states, info, adaptation_state):
+            jax.debug.callback(report, adaptation_state.step, adaptation_state.step_size, jnp.max(info.num_integration_steps),
+                               jnp.mean(info.acceptance_rate), jnp.sum(info.is_divergent))
+            return filter_info(states, info, adaptation_state)
+
+        try:
+            warmup = blackjax.chees_adaptation(
+                self._logdensity, self.nwalkers, jitter_amount=self.jitter_amount,
+                target_acceptance_rate=self.target_acceptance_rate, decay_rate=self.decay_rate,
+                max_leapfrog_steps=self.max_leapfrog_steps, mass_matrix_estimation=self.mass_matrix,
+                mass_matrix_window_fraction=self.mass_matrix_window_fraction, adaptation_info_fn=adaptation_info)
+        except TypeError as exc:
+            raise ImportError(f'BlackjaxChEES needs a blackjax whose chees_adaptation estimates the mass matrix '
+                              f'(mass_matrix_estimation); blackjax {blackjax.__version__} is installed.') from exc
+
+        # Warmup runs eagerly, not under jax.jit, as with the mass matrix estimated chees_adaptation calls float() on the averaged
+        # step size (blackjax 1.6.2). Its scan over the warmup steps is still one compiled program; the initial state of
+        # the walkers compiles the batched gradient once more. max_sampling_steps=1 keeps the number of draws out of the
+        # program (see `_halton_bits`).
+        start = time.time()
+        (states, parameters), info = warmup.run(jax.random.PRNGKey(int(self._rng.integers(2**32))), positions, step_size,
+                                                optax.adam(self.learning_rate), num_warmup, max_sampling_steps=1)
+        info = info.info
+        nsteps = np.asarray(info.num_integration_steps)
+        self._total_likelihood_evaluations += int(nsteps.sum())
+        step_size = float(parameters['step_size'])
+        if not np.isfinite(step_size) or step_size <= 0.:
+            raise ValueError(f'ChEES warmup returned step_size = {step_size:.3g}. A hard -inf boundary in the posterior '
+                             'does this to a gradient sampler: restrict the priors so the sampled region has no cliff.')
+        # The Halton counter is the same in every chain: keep it as one scalar, so that the number of leapfrog steps
+        # is one scalar under vmap too.
+        self._state = states._replace(random_generator_arg=jnp.asarray(states.random_generator_arg[0], dtype=int))
+        self._params = dict(step_size=step_size, inverse_mass_matrix=np.asarray(parameters['inverse_mass_matrix']),
+                            num_leapfrog_steps=float(parameters['integration_steps_params'][0]))
+        acceptance = float(np.mean(np.asarray(info.acceptance_rate)[-max(num_warmup // 10, 1):]))
+        self.logger.info(f'Warmup: {num_warmup:d} steps in {time.time() - start:.1f} s; acceptance (last 10%) {acceptance:.3f}, '
+                         f'divergences {int(np.sum(np.asarray(info.is_divergent))):d}, leapfrog steps per step: mean {nsteps.mean():.1f}, '
+                         f'max {nsteps.max():d}.')
+        self._log_params()
+
+    def _log_params(self):
+        inverse_mass_matrix = self._params['inverse_mass_matrix']
+        self.logger.info(f"step_size {self._params['step_size']:.3g}, mean trajectory {self._params['num_leapfrog_steps']:.1f} leapfrog steps; "
+                         f'inverse_mass_matrix: min {inverse_mass_matrix.min():.3g}, max {inverse_mass_matrix.max():.3g}.')
+
+    def get_state(self):
+        """Return the adapted step size, trajectory length and preconditioner, and the chain state, for a resumed run.
+
+        Returns
+        -------
+        state : dict or None
+            ``None`` before warmup.
+        """
+        if self._state is None:
+            return None
+        return dict(**self._params, ndim=np.asarray(self._ndim), nwalkers=np.asarray(self.nwalkers),
+                    chain_state=jax.device_get(self._state))
+
+    def set_state(self, state):
+        """Restore a saved adaptation and chain state.
+
+        Parameters
+        ----------
+        state : dict
+            The state written by :meth:`get_state`.
+
+        Returns
+        -------
+        restored : bool
+            ``True`` if the state was restored, so that warmup is skipped.
+        """
+        if 'chain_state' not in state:
+            return False
+        if int(state['ndim']) != self._ndim or int(state['nwalkers']) != self.nwalkers:
+            self.logger.warning(f"Saved kernel state is for {int(state['nwalkers']):d} walkers in {int(state['ndim']):d} dimensions, "
+                                f'this run has {self.nwalkers} in {self._ndim}; re-adapting.')
+            return False
+        self._params = dict(step_size=float(state['step_size']), inverse_mass_matrix=np.asarray(state['inverse_mass_matrix']),
+                            num_leapfrog_steps=float(state['num_leapfrog_steps']))
+        self._state = jax.tree_util.tree_map(jnp.asarray, state['chain_state'])
+        self._log_params()
+        return True
+
+    def run(self, n_steps, state):
+        if self._params is None:
+            self.logger.info(f'No adaptation requested; running ChEES warmup with num_warmup = {self.num_warmup}.')
+            self.adapt(state)
+        if self._step is None:
+            from blackjax.mcmc.dynamic_hmc import DynamicHMCState, halton_sequence
+
+            jitter_amount = self.jitter_amount
+
+            def integration_steps(counter, num_leapfrog_steps):
+                jitter = halton_sequence(counter, self._halton_bits) * jitter_amount + (1. - jitter_amount)
+                return jnp.asarray(jnp.ceil(jitter * num_leapfrog_steps), dtype=int)
+
+            axes = DynamicHMCState(0, 0, 0, None)
+
+            # The program is a single step of all chains, called in a Python loop. A scan over the steps of a call would recompile
+            # for every new number of steps, and the program is the batched gradient, which takes minutes to compile. The adapted
+            # parameters are its arguments, not constants, so the program is the same before and after warmup and from run to run,
+            # and is found again in JAX's persistent compilation cache.
+            @jax.jit
+            def step_all(key, state, params):
+                kernel = blackjax.dhmc(self._logdensity, step_size=params['step_size'], inverse_mass_matrix=params['inverse_mass_matrix'],
+                                       next_random_arg_fn=lambda counter: counter + 1, integration_steps_fn=integration_steps,
+                                       integration_steps_params=(params['num_leapfrog_steps'],))
+                step = jax.vmap(kernel.step, in_axes=(0, axes), out_axes=(axes, 0))
+                return step(jax.random.split(key, self.nwalkers), state)
+
+            self._step = step_all
+        keys = jax.random.split(jax.random.PRNGKey(int(self._rng.integers(2**32))), n_steps)
+        # the adapted parameters, as arrays of fixed dtype, which the compiled step takes as arguments
+        params = {name: jnp.asarray(value, dtype=jnp.result_type(float)) for name, value in self._params.items()}
+        positions, logdensity, acceptance, divergent, nsteps = [], [], [], [], []
+        for key in keys:
+            self._state, info = self._step(key, self._state, params)
+            positions.append(self._state.position)
+            logdensity.append(self._state.logdensity)
+            acceptance.append(info.acceptance_rate)
+            divergent.append(info.is_divergent)
+            nsteps.append(info.num_integration_steps)
+        # (n_steps, nwalkers, ...), the ensemble layout.
+        samples, log_post = np.asarray(jnp.stack(positions)), np.asarray(jnp.stack(logdensity))
+        nsteps = np.asarray(jnp.stack(nsteps))
+        self._total_likelihood_evaluations += int(nsteps.sum())
+        self.logger.info(f'acceptance rate: mean {float(np.mean(np.asarray(jnp.stack(acceptance)))):.3f}; '
+                         f'divergences {int(np.sum(np.asarray(jnp.stack(divergent)))):d}; leapfrog steps per step: mean {nsteps.mean():.1f}; '
+                         f'total likelihood evaluations(~): {self._total_likelihood_evaluations:d}')
         return samples, None, {'logposterior': log_post}
 
 
@@ -771,8 +1022,7 @@ class BlackjaxNSS(PopulationKernel):
         self._algorithm = blackjax.nss(logprior_fn=lambda position: prior_logpdf(position[None])[0],
                                        loglikelihood_fn=lambda position: likelihood_logpdf(position[None])[0],
                                        num_inner_steps=num_inner_steps, num_delete=self.num_delete, **self._kwargs)
-        self.logger.info('%d live points, %d deleted per iteration, %d slice moves per new point.',
-                         self.nlive, self.num_delete, num_inner_steps)
+        self.logger.info(f'{self.nlive} live points, {self.num_delete} deleted per iteration, {num_inner_steps} slice moves per new point.')
 
     def run(self, max_iterations=None):
         """Run nested sampling until convergence, or for at most *max_iterations* iterations.
@@ -816,7 +1066,7 @@ class BlackjaxNSS(PopulationKernel):
             state, dead, rng_key = (jax.tree_util.tree_map(jnp.asarray, checkpoint[name]) for name in ('state', 'dead', 'rng_key'))
             dead = list(dead)
             iteration, nevaluations, npasses = checkpoint['iteration'], checkpoint['nevaluations'], checkpoint.get('npasses', 0)
-            self.logger.info('Restarted from %s at iteration %d.', checkpoint_path, iteration)
+            self.logger.info(f'Restarted from {checkpoint_path} at iteration {iteration}.')
         else:
             rng_key = jax.random.PRNGKey(int(self._rng.integers(2**32)))
             rng_key, init_key = jax.random.split(rng_key)
@@ -824,7 +1074,7 @@ class BlackjaxNSS(PopulationKernel):
             positions = jnp.asarray(self._prior_rvs(self.nlive, self._rng))
             state = jax.jit(self._algorithm.init)(positions, init_key)
             dead, iteration, nevaluations, npasses = [], 0, self.nlive, 1
-            self.logger.info('Initialized %d live points in %.1f s.', self.nlive, time.time() - start)
+            self.logger.info(f'Initialized {self.nlive} live points in {time.time() - start:.1f} s.')
 
         def write_checkpoint():
             checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -846,14 +1096,14 @@ class BlackjaxNSS(PopulationKernel):
             nevaluations += int(step_evaluations)
             npasses += int(step_passes)
             if iteration % self.checkpoint_every == 0:
-                self.logger.info('[%5d] log Z %.3f, log(Z_live / Z) %.3f, %d dead, ~%d evaluations in ~%d batched passes '
-                                 '(this iteration %d in %d), %.1f s.', iteration, float(state.integrator.logZ), log_live_fraction,
-                                 sum(len(particles.loglikelihood) for particles in dead), nevaluations, npasses, int(step_evaluations), int(step_passes),
-                                 time.time() - run_start)
+                ndead = sum(len(particles.loglikelihood) for particles in dead)
+                self.logger.info(f'[{iteration:5d}] log Z {float(state.integrator.logZ):.3f}, log(Z_live / Z) {log_live_fraction:.3f}, {ndead} dead, '
+                                 f'~{nevaluations} evaluations in ~{npasses} batched passes (this iteration {int(step_evaluations)} in {int(step_passes)}), '
+                                 f'{time.time() - run_start:.1f} s.')
                 if checkpoint_path is not None:
                     write_checkpoint()
         else:
-            self.logger.warning('Stopped at max_iterations = %d before convergence.', max_iterations)
+            self.logger.warning(f'Stopped at max_iterations = {max_iterations} before convergence.')
         # The final state too, so that a rerun on the same output directory returns this run's samples, or continues it.
         if checkpoint_path is not None:
             write_checkpoint()
@@ -864,8 +1114,8 @@ class BlackjaxNSS(PopulationKernel):
         log_evidence = np.asarray(jax.scipy.special.logsumexp(log_weight, axis=0))
         log_weight = np.asarray(log_weight.mean(axis=-1))
         samples = np.asarray(final.particles.position)
-        self.logger.info('Finished sampling: %d iterations, ~%d likelihood evaluations, %.1f s, log Z = %.3f +- %.3f.',
-                         iteration, nevaluations, time.time() - run_start, log_evidence.mean(), log_evidence.std())
+        self.logger.info(f'Finished sampling: {iteration} iterations, ~{nevaluations} likelihood evaluations, {time.time() - run_start:.1f} s, '
+                         f'log Z = {log_evidence.mean():.3f} +- {log_evidence.std():.3f}.')
 
         # Derived values on every point, in chunks of num_delete per rank: the width the likelihood was sized for.
         chunk_size = self.num_delete * self._pool.size

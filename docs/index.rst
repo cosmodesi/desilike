@@ -25,7 +25,10 @@ Table of Contents
 
   user/building
   user/getting_started
+  user/changing
+  user/reparameterising
   user/samplers
+  user/cobaya
 
 .. toctree::
   :maxdepth: 1

@@ -18,26 +18,29 @@ All samplers share a unified entry point: :func:`~desilike.samplers.Sampler`.  A
 
 .. code-block:: python
 
-  import numpy as np
+  import jax.numpy as jnp
 
   import desilike.samplers as samplers
-  from desilike.likelihoods import BaseGaussianLikelihood
+  from desilike import Parameter, Posterior, GaussianLikelihood, build
 
-  class Likelihood(BaseGaussianLikelihood):
+  class Likelihood(GaussianLikelihood):
 
-     def calculate(self, **kwargs):
-          self.flattheory = np.array([kwargs[name] for name in
-                                    self.varied_params.names()])
-          super().calculate()
+      def __init__(self, a, b):
+          self.a, self.b = a, b
+          self.flatdata = jnp.array([0.4, 0.6])
+          self.precision = jnp.eye(2) / 0.01
 
-  likelihood = Likelihood(np.array([0.4, 0.6]), covariance=np.eye(2) * 0.01)
-  likelihood.init.params = dict(
-      a=dict(prior=dict(dist='uniform', limits=[0, 1])),
-      b=dict(prior=dict(dist='uniform', limits=[0, 1])))
+      def __call__(self):
+          self.flattheory = jnp.array([self.a, self.b])
+          return super().__call__()
 
-  sampler = samplers.Sampler(likelihood, kernel=samplers.MH())
-  chains = sampler.run()
-  print(chains[0].mean(params=['a', 'b']))
+  a = Parameter('a', value=0.5, prior=dict(dist='uniform', limits=[0, 1]))
+  b = Parameter('b', value=0.5, prior=dict(dist='uniform', limits=[0, 1]))
+  posterior = build(Posterior(Likelihood(a, b)))
+
+  sampler = samplers.Sampler(posterior, kernel=samplers.MH())
+  chain = sampler.run()
+  print(chain.mean(params=['a', 'b']))
 
 In the above example, we chose the Metropolis-Hastings MCMC sampler, but the same code will work with virtually all other samplers, providing a common entry point to Bayesian sampling.
 

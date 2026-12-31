@@ -567,10 +567,12 @@ def main(test=('folps_multi', 'folps_multi_emu', 'folps_vs_emu')):
         print(f'ells={ELLS_COMET}, k=linspace(0.02, 0.3, {len(K_COMET)}) ({len(K_COMET)} points)')
         print(f'{"─" * 60}')
         posterior = build(build_posterior_comet(direct=False, marginalize=True))
-        # Extract the group_fn from the first (and only) group
-        for (group_alpha_names, group_alpha_sizes, group_alpha_shapes,
-             group_theory_pipe, comp_meta, marg_local, best_local,
-             prior_prec, prior_center, stage_i_pipe, stage_i_ids) in posterior.root._groups:
+        # the view the posterior linearises (every group's components) and its first (and only) group
+        root = posterior.root
+        merged_pipe, global_nodes = root._merged
+        for group in root._groups[:1]:
+            group_alpha_names, group_alpha_sizes, group_alpha_shapes = group.alpha_names, group.alpha_sizes, group.alpha_shapes
+            group_theory_pipe = merged_pipe
             n_g = sum(group_alpha_sizes)
             group_params = {p.name: jnp.asarray(float(p.value)) for p in group_theory_pipe.params}
             alpha_vec = jnp.concatenate([jnp.ravel(jnp.asarray(group_params[name])) for name in group_alpha_names])
@@ -582,7 +584,7 @@ def main(test=('folps_multi', 'folps_multi_emu', 'folps_vs_emu')):
                 for name, size, shape in zip(_names, _sizes, _shapes):
                     p[name] = alpha_vec[offset:offset + size].reshape(shape or ())
                     offset += size
-                return _pipe(p)
+                return _pipe(p)[0][0]  # the group's theory; the view returns every group's theory, then every group's data
 
             # JIT: primal only (jax.linearize but only use theories_concat, not jvp_fn)
             @jax.jit
@@ -652,21 +654,32 @@ def main(test=('folps_multi', 'folps_multi_emu', 'folps_vs_emu')):
                 dt = _time(fn)
                 print(f'  jit(jacfwd n={n_tangents}):             {dt:9.4f} ms   (+{dt - dt_primal:6.2f} ms JVP)')
 
-            # Two-stage: run Stage i (cosmo+PT) once outside linearize; JVP only through Stage ii (Tracer+obs).
-            if stage_i_pipe is not None and stage_i_ids:
-                stage_i_params = {p.name: group_params[p.name] for p in stage_i_pipe.params}
+            # Two-stage: run Stage i (cosmo+PT) once outside linearize, in the posterior's pre-pass over the likelihood; JVP only
+            # through Stage ii (Tracer+obs).
+            if root._global_stage_i is not None:
+                likelihood = root._likelihood
+                stage_i_nodes, stage_i_skip_ids = root._global_stage_i
+                stage_i_ids = frozenset(id(node) for node in global_nodes)
+                stage_i_params = {p.name: jnp.asarray(float(p.value)) for p in likelihood.params}
 
                 def make_jit_two_stage(n_tangents, _n_g=n_g, _pipe=group_theory_pipe, _params=group_params,
-                                       _names=group_alpha_names, _s1_ids=stage_i_ids,
-                                       _s1_pipe=stage_i_pipe, _s1_params=stage_i_params):
+                                       _names=group_alpha_names, _s1_ids=stage_i_ids, _s1_params=stage_i_params):
                     @jax.jit
                     def fn(alpha_vec):
-                        s1_flat = _s1_pipe(_s1_params)
+                        leaves, _, _ = likelihood._run_graph(
+                            _s1_params, skip_ids=stage_i_skip_ids,
+                            output_override=lambda: tuple(
+                                tuple(jax.tree_util.tree_leaves(node.tree_flatten()[0]))
+                                + tuple(param._value for param in likelihood._node_var_deps[id(node)]
+                                        if param.derived is True and param._writer is None and likelihood._writers.get(param.name) is node)
+                                for node in stage_i_nodes))
+                        leaves_of = {id(node): node_leaves for node, node_leaves in zip(stage_i_nodes, leaves)}
+                        s1_flat = tuple(leaf for node in global_nodes for leaf in leaves_of[id(node)])
 
                         def thin_fn(av, _s1_flat=s1_flat):
                             p = {**_params, **{name: av[alpha_idx] for alpha_idx, name in enumerate(_names)}}
-                            return_val, _, _ = _pipe._run_graph_fn(p, stage_i_ids=_s1_ids, stage_i_flat=_s1_flat)
-                            return return_val
+                            return_val, _, _ = _pipe._run_graph(p, stage_i_ids=_s1_ids, stage_i_flat=_s1_flat)
+                            return return_val[0][0]  # the group's theory; the view also returns the data
 
                         theories, jvp_fn = jax.linearize(thin_fn, alpha_vec)
                         B_rows = jax.vmap(jvp_fn)(jnp.eye(_n_g)[:n_tangents])
@@ -684,7 +697,6 @@ def main(test=('folps_multi', 'folps_multi_emu', 'folps_vs_emu')):
                 for n_tangents, fn in sorted(jit_two_stage_fns.items()):
                     dt = _time(fn)
                     print(f'  jit(two-stage n={n_tangents}):           {dt:9.4f} ms')
-            break  # only first group
 
     if 'comet_3poles' in test:
         print(f'\n{"─" * 60}')

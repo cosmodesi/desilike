@@ -4,7 +4,6 @@ JAX adaptation of https://github.com/ACTCollaboration/act_dr6_spt_lenslike.
 """
 
 import os
-import contextlib
 import warnings
 
 import numpy as np
@@ -14,28 +13,10 @@ from desilike.base import GaussianLikelihood
 from desilike.parameter import Parameter, Variable, VariableCollection
 
 
-def _pp_to_kk(cl_pp, ells):
-    """Convert lensing potential C_ell^pp to convergence C_ell^kk."""
-    return cl_pp * (ells * (ells + 1.)) ** 2. / 4.
-
-
 #: Only files at least this large are converted to ``.npy``. The N1 derivative matrices are
 #: 225 MB of ASCII each and everything else under ``like_corrs`` is under 1.2 MB, so this
 #: separates the two by a wide margin rather than by name.
 _LOADTXT_CACHE_MIN_BYTES = 10 * 1024**2
-
-
-def _npy_cache_name(fn):
-    """Cache file name for *fn*, carrying the source's size and mtime.
-
-    The stamp is the invalidation: a data release that replaces a ``.txt`` in place produces a
-    different name, so a stale cache is never read rather than being silently preferred. Old
-    entries are left behind rather than deleted -- this may be a directory shared between users,
-    where deciding that another run's file is dead is not this function's call.
-    """
-    stat = os.stat(fn)
-    stem = os.path.splitext(os.path.basename(fn))[0]
-    return f'{stem}-{stat.st_size}-{int(stat.st_mtime)}.npy'
 
 
 class _CachingNumpy:
@@ -63,7 +44,12 @@ class _CachingNumpy:
         try:
             if os.path.getsize(fn) < _LOADTXT_CACHE_MIN_BYTES:
                 return np.loadtxt(fname, **kwargs)
-            name = _npy_cache_name(fn)
+            # The cache file name carries the source's size and mtime. This stamp is the invalidation: a data release that replaces
+            # a ``.txt`` in place produces a different name, so a stale cache is never read rather than being silently preferred.
+            # Old entries are left behind rather than deleted: this may be a directory shared between users, where deciding that
+            # another run's file is dead is not this method's call.
+            stat = os.stat(fn)
+            name = f'{os.path.splitext(os.path.basename(fn))[0]}-{stat.st_size}-{int(stat.st_mtime)}.npy'
         except OSError:
             return np.loadtxt(fname, **kwargs)
         cached = os.path.join(self._read_dir, name)
@@ -75,57 +61,26 @@ class _CachingNumpy:
                 # rewrite it below.
                 pass
         toret = np.loadtxt(fname, **kwargs)
-        self._save(name, toret)
-        return toret
-
-    def _save(self, name, array):
-        """Write *array* to the cache, atomically, and never fatally.
-
-        The rename is what makes this safe under ``srun -n 16``: every rank converts the same
-        file to the same bytes and each publishes it in one step, so a reader sees either the
-        previous entry or a complete new one, never a half-written array.
-        """
+        # Write the array to the cache, atomically, and never fatally. The rename is what makes this safe under ``srun -n 16``: every
+        # rank converts the same file to the same bytes and each publishes it in one step, so a reader sees either the previous
+        # entry or a complete new one, never a half-written array.
         target = os.path.join(self._write_dir, name)
-        tmp = f'{target}.tmp.{os.getpid()}'
+        tmp_fn = f'{target}.tmp.{os.getpid()}'
         try:
             os.makedirs(self._write_dir, exist_ok=True)
-            np.save(tmp, array)
+            np.save(tmp_fn, toret)
             # np.save appends '.npy' unless the name already ends in it
-            os.replace(tmp + '.npy', target)
+            os.replace(f'{tmp_fn}.npy', target)
         except OSError as exc:
             if not self._warned:
                 warnings.warn(f'could not cache {target}: {exc}. Falling back to parsing the ASCII data on '
                               'every construction, which costs ~50 s each.')
                 self._warned = True
-            try: os.remove(tmp + '.npy')
-            except OSError: pass
-
-
-@contextlib.contextmanager
-def _cache_loadtxt(module, section, version):
-    """Give *module* a :class:`_CachingNumpy` for the duration of the block.
-
-    ``act_dr6_spt_lenslike.load_data`` reads its N1 derivative matrices -- five for ACT and,
-    for an ``actplanck``/``actspt3g`` variant, five more for Planck -- with ``np.loadtxt``, at
-    225 MB of ASCII each. That is ~48 s per construction, and desilike's ``build()`` re-runs
-    every ``__init__``, so one posterior pays it two or three times over. Converted to ``.npy``
-    the same matrix loads in 0.02 s against 3.87 s, measured on a Perlmutter compute node.
-
-    The cache is written to the canonical install path and read back through the ``'ro'`` alias
-    (see :meth:`~desilike.install.Installer.data_dir`), which on Perlmutter serves the same
-    bytes over a caching read-only DVS mount -- which is what that alias exists for.
-    """
-    from desilike.install import Installer
-    installer = Installer()
-    sub = os.path.join(version, 'like_corrs_npy')
-    read_dir = os.path.join(installer.data_dir(section, ro=True), sub)
-    write_dir = os.path.join(installer.data_dir(section), sub)
-    original = module.np
-    module.np = _CachingNumpy(read_dir, write_dir)
-    try:
-        yield
-    finally:
-        module.np = original
+            try:
+                os.remove(f'{tmp_fn}.npy')
+            except OSError:
+                pass
+        return toret
 
 
 class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
@@ -176,6 +131,7 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
 
     def __init__(self, variant='actplanck_baseline', lens_only=False, cosmo=None, data_dir=None, params=None):
         import act_dr6_spt_lenslike as alike
+        from desilike.install import Installer
 
         if data_dir is None:
             # The copy `install` stages, not the one shipped inside act_dr6_spt_lenslike: that
@@ -183,25 +139,31 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
             # was installed to and misses the ``'ro'`` alias entirely -- on Perlmutter its
             # `like_corrs` is a symlink onto the read-write mount, which is the slow way to
             # read the same bytes. `ro=True` here is the point of putting it under `data_dir`.
-            from desilike.install import Installer
-            data_dir = os.path.join(Installer().data_dir(self.installer_section, ro=True), self.version)
-            # A directory is not the data: `like_corrs_npy` alone creates one (see
-            # `_cache_loadtxt`), and so does a partial download. Say what is missing here
+            # A directory is not the data: `like_corrs_npy` alone creates one (see the `.npy`
+            # cache below), and so does a partial download. `like_corrs` is checked here
             # rather than letting `load_data` fail on whichever file it happens to want first.
-            if not os.path.isdir(os.path.join(data_dir, 'like_corrs')):
-                raise ValueError(f'no ACT DR6 lensing data at {data_dir}. Run the installer for {self.installer_section} '
-                                 '(desilike.install), or pass `data_dir` explicitly.'
-                                 )
+            data_dir = os.path.join(Installer().data_dir(self, ro=True, files=[os.path.join(self.version, 'like_corrs')]), self.version)
 
         only_spt = (variant == 'spt3g')
         if only_spt:
             lens_only = True
         like_corrections = not lens_only
 
-        # The N1 derivative matrices are ASCII, and `like_corrections` is what asks for them:
-        # ~2.25 GB of text parsed per construction. `_cache_loadtxt` converts them to `.npy`
-        # once and reads that thereafter -- see its docstring for the numbers.
-        with _cache_loadtxt(alike.act_dr6_spt_lenslike, self.installer_section, self.version):
+        # The N1 derivative matrices are ASCII, and `like_corrections` is what asks for them: ~2.25 GB of text parsed per construction.
+        # ``act_dr6_spt_lenslike.load_data`` reads them (five for ACT and, for an ``actplanck``/``actspt3g`` variant, five more for
+        # Planck) with ``np.loadtxt``, at 225 MB of ASCII each. That is ~48 s per construction, and desilike's ``build()`` re-runs every
+        # ``__init__``, so one posterior pays it two or three times over. Converted to ``.npy`` the same matrix loads in 0.02 s against
+        # 3.87 s, measured on a Perlmutter compute node. So the module is given a :class:`_CachingNumpy` while it loads the data, which
+        # converts them to `.npy` once and reads that thereafter. The cache is written to the canonical install path and read back
+        # through the ``'ro'`` alias (see :meth:`~desilike.install.Installer.data_dir`), which on Perlmutter serves the same bytes over a
+        # caching read-only DVS mount, which is what that alias exists for.
+        lenslike_module = alike.act_dr6_spt_lenslike
+        installer = Installer()
+        npy_subdir = os.path.join(self.version, 'like_corrs_npy')
+        original_numpy = lenslike_module.np
+        lenslike_module.np = _CachingNumpy(os.path.join(installer.data_dir(self.installer_section, ro=True), npy_subdir),
+                                           os.path.join(installer.data_dir(self.installer_section), npy_subdir))
+        try:
             data = alike.load_data(
                 variant, ddir=data_dir, lens_only=lens_only,
                 like_corrections=like_corrections,
@@ -209,6 +171,8 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
                 nsims_act=self.nsims_act, nsims_planck=self.nsims_planck,
                 trim_lmax=self.trim_lmax, version=self.version,
             )
+        finally:
+            lenslike_module.np = original_numpy
 
         self._variant = variant
         self._like_corrections = like_corrections
@@ -237,31 +201,24 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
             self._binmat_spt = jnp.asarray(data['binmat_spt'])
 
         if like_corrections:
-            # Correction matrices for ACT (order: tt, ee, bb, te — same as upstream)
-            self._cl_kk_fid = jnp.asarray(data['fiducial_cl_kk'])
-            # Fiducial CMB spectra stacked (4, nlen_act): tt, ee, bb, te
-            self._cl_fids = jnp.stack([jnp.asarray(data[f'fiducial_cl_{spec}'])
-                                        for spec in ('tt', 'ee', 'bb', 'te')])
-            # N1 lensing correction: (nlen_act, nlen_act)
-            self._dN1_kk = jnp.asarray(data['dN1_kk'])
-            # N1 CMB corrections stacked (4, nlen_act, nlen_act): tt, ee, bb, te
-            self._dN1_cmb = jnp.stack([jnp.asarray(data[f'dN1_{spec}'])
-                                        for spec in ('tt', 'ee', 'bb', 'te')])
-            # Normalization correction matrix (4, nlen_act, nlen_act)
-            self._dAL_dC = jnp.asarray(data['dAL_dC'])
-            # Precomputed JAX-compatible normalization denominator (avoids in-place indexing)
-            ls_act = jnp.arange(self._nlen_act)
-            self._norm_denom = jnp.where(ls_act >= 2, jnp.asarray(data['fAL']), 1.)
+            # The corrections of get_corrected_clkk in the upstream package (N1 bias and normalization) are linear in the spectra, so that they are binned
+            # once, here: the binned spectrum is ``matrix_kk @ cl_kk + sum_i(matrix_cmb[i] @ cl_specs[i]) + offset``. The matrices (nlen_act, nlen_act) they
+            # come from, 1.4 GB for ACT and Planck, would otherwise be constants of every compiled program. Order: tt, ee, bb, te, as upstream.
+            cl_kk_fid = np.asarray(data['fiducial_cl_kk'])
+            cl_fids = np.stack([np.asarray(data[f'fiducial_cl_{spec}']) for spec in ('tt', 'ee', 'bb', 'te')])
 
+            def bin_corrections(binmat, suffix=''):
+                binmat, binned_kk = np.asarray(binmat), np.asarray(binmat) @ np.asarray(data[f'dN1_kk{suffix}'])
+                normalization = np.where(np.arange(self._nlen_act) >= 2, np.asarray(data[f'fAL{suffix}']), 1.)
+                binned_norm = -2. * binmat * cl_kk_fid / normalization
+                matrix_cmb = np.stack([binmat @ np.asarray(data[f'dN1_{spec}{suffix}']) + binned_norm @ np.asarray(dAL_dC)
+                                       for spec, dAL_dC in zip(('tt', 'ee', 'bb', 'te'), data[f'dAL_dC{suffix}'])])
+                offset = - binned_kk @ cl_kk_fid - np.einsum('ijk,ik->j', matrix_cmb, cl_fids)
+                return tuple(jnp.asarray(array) for array in (binmat + binned_kk, matrix_cmb, offset))
+
+            self._corrections_act = bin_corrections(self._binmat_act)
             if self._include_planck:
-                self._cl_kk_fid_planck = self._cl_kk_fid  # same fiducial kk
-                self._cl_fids_planck = self._cl_fids
-                self._dN1_kk_planck = jnp.asarray(data['dN1_kk_planck'])
-                self._dN1_cmb_planck = jnp.stack([jnp.asarray(data[f'dN1_{spec}_planck'])
-                                                    for spec in ('tt', 'ee', 'bb', 'te')])
-                self._dAL_dC_planck = jnp.asarray(data['dAL_dC_planck'])
-                ls_planck = jnp.arange(self._nlen_act)
-                self._norm_denom_planck = jnp.where(ls_planck >= 2, jnp.asarray(data['fAL_planck']), 1.)
+                self._corrections_planck = bin_corrections(self._binmat_planck, suffix='_planck')
 
         if cosmo is None:
             from desilike.theories.primordial_cosmology import CosmoprimoCosmology
@@ -273,36 +230,14 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
             variable_collection = variable_collection + VariableCollection(params)
         self.params = {param.basename: param for param in variable_collection}
 
-    def __post_init__(self, *args, **kwargs):
-        requirements = [{'ellmax': self._ellmax}]
-        self.cosmo.add_requirements({'harmonic.lens_potential_cl': requirements})
-        if self._like_corrections:
-            self.cosmo.add_requirements({'harmonic.lensed_cl': requirements})
-
-    def _apply_corrections(self, cl_kk, cl_tt, cl_ee, cl_bb, cl_te,
-                           cl_kk_fid, cl_fids, dN1_kk, dN1_cmb, dAL_dC, norm_denom):
-        """JAX-compatible lensing likelihood corrections.
-
-        Replaces the in-place indexed version in get_corrected_clkk from the upstream package.
-        All inputs are JAX arrays; no in-place mutation.
-        """
-        cl_specs = jnp.stack([cl_tt, cl_ee, cl_bb, cl_te])       # (4, nlen)
-        cl_diffs = cl_specs - cl_fids                               # (4, nlen)
-
-        N1_kk_corr = dN1_kk @ (cl_kk - cl_kk_fid)                # (nlen,)
-        N1_cmb_corr = jnp.einsum('ijk,ik->j', dN1_cmb, cl_diffs)  # (nlen,)
-        # -2 * sum_i(dAL_dC[i] @ cl_diff[i]) / fid_norm, avoiding in-place indexing
-        norm_corr = -2. * jnp.einsum('ijk,ik->j', dAL_dC, cl_diffs) / norm_denom
-
-        return cl_kk + norm_corr * cl_kk_fid + N1_kk_corr + N1_cmb_corr
-
     def __call__(self):
         harmonic = self.cosmo.get_harmonic()
         cl_pp_full = harmonic.lens_potential_cl(ellmax=self._ellmax)['pp']
         ells = jnp.arange(self._ellmax + 1)
 
         Alens = self.params['Alens'].value
-        cl_kk_full = _pp_to_kk(cl_pp_full / Alens, ells)
+        # Convert the lensing potential C_ell^pp to the convergence C_ell^kk.
+        cl_kk_full = cl_pp_full / Alens * (ells * (ells + 1.)) ** 2. / 4.
 
         # Slice theory arrays to the sizes expected by the correction matrices
         cl_kk_act = cl_kk_full[:self._nlen_act]
@@ -319,32 +254,22 @@ class ACTDR6SPTLensingLikelihood(GaussianLikelihood):
             cl_te = unit * cl_lensed['te'][:self._nlen_act]
             cl_ee = unit * cl_lensed['ee'][:self._nlen_act]
             cl_bb = unit * cl_lensed['bb'][:self._nlen_act]
+            cl_specs = jnp.stack([cl_tt, cl_ee, cl_bb, cl_te])       # (4, nlen)
 
-            cl_kk_corr_act = self._apply_corrections(
-                cl_kk_act, cl_tt, cl_ee, cl_bb, cl_te,
-                self._cl_kk_fid, self._cl_fids,
-                self._dN1_kk, self._dN1_cmb, self._dAL_dC, self._norm_denom,
-            )
-        else:
-            cl_kk_corr_act = cl_kk_act
+            def apply_corrections(matrix_kk, matrix_cmb, offset):
+                return matrix_kk @ cl_kk_act + jnp.einsum('ijk,ik->j', matrix_cmb, cl_specs) + offset
 
         if self._only_spt:
             # spt3g variant: ACT binmat was loaded as SPT binmat (nlen_spt columns)
             cl_kk_spt = cl_kk_full[:self._nlen_spt]
             bclkk = self._binmat_act @ cl_kk_spt
+        elif self._like_corrections:
+            bclkk = apply_corrections(*self._corrections_act)
         else:
-            bclkk = self._binmat_act @ cl_kk_corr_act
+            bclkk = self._binmat_act @ cl_kk_act
 
         if self._include_planck:
-            if self._like_corrections:
-                cl_kk_corr_planck = self._apply_corrections(
-                    cl_kk_act, cl_tt, cl_ee, cl_bb, cl_te,
-                    self._cl_kk_fid_planck, self._cl_fids_planck,
-                    self._dN1_kk_planck, self._dN1_cmb_planck, self._dAL_dC_planck, self._norm_denom_planck,
-                )
-            else:
-                cl_kk_corr_planck = cl_kk_act
-            bclkk = jnp.append(bclkk, self._binmat_planck @ cl_kk_corr_planck)
+            bclkk = jnp.append(bclkk, apply_corrections(*self._corrections_planck) if self._like_corrections else self._binmat_planck @ cl_kk_act)
 
         if self._include_spt:
             cl_kk_spt = cl_kk_full[:self._nlen_spt]

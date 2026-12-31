@@ -116,30 +116,22 @@ class SPT3G2yrMUSELikelihood(GaussianLikelihood):
             cosmo = CosmoprimoCosmology(engine='camb')
         self.cosmo = cosmo
 
-        vc = VariableCollection([])
+        variable_collection = VariableCollection([])
         if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
-
-    def __post_init__(self, *args, **kwargs):
-        requirements = [{'ellmax': self.ellmax}]
-        if 'ϕϕ' in self.components:
-            self.cosmo.add_requirements({'harmonic.lens_potential_cl': requirements})
-        if 'EE' in self.components:
-            # Delensed EE: the unlensed spectrum, not the lensed one.
-            self.cosmo.add_requirements({'harmonic.unlensed_cl': requirements})
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
 
     def __call__(self):
         # C_ell for each selected leg over ell = 1 .. 5000, in the release's units.
         harmonic = self.cosmo.get_harmonic()
-        sl = slice(self.ellmin, self.ellmax + 1)
+        ell_slice = slice(self.ellmin, self.ellmax + 1)
         cl = {}
         if 'ϕϕ' in self.components:
             # C_L^{ϕϕ} is dimensionless on both sides -- no temperature factor here.
-            cl['ϕϕ'] = harmonic.lens_potential_cl(ellmax=self.ellmax)['pp'][sl]
+            cl['ϕϕ'] = harmonic.lens_potential_cl(ellmax=self.ellmax)['pp'][ell_slice]
         if 'EE' in self.components:
             unit = (self.T0_cmb * 1e6) ** 2
-            cl['EE'] = unit * harmonic.unlensed_cl(ellmax=self.ellmax)['ee'][sl]
+            cl['EE'] = unit * harmonic.unlensed_cl(ellmax=self.ellmax)['ee'][ell_slice]
 
         flattheory, valid = [], True
         for name in self.components:

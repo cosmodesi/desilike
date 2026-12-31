@@ -29,11 +29,6 @@ class _BaseDESY5SNLikelihood(BaseSNLikelihood):
         flatdata = self.light_curve_params['MU'] - 5 * np.log10((1 + self.light_curve_params['zHEL']) / (1 + self.light_curve_params['zHD']))
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(flatdata))
 
-    def __post_init__(self, *args, **kwargs):
-        # 'params.h' too: __call__ divides by cosmo['h'], which an emulated / ACE cosmology only serves
-        # if registered, and which is derived (stale outside the trace) when theta_MC_100 is sampled.
-        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zHD']}], 'params.h': None})
-
     def __call__(self):
         z = self.light_curve_params['zHD']
         dL = self.cosmo.get_background().luminosity_distance(z=z)
@@ -55,10 +50,10 @@ class _BaseDESY5SNLikelihood(BaseSNLikelihood):
         if installer.reinstall or not exists_path(data_fn):
             # Only .txt files are served gzipped upstream; .csv/.npz files are not.
             for fn in [data_fn, cov_fn]:
-                fngz = fn.replace('.txt', '.txt.gz')
-                download(os.path.join(cls.github_dir, os.path.basename(fngz)), fngz)
-                if fngz.endswith('.gz'):
-                    extract(fngz, fn, remove=True)
+                gzip_fn = fn.replace('.txt', '.txt.gz')
+                download(os.path.join(cls.github_dir, os.path.basename(gzip_fn)), gzip_fn)
+                if gzip_fn.endswith('.gz'):
+                    extract(gzip_fn, fn, remove=True)
 
         installer.write({cls.installer_section: {'data_dir': data_dir}})
 
@@ -131,11 +126,11 @@ class DESY5DovekieSNLikelihood(_BaseDESY5SNLikelihood):
     def read_covariance(self, fn):
         """Unpack the Dovekie .npz precision matrix (upper-triangle-packed, symmetrized)."""
         data = np.load(fn)
-        n = int(data['nsn'][0])
-        precision = np.zeros((n, n))
-        precision[np.triu_indices(n)] = data['cov']
-        i_lower = np.tril_indices(n, -1)
-        precision[i_lower] = precision.T[i_lower]
+        nsn = int(data['nsn'][0])
+        precision = np.zeros((nsn, nsn))
+        precision[np.triu_indices(nsn)] = data['cov']
+        lower_indices = np.tril_indices(nsn, -1)
+        precision[lower_indices] = precision.T[lower_indices]
         return precision
 
     def __init__(self, *args, **kwargs):

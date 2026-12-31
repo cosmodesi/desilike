@@ -36,9 +36,6 @@ class BaseBBNLikelihood(GaussianLikelihood):
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(mean))
         self.precision = jnp.linalg.inv(jnp.asarray(covariance))
 
-    def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({f'params.{quantity}': None for quantity in self._quantities})
-
     def __call__(self):
         self.flattheory = jnp.array([self.cosmo[quantity] for quantity in self._quantities])
         return super().__call__()

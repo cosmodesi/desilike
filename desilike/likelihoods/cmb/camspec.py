@@ -91,64 +91,50 @@ class _BasePlanckNPIPECamspecLikelihood(GaussianLikelihood):
             # to -- resolving both from `ro=True` made every variant here die with
             # "OSError: [Errno 30] Read-only file system" on the precision cache below, after
             # inverting the covariance (37 s for the full TT/TE/EE).
-            data_dir = os.path.join(installer.data_dir(self.installer_section, ro=True), 'CamSpec_NPIPE')
+            data_files = [os.path.join('CamSpec_NPIPE', f'like_NPIPE_12.6_unified_{name}') for name in ['spectra.txt', 'data_ranges.txt', 'cov.bin']]
+            data_dir = os.path.join(installer.data_dir(self, ro=True, files=data_files), 'CamSpec_NPIPE')
             cache_dir = os.path.join(installer.data_dir(self.installer_section), 'CamSpec_NPIPE')
-        self._load_data(data_dir, cache_dir=cache_dir)
-        if cosmo is None:
-            from desilike.theories.primordial_cosmology import CosmoprimoCosmology
-            cosmo = CosmoprimoCosmology(engine='camb')
-        self.cosmo = cosmo
-        vc = self.propose_params()
-        if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
-
-    def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self.ellmax}]})
-
-    def _load_data(self, data_dir, cache_dir=None):
         input_data = np.loadtxt(os.path.join(data_dir, 'like_NPIPE_12.6_unified_spectra.txt'))
         flatdata, masks, index_ells, all_cls = [], [], {}, []
         with open(os.path.join(data_dir, 'like_NPIPE_12.6_unified_data_ranges.txt'), encoding='utf-8-sig') as file:
-            for iline, line in enumerate(file):
+            for line_idx, line in enumerate(file):
                 if not line.strip():
                     continue
                 items = line.split()
                 cl = items[0]
                 all_cls.append(cl)
-                elllim = [int(x) for x in items[1:]]
-                nells = elllim[1] - elllim[0] + 1
-                flatdata.append(input_data[elllim[0]: elllim[1] + 1, iline])
-                tmp_ells = np.arange(elllim[0], elllim[1] + 1)
+                ell_limits = [int(item) for item in items[1:]]
+                nells = ell_limits[1] - ell_limits[0] + 1
+                flatdata.append(input_data[ell_limits[0]: ell_limits[1] + 1, line_idx])
+                line_ells = np.arange(ell_limits[0], ell_limits[1] + 1)
                 mask = np.zeros(nells, dtype='?')
-                if elllim[1] and nells and cl in self.select_cls:
+                if ell_limits[1] and nells and cl in self.select_cls:
                     cut_lmin, cut_lmax = (self.ell_ranges or {}).get(cl, (None, None))
                     ell_mask = np.ones(nells, dtype=bool)
                     if cut_lmin is not None:
-                        ell_mask &= tmp_ells >= cut_lmin
+                        ell_mask &= line_ells >= cut_lmin
                     if cut_lmax is not None:
-                        ell_mask &= tmp_ells <= cut_lmax
+                        ell_mask &= line_ells <= cut_lmax
                     mask[ell_mask] = True
                 masks.append(mask)
                 if mask.any():
-                    index_ells[cl] = tmp_ells[mask]
+                    index_ells[cl] = line_ells[mask]
         if all_cls != self.all_cls:
             raise ValueError(f'Unexpected spectra order in data_ranges file: {all_cls}')
         mask = np.concatenate(masks)
-        nx = len(mask)
+        size = len(mask)
         with open(os.path.join(data_dir, 'like_NPIPE_12.6_unified_cov.bin'), 'rb') as file:
             covariance = np.fromfile(file, dtype=np.float32)
-        if nx ** 2 != covariance.shape[0]:
-            raise ValueError(f'Covariance size {covariance.shape[0]} does not match expected {nx}**2')
+        if size ** 2 != covariance.shape[0]:
+            raise ValueError(f'Covariance size {covariance.shape[0]} does not match expected {size}**2')
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(np.concatenate(flatdata)[mask]))
-        covariance = covariance.reshape(nx, nx)[np.ix_(mask, mask)].astype('f8')
+        covariance = covariance.reshape(size, size)[np.ix_(mask, mask)].astype('f8')
         # Inverting the full (~11000x11000) matrix takes ~1 min; cache per (select_cls, ell_ranges).
         cache_key = '_'.join(self.select_cls)
         if self.ell_ranges:
-            cache_key += '__' + '_'.join(
-                '{}_{}-{}'.format(cl, lo if lo is not None else '', hi if hi is not None else '')
-                for cl, (lo, hi) in sorted(self.ell_ranges.items())
-            )
+            ranges_key = '_'.join(f"{cl}_{'' if cut_lmin is None else cut_lmin}-{'' if cut_lmax is None else cut_lmax}"
+                                  for cl, (cut_lmin, cut_lmax) in sorted(self.ell_ranges.items()))
+            cache_key = f'{cache_key}__{ranges_key}'
         # Two named float64 arrays, NOT `np.array([precision, covariance], dtype=object)`: with
         # both operands the same shape that does not build a 2-element array of arrays, it
         # broadcasts to a (2, n, n) object array boxing every one of n^2 floats. The file was
@@ -172,12 +158,14 @@ class _BasePlanckNPIPECamspecLikelihood(GaussianLikelihood):
             try:
                 os.makedirs(os.path.dirname(precision_fn), exist_ok=True)
                 np.savez(tmp_fn, precision=precision, covariance=covariance)
-                os.replace(tmp_fn + '.npz', precision_fn)
+                os.replace(f'{tmp_fn}.npz', precision_fn)
             except OSError as exc:
                 warnings.warn(f'could not cache the precision matrix at {precision_fn}: {exc}. The covariance '
                               'will be inverted again on every construction.')
-                try: os.remove(tmp_fn + '.npz')
-                except OSError: pass
+                try:
+                    os.remove(f'{tmp_fn}.npz')
+                except OSError:
+                    pass
         self.precision = jnp.asarray(precision)
         self.index_ells = index_ells
         self.ellmax = max(max(ell) for ell in self.index_ells.values())
@@ -187,40 +175,44 @@ class _BasePlanckNPIPECamspecLikelihood(GaussianLikelihood):
         self._template_foreground_tilt = jnp.log(jnp.maximum(ells, 1) / pivot)
         self._template_foreground_amp = jnp.where(ells >= 1, jnp.ones_like(self._template_foreground_tilt), 0.)
         self._factor = ells * (ells + 1) / 2 / np.pi
-
-    def _get_foregrounds(self):
-        names = ['100', '143', '217', '143x217']
-        amp = jnp.array([self.params[f'amp_{name}'].value for name in names])
-        tilt = jnp.array([self.params[f'n_{name}'].value for name in names])
-        return amp[:, None] * self._template_foreground_amp * jnp.exp(self._template_foreground_tilt * tilt[:, None])
-
-    def _get_cals(self):
-        calPlanck = self.params['A_planck'].value ** 2
-        calTE = self.params['calTE'].value if 'calTE' in self.params else 1.
-        calEE = self.params['calEE'].value if 'calEE' in self.params else 1.
-        cal0, cal2 = self.params['cal0'].value, self.params['cal2'].value
-        return jnp.array([cal0, 1., cal2, jnp.sqrt(cal2), calTE, calEE]) * calPlanck
+        if cosmo is None:
+            from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+            cosmo = CosmoprimoCosmology(engine='camb')
+        self.cosmo = cosmo
+        variable_collection = self.propose_params()
+        if params is not None:
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
 
     def __call__(self):
         cl = self.cosmo.get_harmonic().lensed_cl(ellmax=self.ellmax)
         unit = (self.T0_cmb * 1e6) ** 2
         cl_tt, cl_te, cl_ee = (self._factor * unit * cl[name] for name in ['tt', 'te', 'ee'])
 
-        cals = self._get_cals()
+        # The calibrations of the spectra, in the order of all_cls.
+        calPlanck = self.params['A_planck'].value ** 2
+        calTE = self.params['calTE'].value if 'calTE' in self.params else 1.
+        calEE = self.params['calEE'].value if 'calEE' in self.params else 1.
+        cal0, cal2 = self.params['cal0'].value, self.params['cal2'].value
+        cals = jnp.array([cal0, 1., cal2, jnp.sqrt(cal2), calTE, calEE]) * calPlanck
         if self.has_foregrounds:
-            foregrounds = self._get_foregrounds()
+            # The power-law foregrounds of the four temperature spectra.
+            names = ['100', '143', '217', '143x217']
+            amp = jnp.array([self.params[f'amp_{name}'].value for name in names])
+            tilt = jnp.array([self.params[f'n_{name}'].value for name in names])
+            foregrounds = amp[:, None] * self._template_foreground_amp * jnp.exp(self._template_foreground_tilt * tilt[:, None])
 
         flattheory = []
-        for icl, name in enumerate(self.all_cls):
+        for cl_idx, name in enumerate(self.all_cls):
             if name in self.index_ells:
                 index = self.index_ells[name]
-                if icl <= 3:
-                    tmp = cl_tt[index] + foregrounds[icl][index]
-                elif icl == 4:
-                    tmp = cl_te[index]
+                if cl_idx <= 3:
+                    theory = cl_tt[index] + foregrounds[cl_idx][index]
+                elif cl_idx == 4:
+                    theory = cl_te[index]
                 else:
-                    tmp = cl_ee[index]
-                flattheory.append(tmp / cals[icl])
+                    theory = cl_ee[index]
+                flattheory.append(theory / cals[cl_idx])
         self.flattheory = jnp.concatenate(flattheory)
         return super().__call__()
 
@@ -353,51 +345,42 @@ class CamspecNPIPELiteLikelihood(GaussianLikelihood):
             self.ell_cuts = ell_cuts
         if data_file is None:
             from desilike.install import Installer
-            data_file = os.path.join(Installer().data_dir(self.installer_section, ro=True),
+            data_file = os.path.join(Installer().data_dir(self, ro=True, files=['CamSpec_NPIPE_cmb_sacc.fits']),
                                      'CamSpec_NPIPE_cmb_sacc.fits')
-        self._load_data(data_file)
-        if cosmo is None:
-            from desilike.theories.primordial_cosmology import CosmoprimoCosmology
-            cosmo = CosmoprimoCosmology(engine='camb')
-        self.cosmo = cosmo
-        vc = self.propose_params()
-        if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
-
-    def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self._ellmax}]})
-
-    def _load_data(self, data_file):
         import sacc
 
         sacc_data = sacc.Sacc.load_fits(data_file)
 
-        pol_to_sacc_dt = {'TT': 'cl_00', 'TE': 'cl_0e', 'EE': 'cl_ee'}
+        pol_to_sacc_data_type = {'TT': 'cl_00', 'TE': 'cl_0e', 'EE': 'cl_ee'}
         spec_meta = []
-        cull_idx = []
 
         for pol in ['TT', 'TE', 'EE']:
             lmin, lmax = self.ell_cuts[pol]
-            dt = pol_to_sacc_dt[pol]
-            for tr1, tr2 in sacc_data.get_tracer_combinations(dt):
-                ls, mu, ind = sacc_data.get_ell_cl(dt, tr1, tr2, return_ind=True)
-                mask = (ls >= lmin) & (ls <= lmax)
-                if not np.all(mask):
-                    cull_idx.append(ind[~mask])
+            data_type = pol_to_sacc_data_type[pol]
+            for tracer1, tracer2 in sacc_data.get_tracer_combinations(data_type):
+                spectrum_ells, spectrum_values, indices = sacc_data.get_ell_cl(data_type, tracer1, tracer2, return_ind=True)
+                mask = (spectrum_ells >= lmin) & (spectrum_ells <= lmax)
                 if np.any(mask):
-                    spec_meta.append({'pol': pol, 'ell': ls[mask].astype(int),
-                                      'mu': mu[mask], 'idx': ind[mask]})
+                    spec_meta.append({'pol': pol, 'ell': spectrum_ells[mask].astype(int),
+                                      'value': spectrum_values[mask], 'index': indices[mask]})
 
         # Extract sub-block of the covariance for selected indices only.
-        all_idx = np.concatenate([m['idx'] for m in spec_meta])
+        all_indices = np.concatenate([spec['index'] for spec in spec_meta])
         covmat = sacc_data.covariance.covmat
-        sub_cov = covmat[np.ix_(all_idx, all_idx)]
+        sub_cov = covmat[np.ix_(all_indices, all_indices)]
 
-        self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(np.concatenate([m['mu'] for m in spec_meta])))
+        self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(np.concatenate([spec['value'] for spec in spec_meta])))
         self.precision = jnp.asarray(np.linalg.inv(sub_cov))
         self._spec_meta = spec_meta
-        self._ellmax = int(max(m['ell'].max() for m in spec_meta))
+        self._ellmax = int(max(spec['ell'].max() for spec in spec_meta))
+        if cosmo is None:
+            from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+            cosmo = CosmoprimoCosmology(engine='camb')
+        self.cosmo = cosmo
+        variable_collection = self.propose_params()
+        if params is not None:
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
 
     def __call__(self):
         cl = self.cosmo.get_harmonic().lensed_cl(ellmax=self._ellmax)
@@ -412,7 +395,7 @@ class CamspecNPIPELiteLikelihood(GaussianLikelihood):
                 'EE': self.params['calEE'].value * A_planck ** 2}
 
         self.flattheory = jnp.concatenate(
-            [dl[m['pol']][m['ell']] / cals[m['pol']] for m in self._spec_meta]
+            [dl[spec['pol']][spec['ell']] / cals[spec['pol']] for spec in self._spec_meta]
         )
         return super().__call__()
 

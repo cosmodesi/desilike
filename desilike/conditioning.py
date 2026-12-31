@@ -21,7 +21,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from .parameter import _cumsize_params, _flat_to_dict, _dict_to_flat
+from .parameter import _flat_to_dict
 
 
 class Transform:
@@ -235,8 +235,8 @@ class AffineConditioner:
     def init(self, varied_params):
         """Configure from the varied parameter collection.  Called once by the sampler/profiler."""
         self._varied_params = varied_params
-        cumsize = _cumsize_params(varied_params)
-        param_slices = {param.name: slice(cumsize[i], cumsize[i + 1]) for i, param in enumerate(varied_params)}
+        cumsize = np.cumsum([0] + [param.size for param in varied_params])
+        param_slices = {param.name: slice(cumsize[param_idx], cumsize[param_idx + 1]) for param_idx, param in enumerate(varied_params)}
         flat_size = int(cumsize[-1]) if len(cumsize) else 0
 
         transforms = list(self.transforms)
@@ -281,23 +281,23 @@ class AffineConditioner:
                 # Covariance object (desilike.samples.Covariance)
                 C_full = np.zeros((flat_size, flat_size), dtype='f8')
                 in_cov_indices, params_in_cov = [], []
-                for i, param in enumerate(varied_params):
+                for param_idx, param in enumerate(varied_params):
                     if param.name in self.covariance:
-                        in_cov_indices.extend(range(cumsize[i], cumsize[i + 1]))
+                        in_cov_indices.extend(range(cumsize[param_idx], cumsize[param_idx + 1]))
                         params_in_cov.append(param)
                 if params_in_cov:
                     sub = self.covariance.select(params_in_cov).value
-                    ix = np.ix_(in_cov_indices, in_cov_indices)
-                    C_full[ix] = sub
-                for i, param in enumerate(varied_params):
+                    cov_block = np.ix_(in_cov_indices, in_cov_indices)
+                    C_full[cov_block] = sub
+                for param_idx, param in enumerate(varied_params):
                     if param.name not in self.covariance:
                         std = param.ref.std()
                         if std is None or not np.isfinite(std) or std <= 0.:
                             raise ValueError(
                                 f'Parameter {param.name!r}: cannot determine scale from '
                                 f'ref.std()={std!r}.')
-                        for k in range(cumsize[i], cumsize[i + 1]):
-                            C_full[k, k] = float(std) ** 2
+                        for flat_idx in range(cumsize[param_idx], cumsize[param_idx + 1]):
+                            C_full[flat_idx, flat_idx] = float(std) ** 2
             elif self.covariance is not None:
                 C_full = np.asarray(self.covariance)
             if C_full is None:
@@ -358,11 +358,6 @@ class AffineConditioner:
             return jnp.asarray(z) @ self._L.T + self._loc
         return jnp.asarray(z) * self._scale + self._loc
 
-    def _affine_inverse(self, y):
-        if self._L is not None:
-            return (jnp.asarray(y) - self._loc) @ self._L_inv.T
-        return (jnp.asarray(y) - self._loc) / self._scale
-
     # ── public maps ──────────────────────────────────────────────────────────
 
     def forward(self, x):
@@ -371,7 +366,7 @@ class AffineConditioner:
         JAX-traceable for array input.  Broadcasts over leading axes.
         """
         if isinstance(x, dict):
-            return _flat_to_dict(self.forward(_dict_to_flat(x, self._varied_params)), self._varied_params)
+            return _flat_to_dict(self.forward(jnp.concatenate([jnp.atleast_1d(jnp.ravel(jnp.asarray(x[param.name]))) for param in self._varied_params])), self._varied_params)
         y = self._affine_forward(x)
         return self._transforms_forward(y) if self._transforms else y
 
@@ -381,9 +376,11 @@ class AffineConditioner:
         JAX-traceable for array input.  Broadcasts over leading axes.
         """
         if isinstance(x, dict):
-            return _flat_to_dict(self.inverse(_dict_to_flat(x, self._varied_params)), self._varied_params)
+            return _flat_to_dict(self.inverse(jnp.concatenate([jnp.atleast_1d(jnp.ravel(jnp.asarray(x[param.name]))) for param in self._varied_params])), self._varied_params)
         y = self._transforms_inverse(x) if self._transforms else jnp.asarray(x)
-        return self._affine_inverse(y)
+        if self._L is not None:
+            return (y - self._loc) @ self._L_inv.T
+        return (y - self._loc) / self._scale
 
     def log_abs_det_jacobian(self, z):
         """``log|det dx/dz|`` of the transforms stage, at conditioned points *z* (...,).
@@ -441,24 +438,24 @@ class AffineConditioner:
 
     def prior_bounds(self):
         """Return ``(ndim, 2)`` lower/upper prior bounds in conditioned space."""
-        lo_orig = np.full(self._flat_size, -np.inf)
-        hi_orig = np.full(self._flat_size, np.inf)
-        cumsize = _cumsize_params(self._varied_params)
-        for i, param in enumerate(self._varied_params):
+        lower_orig = np.full(self._flat_size, -np.inf)
+        upper_orig = np.full(self._flat_size, np.inf)
+        cumsize = np.cumsum([0] + [param.size for param in self._varied_params])
+        for param_idx, param in enumerate(self._varied_params):
             if param.prior is not None:
-                lo_orig[cumsize[i]:cumsize[i + 1]], hi_orig[cumsize[i]:cumsize[i + 1]] = param.prior.limits
+                lower_orig[cumsize[param_idx]:cumsize[param_idx + 1]], upper_orig[cumsize[param_idx]:cumsize[param_idx + 1]] = param.prior.limits
         for transform in self._transforms:
-            lo_orig[transform.indices], hi_orig[transform.indices] = transform.bounds(lo_orig[transform.indices], hi_orig[transform.indices])
+            lower_orig[transform.indices], upper_orig[transform.indices] = transform.bounds(lower_orig[transform.indices], upper_orig[transform.indices])
         if self._L_inv is None:
-            return np.column_stack([(lo_orig - self._loc) / self._scale,
-                                    (hi_orig - self._loc) / self._scale])
-        delta_lo = lo_orig - self._loc
-        delta_hi = hi_orig - self._loc
+            return np.column_stack([(lower_orig - self._loc) / self._scale,
+                                    (upper_orig - self._loc) / self._scale])
+        delta_lower = lower_orig - self._loc
+        delta_upper = upper_orig - self._loc
         B_pos = np.maximum(self._L_inv, 0.)
         B_neg = np.minimum(self._L_inv, 0.)
-        lo = (np.where(B_pos == 0., 0., B_pos * delta_lo) + np.where(B_neg == 0., 0., B_neg * delta_hi)).sum(axis=-1)
-        hi = (np.where(B_pos == 0., 0., B_pos * delta_hi) + np.where(B_neg == 0., 0., B_neg * delta_lo)).sum(axis=-1)
-        return np.column_stack([lo, hi])
+        lower = (np.where(B_pos == 0., 0., B_pos * delta_lower) + np.where(B_neg == 0., 0., B_neg * delta_upper)).sum(axis=-1)
+        upper = (np.where(B_pos == 0., 0., B_pos * delta_upper) + np.where(B_neg == 0., 0., B_neg * delta_lower)).sum(axis=-1)
+        return np.column_stack([lower, upper])
 
 
 #: The conditioner is no longer affine-only; this is its general name.

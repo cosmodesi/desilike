@@ -72,7 +72,7 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
         self.interpolation = interpolation
         if data_dir is None:
             from desilike.install import Installer
-            data_dir = Installer().data_dir(self.installer_section, ro=True)
+            data_dir = Installer().data_dir(self, ro=True, files=[self._table_file_name])
         table = np.loadtxt(os.path.join(data_dir, self._table_file_name))
         nell = self._lmax - self._lmin + 1
         if table.shape != (self._nsteps, nell):
@@ -85,10 +85,10 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
             cosmo = CosmoprimoCosmology(engine='camb')
         self.cosmo = cosmo
 
-        vc = self.propose_params() if calib else VariableCollection([])
+        variable_collection = self.propose_params() if calib else VariableCollection([])
         if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
 
     @classmethod
     def propose_params(cls):
@@ -99,7 +99,6 @@ class _BasePlanckLowlEENativeLikelihood(Likelihood):
         ])
 
     def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self._lmax}]})
         if self.interpolation == 'cubic':
             # second derivatives of the natural cubic spline through each multipole's column, with respect to the grid index
             from scipy.interpolate import CubicSpline

@@ -13,6 +13,10 @@ class InstallError(Exception):
     """Error raised at installation."""
 
 
+class DataNotFoundError(FileNotFoundError):
+    """Data a calculator reads is missing from the directory the installer gives it; the message says how to install it."""
+
+
 def download(url, target, size=None, max_retries=3, retry_wait=10):
     """
     Download file from input ``url``.
@@ -46,32 +50,32 @@ def download(url, target, size=None, max_retries=3, retry_wait=10):
         size = requests.head(url, headers={'Accept-Encoding': None}).headers.get('content-length')
 
     for attempt in range(1, max_retries + 1):
-        r = requests.get(url, allow_redirects=True, stream=True)
-        if r.status_code < 500 or attempt == max_retries:
+        response = requests.get(url, allow_redirects=True, stream=True)
+        if response.status_code < 500 or attempt == max_retries:
             break
-        logger.warning(f'Attempt {attempt:d}/{max_retries:d}: got HTTP {r.status_code:d} downloading {url}; retrying in {retry_wait:d}s.')
+        logger.warning(f'Attempt {attempt:d}/{max_retries:d}: got HTTP {response.status_code:d} downloading {url}; retrying in {retry_wait:d}s.')
         time.sleep(retry_wait)
 
     try:
-        r.raise_for_status()
+        response.raise_for_status()
     except requests.exceptions.HTTPError as exc:
-        raise InstallError(f'Could not download {url} (HTTP {r.status_code:d}): {r.text[:200]}') from exc
+        raise InstallError(f'Could not download {url} (HTTP {response.status_code:d}): {response.text[:200]}') from exc
 
     with open(target, 'wb') as file:
         if size is None or int(size) < 0:  # no content length header
-            file.write(r.content)
+            file.write(response.content)
         else:
             import shutil
             width = shutil.get_terminal_size((80, 20))[0] - 9  # pass fallback
-            dl, size, current = 0, int(size), 0
-            for data in r.iter_content(chunk_size=2048):
-                dl += len(data)
+            downloaded, size, current = 0, int(size), 0
+            for data in response.iter_content(chunk_size=2048):
+                downloaded += len(data)
                 file.write(data)
                 if size:
-                    frac = min(dl / size, 1.)
-                    done = int(width * frac)
+                    fraction = min(downloaded / size, 1.)
+                    done = int(width * fraction)
                     if done > current:  # it seems, when content-length is not set iter_content does not care about chunk_size
-                        print('\r[{}{}] [{:3.0%}]'.format('#' * done, ' ' * (width - done), frac), end='', flush=True)
+                        print(f"\r[{'#' * done}{' ' * (width - done)}] [{fraction:3.0%}]", end='', flush=True)
                         current = done
             print()
 
@@ -93,17 +97,18 @@ def extract(in_fn, out_fn, remove=True):
     is_tar = in_fn.suffixes[-2:-1] == ['.tar']
     if in_fn.suffix == '.gz' and not is_tar:
         import gzip
-        with open(out_fn, 'wb') as out, gzip.open(in_fn, 'r') as gz:
-            out.write(gz.read())
+        with open(out_fn, 'wb') as out_file, gzip.open(in_fn, 'r') as gz_file:
+            out_file.write(gz_file.read())
     elif in_fn.suffix == '.zip' and not is_tar:
         from zipfile import ZipFile
-        with ZipFile(in_fn, 'r') as zip:
-            zip.extractall(out_fn)
+        with ZipFile(in_fn, 'r') as zip_file:
+            zip_file.extractall(out_fn)
     else:
         import tarfile
-        ext = in_fn.suffix[1:]
-        if ext == 'tgz': ext = 'gz'
-        with tarfile.open(in_fn, 'r:' + ext) as tar:
+        compression = in_fn.suffix[1:]
+        if compression == 'tgz':
+            compression = 'gz'
+        with tarfile.open(in_fn, f'r:{compression}') as tar:
             tar.extractall(out_fn)
     if remove and out_fn != in_fn:
         in_fn.unlink()
@@ -154,10 +159,12 @@ def pip(pkgindex, pkgname=None, install_dir=None, no_deps=False, force_reinstall
             if 'https://' in pkgindex:
                 for part in pkgindex.split('#')[0].split('/')[::-1]:
                     pkgname = part
-                    if pkgname: break
+                    if pkgname:
+                        break
             else:
                 pkgname = pkgindex
-        if exists_package(pkgname): return
+        if exists_package(pkgname):
+            return
     command = [sys.executable, '-m', 'pip', 'install', pkgindex, '--disable-pip-version-check']
     if install_dir is not None:
         command = [f'PYTHONUSERBASE={install_dir}'] + command + ['--user']
@@ -177,22 +184,9 @@ def pip(pkgindex, pkgname=None, install_dir=None, no_deps=False, force_reinstall
         # Pass STDERR messages to the user, but do not
         # raise an error unless the return code was non-zero.
         if proc.returncode == 0:
-            message = ('pip emitted messages on STDERR; these can probably be ignored:\n' + err)
-            logger.warning(message)
+            logger.warning(f'pip emitted messages on STDERR; these can probably be ignored:\n{err}')
         else:
-            raise InstallError('potentially serious error detected during pip installation:\n' + err)
-
-
-def _insert_first(li, el):
-    # Remove element el from list li if exists,
-    # then add it at the start of li
-    while True:
-        try:
-            li.remove(el)
-        except ValueError:
-            break
-    li.insert(0, el)
-    return li
+            raise InstallError(f'potentially serious error detected during pip installation:\n{err}')
 
 
 def source(fn):
@@ -211,7 +205,11 @@ def source(fn):
             key, value = line.split('=')
             if key == 'PYTHONPATH':
                 new_paths = [path for path in value.split(':') if path and path not in sys.path]
-                for path in new_paths[::-1]: _insert_first(sys.path, path)
+                for path in new_paths[::-1]:
+                    # An entry the profile lists twice ends up once, at the front.
+                    while path in sys.path:
+                        sys.path.remove(path)
+                    sys.path.insert(0, path)
             else:
                 os.environ[key] = value
         except ValueError:
@@ -274,7 +272,8 @@ class Installer:
         if Path(self.config_fn).is_file():
             config_source = self.config_fn
             try:
-                with open(self.config_fn, 'a'): pass
+                with open(self.config_fn, 'a'):
+                    pass
             except PermissionError:  # from now on, write to home
                 self.config_dir = default_config_dir
         config = self._load_config(config_source)
@@ -357,9 +356,9 @@ class Installer:
             func(self)
             self.setenv()
 
-        from .base import Calculator, _iter_nodes
+        from .base import Calculator, walk
         if isinstance(obj, Calculator):
-            for calculator in _iter_nodes(obj):
+            for calculator in walk(obj):
                 install(type(calculator))
         else:
             install(obj if isinstance(obj, type) else type(obj))
@@ -387,15 +386,16 @@ class Installer:
         pip(pkgindex, install_dir=self.install_dir, **kwargs)
         self.write({name: getattr(self, name) for name in ['pylib_dir', 'bin_dir']})
 
-    def data_dir(self, section=None, ro=False):
+    def data_dir(self, section=None, ro=False, files=None):
         """
         Return path to data directory, where one will typically save / install
         specific calculator data or code.
 
         Parameters
         ----------
-        section : str, default=None
-            Section; typically this will be calculator's name.
+        section : str, Calculator, type, default=None
+            Section; typically this will be calculator's name. A calculator (or its class) stands for its ``installer_section``,
+            and is named in the error raised when *files* are missing.
         ro : bool, default=False
             Read the data through the read-only alias declared by the ``'ro'`` configuration
             entry, if there is one. Pass this wherever data is *opened*, and leave it off
@@ -409,20 +409,27 @@ class Installer:
             is the whole startup cost. Only some prefixes have a mirror -- ``/global/common``
             and ``/global/homes`` do not -- which is why this is a declared rule and not a
             blanket rewrite.
+        files : list of str, default=None
+            Files (or directories) that must exist in the data directory, relative to it, i.e. those about to be read. If one is missing,
+            :class:`DataNotFoundError` is raised, saying how to install the data.
 
         Returns
         -------
         data_dir : str
             Path to data directory.
         """
+        calculator = None
+        if section is not None and not isinstance(section, str):
+            calculator = section if isinstance(section, type) else type(section)
+            section = calculator.installer_section
         base_dir = Path(self.install_dir) / 'data'
         if section is None:
-            toret = str(base_dir)
+            directory = str(base_dir)
         else:
             try:
-                toret = self[section]['data_dir']
+                directory = self[section]['data_dir']
             except KeyError:
-                toret = str(base_dir / section)
+                directory = str(base_dir / section)
         if ro:
             rules = self.get('ro', None) or []
             # one (from, to) pair, or a list of them: `/global/cfs` has a read-only mirror and
@@ -430,16 +437,22 @@ class Installer:
             if rules and isinstance(rules[0], str):
                 rules = [rules]
             for source, target in rules:
-                if toret.startswith(source):
-                    aliased = target + toret[len(source):]
+                if directory.startswith(source):
+                    aliased = target + directory[len(source):]
                     # only when it is actually there: a rule that is wrong, or right only on one
                     # machine, then costs nothing instead of turning into a missing-file error
                     # somewhere far from the configuration that caused it -- which is what makes
                     # it safe to leave a site's `'ro'` set in a shared configuration
                     if os.path.exists(aliased):
-                        toret = aliased
+                        directory = aliased
                     break
-        return toret
+        missing = [file for file in (files or []) if not os.path.exists(os.path.join(directory, file))]
+        if missing:
+            name = calculator.__name__ if calculator is not None else section
+            raise DataNotFoundError(f'{name} data not found in {directory} (missing {missing}). Install it with:\n'
+                                    f'    from desilike.install import Installer\n    Installer()({name})\n'
+                                    'or pass the location of the data to its constructor.')
+        return directory
 
     def write(self, config, update=True):
         """
@@ -454,20 +467,21 @@ class Installer:
             on top of previous ones.
             If ``False``, such entries are overriden.
         """
-        def _make_list(li):
-            if not isinstance(li, (list, tuple, set, frozenset)): li = [li]
-            return list(li)
+        def make_list(value):
+            # a list of the entries of value, or of value alone
+            return list(value) if isinstance(value, (list, tuple, set, frozenset)) else [value]
 
         config = dict(config)
         dirs = ['pylib_dir', 'bin_dir', 'dylib_dir']
         for key in dirs + ['source']:
-            if key in config: config[key] = _make_list(config[key])
+            if key in config:
+                config[key] = make_list(config[key])
         if update and Path(self.config_fn).is_file():
             base_config = self._load_config(self.config_fn)
             config = {**base_config, **config}
             for key in dirs + ['source']:
-                paths = _make_list(config.get(key, []))
-                config[key] = paths + [path for path in _make_list(base_config.get(key, [])) if path not in paths]
+                paths = make_list(config.get(key, []))
+                config[key] = paths + [path for path in make_list(base_config.get(key, [])) if path not in paths]
         Path(self.config_fn).parent.mkdir(parents=True, exist_ok=True)
         with open(self.config_fn, 'w') as file:
             yaml.safe_dump(config, file, default_flow_style=False, sort_keys=False)
@@ -475,8 +489,9 @@ class Installer:
         with open(self.profile_fn, 'w') as file:
             file.write('#!/bin/bash\n')
             for key, keybash in zip(dirs, ['PYTHONPATH', 'PATH', 'LD_LIBRARY_PATH']):
-                if key in config: file.write('export {}={}\n'.format(keybash, ':'.join(config[key] + [f'${keybash}'])))
-            file.writelines(f'source {src}\n' for src in config.get('source', []))
+                if key in config:
+                    file.write(f"export {keybash}={':'.join(config[key] + [f'${keybash}'])}\n")
+            file.writelines(f'source {source_fn}\n' for source_fn in config.get('source', []))
 
     def setenv(self):
         """Set environment (i.e. set paths). Called in desilike's __init__.py."""

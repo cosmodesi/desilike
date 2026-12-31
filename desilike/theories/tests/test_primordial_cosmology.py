@@ -56,8 +56,8 @@ class TestCosmoprimoCosmology:
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
         k = np.linspace(0.01, 0.2, 10)
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI',
-                                    requirements={'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': k}]})
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        cosmo.add_requirements({'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': k}]})
         build(cosmo)()
         result = cosmo.get('fourier.pk', of='delta_cb', z=1., k=k)
         assert result is not None
@@ -69,7 +69,8 @@ class TestCosmoprimoCosmology:
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
         k = np.linspace(0.01, 0.2, 10)
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        cosmo.add_requirements({
             'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': k}],
             'fourier.sigma8_z': [{'of': 'delta_cb', 'z': 1.}],
             'background.efunc': [{'z': 1.}],
@@ -92,6 +93,196 @@ class TestCosmoprimoCosmology:
         np.testing.assert_allclose(cosmo.get_thermodynamics().rs_drag,
                                     cosmo.get('thermodynamics.rs_drag'))
 
+    @pytest.mark.parametrize('engine', ['eisenstein_hu', 'camb'])
+    def test_a_build_registers_what_is_read(self, engine):
+        """A consumer reading the cosmology at a fixed redshift without add_requirements gets what one registering it gets: the build
+        registers the read (at an unregistered key, or off the registered grid), with a JAX-native engine and an external one."""
+        from desilike.base import build, get_params, Calculator
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        class DistanceRatio(Calculator):
+
+            def __init__(self, cosmo, z=0.51, registered_z=None):
+                self.cosmo = cosmo
+
+            def __post_init__(self, cosmo, z=0.51, registered_z=None):
+                self._z = z
+                if registered_z is not None:
+                    self.cosmo.add_requirements({'background.comoving_transverse_distance': [{'z': registered_z}], 'thermodynamics.rs_drag': None})
+
+            def __call__(self):
+                self.ratio = self.cosmo.get('background.comoving_transverse_distance', z=self._z) / self.cosmo.get_thermodynamics().rs_drag
+                return self.ratio
+
+            def tree_flatten(self):
+                return [self.ratio], None
+
+            @classmethod
+            def tree_unflatten(cls, aux, children):
+                obj = object.__new__(cls)
+                obj.ratio = children[0]
+                return obj
+
+        ratios = {}
+        for registered_z in [0.51, None, 0.5]:
+            cosmo = CosmoprimoCosmology(engine=engine, fiducial='DESI')
+            pipe = build(DistanceRatio(cosmo, registered_z=registered_z))
+            point = {param.name: float(param.value) for param in get_params(cosmo) if param.varied}
+            shifted = {**point, 'h': point['h'] * 1.02}
+            ratios[registered_z] = (pipe(point), jax.jit(pipe)(shifted))
+            assert ('background.comoving_transverse_distance', ()) in cosmo._requirements
+            assert 0.51 in cosmo._requirements[('background.comoving_transverse_distance', ())]['z']
+        for registered_z in [None, 0.5]:
+            np.testing.assert_allclose(ratios[registered_z], ratios[0.51], rtol=1e-12)
+        assert not np.allclose(ratios[0.51][0], ratios[0.51][1])
+
+    def test_a_build_registers_the_redshifts_snap_batches(self):
+        """Calculators of one class at three redshifts, which the build snaps (one ``jax.vmap``, the redshift batched): none registers its
+        redshift, the build registers all three in one pass, and the snapped jitted graph gives what they give one by one."""
+        import jax.numpy as jnp
+        from desilike.base import build, get_params, Calculator
+        from desilike.context import override
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        class Distance(Calculator):
+
+            def snap_flatten(self):
+                return (self._z,), ()
+
+            def snap_unflatten(self, children):
+                self._z, = children
+
+            def __init__(self, cosmo, z=0.5):
+                self.cosmo = cosmo
+
+            def __post_init__(self, cosmo, z=0.5):
+                self._z = float(z)
+
+            def __call__(self):
+                self.distance = self.cosmo.get('background.comoving_transverse_distance', z=self._z)
+
+            def tree_flatten(self):
+                return [self.distance], None
+
+            @classmethod
+            def tree_unflatten(cls, aux, children):
+                obj = object.__new__(cls)
+                obj.distance = children[0]
+                return obj
+
+        class Distances(Calculator):
+
+            def __init__(self, distances):
+                self.distances = distances
+
+            def __call__(self):
+                self.value = jnp.stack([distance.distance for distance in self.distances])
+                return self.value
+
+            def tree_flatten(self):
+                return [self.value], None
+
+            @classmethod
+            def tree_unflatten(cls, aux, children):
+                obj = object.__new__(cls)
+                obj.value = children[0]
+                return obj
+
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        redshifts = [0.51, 0.71, 0.93]
+        pipe = build(Distances([Distance(cosmo, z=z) for z in redshifts]))
+        assert pipe._records   # the abstract pass ran (an eager build, its fallback, records nothing)
+        assert [len(plan['members']) for plan in pipe._snap_plans] == [3]
+        np.testing.assert_array_equal(cosmo._requirements[('background.comoving_transverse_distance', ())]['z'], redshifts)
+        point = {param.name: float(param.value) for param in get_params(cosmo) if param.varied}
+        point['h'] *= 1.02
+        snapped = jax.jit(pipe)(point)
+        with override(pipe, snap=False):
+            unsnapped = jax.jit(pipe)(point)
+        np.testing.assert_allclose(snapped, unsnapped, rtol=1e-12)
+        np.testing.assert_allclose(pipe(point), snapped, rtol=1e-12)
+        np.testing.assert_allclose(snapped, cosmo._cosmo.comoving_transverse_distance(redshifts), rtol=1e-12)
+
+    def test_a_read_outside_any_trace_is_computed_on_demand(self):
+        """After a call, a read of what nothing registered registers it and computes the cosmology again at the parameters of that call;
+        a cosmology takes no ``requirements=``."""
+        from desilike.base import build, get_params
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        with pytest.raises(TypeError, match='requirements='):
+            CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={'background.efunc': [{'z': 1.}]})
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        with pytest.raises(KeyError, match='build it first'):
+            cosmo.get('background.efunc', z=0.3)
+        pipe = build(cosmo)
+        point = {param.name: float(param.value) for param in get_params(cosmo) if param.varied}
+        point['h'] *= 1.02
+        pipe(point)
+        efunc = cosmo.get('background.efunc', z=[0.3, 1.2])
+        np.testing.assert_allclose(efunc, cosmo._cosmo.efunc([0.3, 1.2]), rtol=1e-12)
+        assert ('background.efunc', ()) in cosmo._requirements
+        np.testing.assert_allclose(cosmo.get('background.efunc', z=1.2), efunc[1], rtol=1e-12)
+
+    def test_a_value_given_to_the_build_registers_what_it_reads(self):
+        """A value given to the build (``build(cosmo, derived=...)``) reading the cosmology: what it asks for is registered by the build's
+        trace, as a calculator's reads are, and under jit it is the cosmology's at the point evaluated."""
+        from desilike.base import build, get_params
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        graph = build(cosmo, derived={'efunc_07': lambda: cosmo.get('background.efunc', z=0.7)})
+        assert ('background.efunc', ()) in cosmo._requirements
+        point = {param.name: float(param.value) for param in get_params(cosmo) if param.varied}
+        jitted = jax.jit(lambda point: graph(point, return_derived=True)[1])
+        for factor in [1.02, 0.98]:
+            shifted = {**point, 'h': point['h'] * factor}
+            derived = jitted(shifted)
+            graph(shifted)
+            np.testing.assert_allclose(derived['efunc_07'], cosmo._cosmo.efunc(0.7), rtol=1e-12)
+        assert not np.allclose(jitted({**point, 'h': point['h'] * 1.02})['efunc_07'], jitted(point)['efunc_07'])
+
+    def test_a_cosmology_no_graph_computes_is_read_as_a_constant(self):
+        """A calculator reading a cosmology it holds privately (the fiducial of a fixed template), which no graph computes: what it reads
+        is registered by the build and computed at that cosmology's parameters, a constant of the traced graph."""
+        from desilike.base import build, get_params, Calculator
+        from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+        class DistanceRatio(Calculator):
+
+            def __init__(self, cosmo, z=0.51):
+                self.cosmo = cosmo
+                self._fiducial = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+                build(self._fiducial)()
+
+            def __post_init__(self, cosmo, z=0.51):
+                self._z = z
+
+            def __call__(self):
+                self.ratio = (self.cosmo.get('background.comoving_transverse_distance', z=self._z)
+                              / self._fiducial.get('background.comoving_transverse_distance', z=self._z))
+                return self.ratio
+
+            def tree_flatten(self):
+                return [self.ratio], None
+
+            @classmethod
+            def tree_unflatten(cls, aux, children):
+                obj = object.__new__(cls)
+                obj.ratio = children[0]
+                return obj
+
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        calculator = DistanceRatio(cosmo)
+        pipe = build(calculator)
+        point = {param.name: float(param.value) for param in get_params(cosmo) if param.varied}
+        np.testing.assert_allclose(jax.jit(pipe)(point), 1., rtol=1e-12)
+        shifted = {**point, 'h': point['h'] * 1.02}
+        ratio = jax.jit(pipe)(shifted)
+        np.testing.assert_allclose(pipe(shifted), ratio, rtol=1e-12)
+        expected = cosmo._cosmo.comoving_transverse_distance(0.51) / calculator._fiducial._cosmo.comoving_transverse_distance(0.51)
+        np.testing.assert_allclose(ratio, expected, rtol=1e-12)
+        assert not np.allclose(ratio, 1.)
+
     def test_a_eq(self):
         """'background.a_eq' on a JAX-native engine: the closed form omega_r / (omega_b + omega_cdm), its derivative, and the root of
         rho_b + rho_cdm = rho_r where cold dark matter does not scale as a^-3."""
@@ -99,7 +290,7 @@ class TestCosmoprimoCosmology:
         from desilike.base import build
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology, _compute_a_eq
 
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={'background.a_eq': None})
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
         pipe = build(cosmo, output=lambda: cosmo.get_background().a_eq)
 
         def a_eq(omega_cdm):
@@ -138,13 +329,24 @@ class TestCosmoprimoCosmology:
         which points came before it -- true of `hinton2017`, whose preparation reads the input
         spectrum, only because the spectrum it is built on is the fiducial's rather than the
         first point's.
+
+        `wallish2018` and `hinton2017` run numpy at every point: the build of a traced cosmology using them raises
+        and says what to take instead, one evaluated outside JAX (CLASS here) holds them as the others.
         """
         from desilike.base import build
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
         k = np.geomspace(1e-3, 0.5, 60)
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={
-            'fourier.pk_now': [{'of': 'delta_cb', 'engine': engine, 'z': [0.5, 1.1], 'k': k}]})
+        requirements = {'fourier.pk_now': [{'of': 'delta_cb', 'engine': engine, 'z': [0.5, 1.1], 'k': k}]}
+        traceable = engine == 'peakaverage'
+        if not traceable:
+            cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+            cosmo.add_requirements(requirements)
+            with pytest.raises(Exception) as excinfo:
+                build(cosmo)
+            assert any(f"filter engine '{engine}' runs numpy at every point" in note for note in excinfo.value.__notes__)
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu' if traceable else 'class', fiducial='DESI')
+        cosmo.add_requirements(requirements)
         build(cosmo)
         spec_key = next(key for key in cosmo._requirements if key[0] == 'fourier.pk_now')
 
@@ -173,7 +375,7 @@ class TestCosmoprimoCosmology:
         cosmoprimo's usual 'raise outside jax tracing, NaN inside' fallback (exception_or_nan)
         can never see a real Tracer there and always raises, even under jax.jit. __call__
         mirrors that same eager-raise / traced-NaN contract explicitly (via
-        node_state['is_tracing'], threaded in by base.py's _run_graph/_run_or_cache): an
+        node_state['is_tracing'], threaded in by graph.py's _run_graph and run_or_cache): an
         unphysical point (e.g. omega_cdm < 0) still raises in plain eager use (matching the
         JAX-native engine's behavior, see test below -- though here the underlying
         CosmologyInputError comes back wrapped by pure_callback, e.g. as
@@ -183,7 +385,7 @@ class TestCosmoprimoCosmology:
         crashing.
 
         Reads results via return_derived=True rather than cosmo.get(...) after the call:
-        base.py's _run_graph resets a traced node's __dict__ back to its pre-call snapshot
+        graph.py's _run_graph resets a traced node's __dict__ back to its pre-call snapshot
         once the trace finishes (to avoid leaking JAX Tracers into later eager calls), and
         jax.pure_callback only actually *invokes* its Python callback at program execution
         time -- which happens after that reset. So a post-call attribute read would observe
@@ -232,10 +434,12 @@ class TestCosmoprimoCosmology:
 
         k = np.linspace(0.01, 0.5, 5)
         requirements = {'fourier.pk': [{'of': 'delta_m', 'z': 0.5, 'k': k, 'non_linear': True}]}
-        cosmo0 = CosmoprimoCosmology(engine='class', fiducial='DESI', requirements=requirements)
+        cosmo0 = CosmoprimoCosmology(engine='class', fiducial='DESI')
+        cosmo0.add_requirements(requirements)
         vc = get_params(cosmo0)
         vc.set(Parameter('Omega_m', value=0.0, derived=True))
-        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', params=vc, requirements=requirements)
+        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', params=vc)
+        cosmo.add_requirements(requirements)
         pipe = build(cosmo)
         defaults = {p.name: float(p._value) for p in get_params(cosmo)}
         _, deriveds = pipe(defaults, return_derived=True)
@@ -257,8 +461,8 @@ class TestCosmoprimoCosmology:
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
         k = np.linspace(0.01, 0.2, 5)
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI',
-                                    requirements={'fourier.pk': [{'of': 'delta_cb', 'z': 0.5, 'k': k}]})
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        cosmo.add_requirements({'fourier.pk': [{'of': 'delta_cb', 'z': 0.5, 'k': k}]})
         pipe = build(cosmo)
         defaults = {p.name: float(p._value) for p in get_params(cosmo)}
         bad = {**defaults, 'omega_cdm': -0.05}
@@ -301,7 +505,8 @@ class TestACECosmology:
             params.set(Parameter(name, value=1.0, ref={'dist': 'norm', 'loc': 1.0, 'scale': 0.1},
                                   fixed=True, prior={'dist': 'uniform', 'limits': [-3., 3.]}))
         k = np.linspace(0.001, 0.1, 20)
-        cosmo.update(params=params, requirements={
+        cosmo.update(params=params)
+        cosmo.add_requirements({
             'background.comoving_transverse_distance': [{'z': 0.1}],
             'fourier.pk': [{'of': 'delta_cb', 'z': 0.1, 'k': k}],
             'fourier.pk_now': [{'of': 'delta_cb', 'z': 0.1, 'k': k}],
@@ -321,7 +526,8 @@ class TestACECosmology:
             params.set(Parameter(name, value=1.0, ref={'dist': 'norm', 'loc': 1.0, 'scale': 0.1},
                                   fixed=True, prior={'dist': 'uniform', 'limits': [-3., 3.]}))
         k = np.linspace(0.001, 0.1, 20)
-        cosmo.update(params=params, requirements={
+        cosmo.update(params=params)
+        cosmo.add_requirements({
             'fourier.pk': [{'of': 'delta_cb', 'z': 0.1, 'k': k}],
             'background.comoving_transverse_distance': [{'z': 0.1}]})
         build(cosmo)()
@@ -342,7 +548,8 @@ class TestACECosmology:
         z_test = 1.
         k = np.geomspace(1e-3, 1., 30)
         # engine='ace' includes the derived sigma8_m and rs_drag parameters by default.
-        cosmo = ACECosmology(engine='ace', fiducial='DESI', requirements={
+        cosmo = ACECosmology(engine='ace', fiducial='DESI')
+        cosmo.add_requirements({
             'fourier.pk': [{'of': 'delta_cb', 'z': z_test, 'k': k}, {'of': 'theta_cb', 'z': z_test, 'k': k}],
             'fourier.sigma8_z': [{'of': 'delta_cb', 'z': z_test}, {'of': 'theta_cb', 'z': z_test}],
             'background.efunc': [{'z': z_test}],
@@ -366,7 +573,7 @@ class TestACECosmology:
         # network's own sigma8 output is total-matter, 0.4% away at this fiducial); fsigma8 =
         # f_z * sigma8_z.  These tolerances are the ones that catch a growth-normalisation
         # mistake: the emulated pk carries D^2 with whatever normalisation D was given, and the
-        # conventions on offer differ by 3.3% (see _ace_background).  Measured: 1.3e-4 / 1.2e-4.
+        # conventions on offer differ by 3.3% (see the background branch of ACECosmology.__call__).  Measured: 1.3e-4 / 1.2e-4.
         sigma8 = cosmo.get_fourier().sigma8_z(of='delta_cb', z=z_test)
         fsigma8 = cosmo.get_fourier().sigma8_z(of='theta_cb', z=z_test)
         assert np.isclose(float(sigma8), fo.sigma8_z(z_test, of='delta_cb'), rtol=1e-3)
@@ -422,9 +629,9 @@ class TestACECosmology:
         results = {}
         for label, engine, base_dir in [('packaged', 'ace', None),
                                         ('local', {'harmonic': 'capse_local', 'background': 'ACE_mnuw0wacdm_ln10As_basis'}, tmp_path)]:
-            cosmo = ACECosmology(engine=engine, base_dir=base_dir, fiducial='DESI',
-                                 requirements={'harmonic.lensed_cl': [{'ellmax': ellmax}],
-                                               'harmonic.lens_potential_cl': [{'ellmax': ellmax}]})
+            cosmo = ACECosmology(engine=engine, base_dir=base_dir, fiducial='DESI')
+            cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': ellmax}],
+                                    'harmonic.lens_potential_cl': [{'ellmax': ellmax}]})
             build(cosmo)()
             results[label] = (cosmo.get_harmonic().lensed_cl(ellmax=ellmax), cosmo.get_harmonic().lens_potential_cl(ellmax=ellmax), cosmo)
 
@@ -458,8 +665,8 @@ class TestACECosmology:
 
         ellmax = 2500
         cosmo = ACECosmology(engine={'harmonic': 'capse_mnuw0wacdm_250001', 'background': 'ACE_mnuw0wacdm_ln10As_basis'},
-                             base_dir=base_dir, fiducial='DESI',
-                             requirements={'harmonic.lensed_cl': [{'ellmax': ellmax}]})
+                             base_dir=base_dir, fiducial='DESI')
+        cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': ellmax}]})
         pipe = build(cosmo)
         metadata = cosmo._emulator_metadata[str(emulator_dir)]
         assert metadata['inputs'] == ['logA', 'n_s', 'H0', 'omega_b', 'omega_cdm', 'tau_reio', 'm_ncdm', 'w0_fld', 'wa_fld']
@@ -495,7 +702,8 @@ class TestACECosmology:
         z_test = 1.
         with _warnings.catch_warnings(record=True) as caught:
             _warnings.simplefilter('always')
-            cosmo = ACECosmology(engine='ace', fiducial='DESI', requirements={
+            cosmo = ACECosmology(engine='ace', fiducial='DESI')
+            cosmo.add_requirements({
                 'fourier.pk': [{'of': 'delta_cb', 'z': z_test, 'k': k}],
                 'fourier.pk_now': [{'of': 'delta_cb', 'engine': 'peakaverage', 'z': z_test, 'k': k}],
                 'harmonic.lensed_cl': [{'ellmax': 100}],
@@ -556,7 +764,8 @@ class TestACECosmology:
         engine = {'background': 'ACE_mnuw0wacdm_ln10As_basis', 'fourier': 'mnuw0wacdm_class',
                   'harmonic': 'capse_mnuw0wacdm_20k_hybrid_ee_20260831'}
         try:
-            cosmo = ACECosmology(engine=engine, fiducial='DESI', requirements={'harmonic.lensed_cl': [{'ellmax': 100}]})
+            cosmo = ACECosmology(engine=engine, fiducial='DESI')
+            cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': 100}]})
             pipe = build(cosmo)
         except (FileNotFoundError, ValueError, KeyError) as exc:
             pytest.skip(f'20k Capse set not available: {exc}')
@@ -583,7 +792,8 @@ class TestACECosmology:
         from desilike.theories.primordial_cosmology import ACECosmology, CosmoprimoCosmology
 
         declared = ACECosmology.training_ranges(engine='ace')
-        cosmology = ACECosmology(engine='ace', requirements={'fourier.sigma8_z': [{'of': 'delta_cb', 'z': 0.}]})
+        cosmology = ACECosmology(engine='ace')
+        cosmology.add_requirements({'fourier.sigma8_z': [{'of': 'delta_cb', 'z': 0.}]})
         # Uncompiled: falls back to the declared spec, and reads `base_dir`/`engine` off `_init`.
         assert ACECosmology.training_ranges(engine=cosmology) == declared
 
@@ -670,10 +880,8 @@ class TestACECosmology:
     def test_fiducial_from_calculator(self, jaxace, ace_emulator_dir):
         """_get_fiducial(name, calculator=cosmo) re-runs cosmo's own pipeline at the named
         fiducial's parameter values (cosmoprimo-recognized ones only, e.g. h, omega_cdm, ...),
-        keeps cosmo's own extra/nuisance params (mu1, Sigma1, ...) unchanged, and returns an
-        ACECosmology reflecting the fiducial point (note: not necessarily cosmo itself, since
-        the value travels back through the compiled graph's JAX pytree tree_flatten/unflatten
-        machinery, which reconstructs a fresh-but-value-equal instance)."""
+        keeps cosmo's own extra/nuisance params (mu1, Sigma1, ...) unchanged, and returns cosmo
+        itself, at the fiducial point: what it was not asked is computed there on demand."""
         import cosmoprimo
         from desilike.base import build, get_params
         from desilike.parameter import Parameter
@@ -684,18 +892,23 @@ class TestACECosmology:
         for name in ['mu1', 'mu2', 'mu3', 'mu4', 'Sigma1', 'Sigma2', 'Sigma3', 'Sigma4']:
             params.set(Parameter(name, value=1.0, ref={'dist': 'norm', 'loc': 1.0, 'scale': 0.1},
                                   fixed=True, prior={'dist': 'uniform', 'limits': [-3., 3.]}))
-        cosmo.update(params=params, requirements={'background.comoving_transverse_distance': [{'z': 0.1}]})
+        cosmo.update(params=params)
+        cosmo.add_requirements({'background.comoving_transverse_distance': [{'z': 0.1}]})
         build(cosmo)()
 
         cosmo2 = _get_fiducial('DESI', calculator=cosmo)
-        assert isinstance(cosmo2, ACECosmology)
+        assert cosmo2 is cosmo
 
         desi = cosmoprimo.fiducial.DESI()
         assert np.isclose(cosmo2._param_values['h'], desi['h'])
         assert np.isclose(cosmo2._param_values['mu1'], 1.0)  # extra param kept unchanged
 
         result = cosmo2.get_background().comoving_transverse_distance(z=0.1)
-        np.testing.assert_allclose(result, cosmo.get('background.comoving_transverse_distance', z=0.1))
+        # a read of what nothing registered (z = 0.3), computed on demand at the fiducial point
+        distances = cosmo2.get_background().comoving_transverse_distance(z=[0.1, 0.3])
+        np.testing.assert_allclose(distances[0], result, rtol=1e-12)
+        assert np.isclose(cosmo2._param_values['h'], desi['h'])
+        assert distances[1] > distances[0]
 
 
 if __name__ == '__main__':
@@ -741,7 +954,9 @@ def _fourier_cosmology(engine='eisenstein_hu', free=('w0_fld', 'wa_fld'), harmon
     if harmonic:
         requirements['harmonic.unlensed_cl'] = [{'ellmax': 60}]
     requirements.update(extra or {})
-    return CosmoprimoCosmology(engine=engine, fiducial='DESI', params=params, requirements=requirements)
+    cosmo = CosmoprimoCosmology(engine=engine, fiducial='DESI', params=params)
+    cosmo.add_requirements(requirements)
+    return cosmo
 
 
 def _space(*names):
@@ -1023,9 +1238,9 @@ def test_a_derived_leaf_keeps_its_own_redshift():
     params = CosmoprimoCosmology.propose_params(fiducial='DESI')
     for name in ('sigma8_m', 'sigma8_cb'):
         params.set(Parameter(name, value=0., derived=True))
-    cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', params=params,
-                                requirements={'fourier.pk': [{'of': 'delta_cb', 'z': Z, 'k': K}],
-                                              'fourier.sigma8_z': [{'of': 'delta_cb', 'z': Z}]})
+    cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', params=params)
+    cosmo.add_requirements({'fourier.pk': [{'of': 'delta_cb', 'z': Z, 'k': K}],
+                            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': Z}]})
     build(cosmo)
     emulator = Emulator(cosmo, _space('omega_cdm', 'logA')).train(budget=1)
     point = {'omega_cdm': 0.121, 'logA': 3.05}
@@ -1081,8 +1296,8 @@ class TestEmulatedEngine:
     def _cosmology(self, engine, fiducial='DESI', requirements=None):
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
-        cosmo = CosmoprimoCosmology(engine=engine, fiducial=fiducial,
-                                    requirements=requirements or self.REQUIREMENTS)
+        cosmo = CosmoprimoCosmology(engine=engine, fiducial=fiducial)
+        cosmo.add_requirements(requirements or self.REQUIREMENTS)
         for param in cosmo.params:
             param.update(fixed=param.basename not in ('h', 'omega_cdm'))
         return cosmo
@@ -1200,7 +1415,9 @@ def _lensing_results(cosmo):
 def camb_lensing():
     from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
-    return _lensing_results(CosmoprimoCosmology(engine='camb', fiducial='DESI', requirements=_lensing_requirements()))
+    cosmo = CosmoprimoCosmology(engine='camb', fiducial='DESI')
+    cosmo.add_requirements(_lensing_requirements())
+    return _lensing_results(cosmo)
 
 
 class TestLensingRequirements:
@@ -1209,7 +1426,8 @@ class TestLensingRequirements:
         """non_linear=False names the linear spectrum; non_linear=True is a requirement of its own."""
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        cosmo.add_requirements({
             'fourier.pk': [{'of': 'delta_m', 'z': 1., 'k': K_NL}, {'of': 'delta_m', 'z': 1., 'k': K_NL, 'non_linear': False},
                            {'of': 'delta_m', 'z': 1., 'k': K_NL, 'non_linear': True}]})
         assert sorted(dict(spec_key[1]).get('non_linear', False) for spec_key in cosmo._requirements) == [False, True]
@@ -1219,13 +1437,15 @@ class TestLensingRequirements:
         from desilike.base import build
         from desilike.theories.primordial_cosmology import ACECosmology, CosmoprimoCosmology
 
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI', requirements={
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+        cosmo.add_requirements({
             'fourier.pk': [{'of': 'delta_m', 'z': 1., 'k': K_NL, 'non_linear': True}]})
         with pytest.raises(NotImplementedError, match='HMCode2020'):
             build(cosmo)()
+        cosmo = ACECosmology(engine='ace', fiducial='DESI')
+        cosmo.add_requirements({'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': K_NL, 'non_linear': True}]})
         with pytest.raises(NotImplementedError, match='HMCode2020'):
-            build(ACECosmology(engine='ace', fiducial='DESI', requirements={
-                'fourier.pk': [{'of': 'delta_cb', 'z': 1., 'k': K_NL, 'non_linear': True}]}))
+            build(cosmo)
 
     def test_z_star_is_the_engines(self, camb_lensing, jaxace):
         """The engine's own z_star: CAMB's (optical depth), CLASS's; on ACE (no recombination) the Hu & Sugiyama (1996) fit of the
@@ -1236,10 +1456,12 @@ class TestLensingRequirements:
 
         camb = cosmoprimo.fiducial.DESI(engine='camb')
         assert np.isclose(camb_lensing['z_star'], camb.get_thermodynamics().z_star, rtol=1e-10)
-        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', requirements={'thermodynamics.z_star': None})
+        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI')
+        cosmo.add_requirements({'thermodynamics.z_star': None})
         build(cosmo)()
         assert np.isclose(float(cosmo.get('thermodynamics.z_star')), cosmoprimo.fiducial.DESI(engine='class').get_thermodynamics().z_star, rtol=1e-10)
-        cosmo = ACECosmology(engine='ace', fiducial='DESI', requirements={'thermodynamics.z_star': None})
+        cosmo = ACECosmology(engine='ace', fiducial='DESI')
+        cosmo.add_requirements({'thermodynamics.z_star': None})
         pipe = build(cosmo)
         pipe({})
         fit = cosmoprimo.fiducial.DESI(engine='eisenstein_hu').get_thermodynamics().z_star
@@ -1253,7 +1475,8 @@ class TestLensingRequirements:
         import warnings
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
-        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI', requirements=_lensing_requirements())
+        cosmo = CosmoprimoCosmology(engine='class', fiducial='DESI')
+        cosmo.add_requirements(_lensing_requirements())
         with warnings.catch_warnings():  # on CLASS < 3.3, the lensed C_ell's own HMcode is 2016 (warned): not what is tested here
             warnings.filterwarnings('ignore', message='lensing with engine')
             results = _lensing_results(cosmo)
@@ -1270,7 +1493,8 @@ class TestLensingRequirements:
         from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 
         def lens_potential(engine):
-            cosmo = CosmoprimoCosmology(engine=engine, fiducial='DESI', requirements={'harmonic.lens_potential_cl': [{'ellmax': 800}]})
+            cosmo = CosmoprimoCosmology(engine=engine, fiducial='DESI')
+            cosmo.add_requirements({'harmonic.lens_potential_cl': [{'ellmax': 800}]})
             build(cosmo)()
             return np.asarray(cosmo.get_harmonic().lens_potential_cl(ellmax=800)['pp'])
 
@@ -1286,7 +1510,8 @@ class TestLensingRequirements:
         from desilike.base import build
         from desilike.theories.primordial_cosmology import ACECosmology
 
-        cosmo = ACECosmology(engine='ace', fiducial='DESI', requirements=_lensing_requirements())
+        cosmo = ACECosmology(engine='ace', fiducial='DESI')
+        cosmo.add_requirements(_lensing_requirements())
         pipe = build(cosmo)
         jax.jit(pipe)({})
         results = _lensing_results(cosmo)

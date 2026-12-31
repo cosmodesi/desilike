@@ -50,7 +50,7 @@ class ObservablesGaussianLikelihood(GaussianLikelihood):
                  correct_covariance=None, precision=None):
 
         correct_covariance = {'correction': '', 'nobs': None} if correct_covariance is None else correct_covariance
-        assert isinstance(correct_covariance, dict) , "correct_covariance should be a dict with keys 'correction' and 'nobs' or None"
+        assert isinstance(correct_covariance, dict), "correct_covariance should be a dict with keys 'correction' and 'nobs' or None"
 
         # Nodes (the observable dependencies) and all derived data/covariance live in __init__.
         if not isinstance(observables, (list, tuple)):
@@ -65,7 +65,6 @@ class ObservablesGaussianLikelihood(GaussianLikelihood):
                 covariance = covariance.clone(observable=types.ObservableTree([covariance.observable], observables=[self.observables[0].name]))
             elif precision is None:
                 raise ValueError('Observables must have their own covariance if global covariance or precision matrix not provided')
-        data = [observable.data for observable in self.observables]
         # Build joint lsstypes data tree so covariance matching works.
         data = [observable.data for observable in self.observables]
         self.data = types.ObservableTree(data, observables=[observable.name for observable in self.observables])
@@ -74,18 +73,19 @@ class ObservablesGaussianLikelihood(GaussianLikelihood):
         # by name reaches the logpdf while `self.data` stays the data as loaded.
         self._flatdata = self.data.value()
         # Also under the usual name, so `likelihood.flatdata` reads the data before any call, as
-        # it always has; `__call__` replaces it with what the observables' Variables hold.
+        # it always has; `__call__` replaces it with what the observables' Variables hold, an output (`tree_flatten`).
         self.flatdata = self._flatdata
 
         def check_matrix(matrix, name):
             matrix = np.atleast_2d(matrix).copy()
             if matrix.shape != (matrix.shape[0],) * 2:
                 raise ValueError(f'{name} must be a square matrix, but found shape {matrix.shape}')
-            mshape = '({0}, {0})'.format(matrix.shape[0])
+            matrix_shape = f'({matrix.shape[0]}, {matrix.shape[0]})'
             shape = f'({self._flatdata.size}, {self._flatdata.size})'
-            shape_obs = '({0}, {0})'.format(' + '.join([str(obs.flatdata.size) for obs in self.observables]))
+            sizes = ' + '.join([str(observable.flatdata.size) for observable in self.observables])
+            shape_observables = f'({sizes}, {sizes})'
             if matrix.shape[0] != self._flatdata.size:
-                raise ValueError(f'based on provided observables, {name} expected to be a matrix of shape {shape} = {shape_obs}, but found {mshape}')
+                raise ValueError(f'based on provided observables, {name} expected to be a matrix of shape {shape} = {shape_observables}, but found {matrix_shape}')
             return matrix
 
         self._precision = check_matrix(precision, 'precision') if precision is not None else None
@@ -143,6 +143,34 @@ class ObservablesGaussianLikelihood(GaussianLikelihood):
         return self._flatdata.size
 
     def __call__(self):
-        self.flattheory = jnp.concatenate([obs.flattheory for obs in self.observables])
-        self.flatdata = jnp.concatenate([jnp.ravel(jnp.asarray(obs.flatdata)) for obs in self.observables])
+        self.flattheory = jnp.concatenate([observable.flattheory for observable in self.observables])
+        self.flatdata = jnp.concatenate([jnp.ravel(jnp.asarray(observable.flatdata)) for observable in self.observables])
         return super().__call__()
+
+    def tree_flatten(self):
+        """Return the outputs ``[logpdf, flattheory, precision, flatdata]`` as pytree children, with no static data. ``flatdata`` is the
+        data vector the observables' Variables held.
+
+        Returns
+        -------
+        children : list
+        aux : None
+        """
+        return [self.logpdf, self.flattheory, self.precision, self.flatdata], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        """Return an instance carrying the outputs ``logpdf``, ``flattheory``, ``precision`` and ``flatdata``.
+
+        Parameters
+        ----------
+        aux : None
+        children : list
+
+        Returns
+        -------
+        ObservablesGaussianLikelihood
+        """
+        obj = object.__new__(cls)
+        obj.logpdf, obj.flattheory, obj.precision, obj.flatdata = children
+        return obj

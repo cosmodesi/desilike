@@ -19,7 +19,6 @@ dependencies = [
     "pyyaml",
     "mpi4py",
     "jax",
-    "interpax",
     "cosmoprimo @ git+https://github.com/cosmodesi/cosmoprimo",
     "lsstypes @ git+https://github.com/adematti/lsstypes"]
 
@@ -123,6 +122,9 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # LaTeX is built with %-formatting: f-strings would have to double every brace.
 "desilike/parameter.py" = ["UP031"]
-# Benchmark scripts: the closures built in a loop are all consumed in the same iteration.
+# The closures built in a loop are all consumed in the same iteration.
+"desilike/graph.py" = ["B023"]
+"desilike/profilers/base.py" = ["B023"]
+"desilike/tests/test_base.py" = ["B023"]
 "desilike/samplers/tests/benchmark.py" = ["B023"]
 "desilike/tests/benchmark_galaxy_clustering.py" = ["B023"]

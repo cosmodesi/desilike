@@ -11,7 +11,7 @@ import pytest
 
 from desilike import install
 from desilike.install import (InstallError, download, extract, exists_package, exists_path,
-                              pip, _insert_first, source, Installer)
+                              pip, source, Installer)
 
 
 # ── helpers / fixtures ──────────────────────────────────────────────────────
@@ -25,26 +25,6 @@ def isolated_config(tmp_path, monkeypatch):
     monkeypatch.setenv('DESILIKE_INSTALL_DIR', str(install_dir))
     monkeypatch.delenv('PYTHONUSERBASE', raising=False)
     return config_dir, install_dir
-
-
-# ── module-level helpers ──────────────────────────────────────────────────────
-
-class TestInsertFirst:
-
-    def test_insert_new(self):
-        assert _insert_first(['a', 'b'], 'c') == ['c', 'a', 'b']
-
-    def test_move_existing_to_front(self):
-        assert _insert_first(['a', 'b', 'c'], 'c') == ['c', 'a', 'b']
-
-    def test_removes_all_duplicates(self):
-        assert _insert_first(['c', 'a', 'c', 'b'], 'c') == ['c', 'a', 'b']
-
-    def test_mutates_in_place(self):
-        li = ['a', 'b']
-        out = _insert_first(li, 'a')
-        assert out is li
-        assert li == ['a', 'b']
 
 
 class TestExistsPackage:
@@ -278,6 +258,15 @@ class TestSource:
         source(str(fn))
         assert sys.path == [new_one, new_two] + original
 
+    def test_entry_listed_twice_goes_in_once(self, tmp_path, monkeypatch):
+        """A new entry the profile lists twice ends up once on sys.path, at the front."""
+        existing, new_one = str(tmp_path / 'existing'), str(tmp_path / 'new_one')
+        monkeypatch.setattr(sys, 'path', [existing])
+        fn = tmp_path / 'profile.sh'
+        fn.write_text(f'export PYTHONPATH={new_one}:{new_one}\n')
+        source(str(fn))
+        assert sys.path == [new_one, existing]
+
 
 # ── Installer ─────────────────────────────────────────────────────────────────
 
@@ -422,6 +411,27 @@ class TestInstallerDataDir:
         installer.config['mysection'] = {'data_dir': '/install/path/data'}
         installer.config['ro'] = ['/install', '/readonly']
         assert installer.data_dir('mysection', ro=False) == '/install/path/data'
+
+    def test_files_present_are_checked_and_returned(self, isolated_config):
+        _, install_dir = isolated_config
+        data_dir = install_dir / 'data' / 'mysection'
+        (data_dir / 'sub').mkdir(parents=True)
+        (data_dir / 'mean.txt').write_text('1.')
+        assert Installer().data_dir('mysection', files=['mean.txt', 'sub']) == str(data_dir)
+
+    def test_missing_files_say_how_to_install(self, isolated_config):
+        """A file missing from the installed data directory is a DataNotFoundError (a FileNotFoundError) naming what is missing and the
+        install call; given a calculator, the section is its ``installer_section`` and the call names its class (sections are shared:
+        the DES Y5 likelihoods' is 'DESY5SNLikelihood', which is no class)."""
+        import re
+        from desilike.install import DataNotFoundError
+        from desilike.likelihoods.supernovae import DESY5DovekieSNLikelihood
+
+        with pytest.raises(FileNotFoundError, match=re.escape("missing ['mean.txt']")):
+            Installer().data_dir('mysection', files=['mean.txt'])
+        with pytest.raises(DataNotFoundError, match=re.escape('Installer()(DESY5DovekieSNLikelihood)')) as info:
+            DESY5DovekieSNLikelihood()
+        assert 'DESY5SNLikelihood' in str(info.value)   # the section's directory
 
 
 class TestInstallerWrite:

@@ -125,7 +125,7 @@ class DESIDR2BAOLikelihood(ObservablesGaussianLikelihood):
 
         if data_dir is None:
             from desilike.install import Installer
-            data_dir = Installer().data_dir(self.installer_section)
+            data_dir = Installer().data_dir(self, files=[filename for zbin in zbins for filename in _TRACER_FILES[zbin]])
 
         if cosmo is None:
             from desilike.theories.primordial_cosmology import CosmoprimoCosmology
@@ -136,7 +136,7 @@ class DESIDR2BAOLikelihood(ObservablesGaussianLikelihood):
             # One shared Parameter so every tracer bin's BAOTheory samples the same r_d.
             rs_drag = rs_drag if isinstance(rs_drag, Parameter) else BAOTheory.propose_params(rs_drag=rs_drag)['rs_drag']
 
-        # Build one BAOCompressionObservable per tracer bin (no per-obs covariance;
+        # Build one BAOCompressionObservable per tracer bin (no per-observable covariance;
         # ObservablesGaussianLikelihood distributes the joint covariance to each).
         observables = []
         covariance_blocks = []
@@ -147,12 +147,12 @@ class DESIDR2BAOLikelihood(ObservablesGaussianLikelihood):
             total_params = sum(len(param_names) for _, _, param_names in z_groups)
             cov_block = _read_cov_file(os.path.join(data_dir, cov_fn), total_params)
             for z_eff, meas_values, param_names in z_groups:
-                obs_name = f'{zbin}/{z_eff}' if len(z_groups) > 1 else zbin
-                obs = BAOCompressionObservable(
-                    data=meas_values, parameters=param_names, name=obs_name,
+                observable_name = f'{zbin}/{z_eff}' if len(z_groups) > 1 else zbin
+                observable = BAOCompressionObservable(
+                    data=meas_values, parameters=param_names, name=observable_name,
                     z=z_eff, cosmo=cosmo, rs_drag=rs_drag,
                 )
-                observables.append(obs)
+                observables.append(observable)
             covariance_blocks.append(cov_block)
 
         # Assemble block-diagonal joint covariance (tracers are uncorrelated).
@@ -181,10 +181,10 @@ class DESIDR2BAOLikelihood(ObservablesGaussianLikelihood):
 
         from desilike.install import exists_path, download
 
-        all_filenames = {fname for mean_fn, cov_fn in _TRACER_FILES.values() for fname in (mean_fn, cov_fn)}
+        all_filenames = {filename for mean_fn, cov_fn in _TRACER_FILES.values() for filename in (mean_fn, cov_fn)}
         for filename in sorted(all_filenames):
             target = os.path.join(data_dir, filename)
             if installer.reinstall or not exists_path(target):
-                download(_GITHUB_BASE + filename, target)
+                download(f'{_GITHUB_BASE}{filename}', target)
 
         installer.write({cls.installer_section: {'data_dir': data_dir}})

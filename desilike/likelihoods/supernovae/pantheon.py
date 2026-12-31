@@ -30,11 +30,6 @@ class PantheonSNLikelihood(BaseSNLikelihood):
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(flatdata))
         self.precision = jnp.linalg.inv(jnp.asarray(self.covariance))
 
-    def __post_init__(self, *args, **kwargs):
-        # 'params.h' too: __call__ divides by cosmo['h'], which an emulated / ACE cosmology only serves
-        # if registered, and which is derived (stale outside the trace) when theta_MC_100 is sampled.
-        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zcmb']}], 'params.h': None})
-
     def __call__(self):
         z = self.light_curve_params['zcmb']
         dL = self.cosmo.get_background().luminosity_distance(z=z)

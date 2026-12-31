@@ -44,7 +44,7 @@ class BaseSNLikelihood(GaussianLikelihood):
     def __init__(self, data_dir=None, cosmo=None, params=None, zrange=(None, None)):
         if data_dir is None:
             from desilike.install import Installer
-            data_dir = Installer().data_dir(self.installer_section)
+            data_dir = Installer().data_dir(self, files=[self.data_file, self.covariance_file])
         self.light_curve_params = self.read_light_curve_params(os.path.join(data_dir, self.data_file))
         self.covariance = self.read_covariance(os.path.join(data_dir, self.covariance_file))
         zmin, zmax = zrange
@@ -56,16 +56,16 @@ class BaseSNLikelihood(GaussianLikelihood):
             if zmax is not None:
                 mask &= (z <= zmax)
             if not np.all(mask):
-                self.light_curve_params = {key: arr[mask] for key, arr in self.light_curve_params.items()}
+                self.light_curve_params = {key: values[mask] for key, values in self.light_curve_params.items()}
                 self.covariance = self.covariance[np.ix_(mask, mask)]
         if cosmo is None:
             from desilike.theories.primordial_cosmology import CosmoprimoCosmology
             cosmo = CosmoprimoCosmology(fiducial='DESI')
         self.cosmo = cosmo
-        vc = self.propose_params()
+        variable_collection = self.propose_params()
         if params is not None:
-            vc = vc + VariableCollection(params)
-        for param in vc:
+            variable_collection = variable_collection + VariableCollection(params)
+        for param in variable_collection:
             setattr(self, param.basename, param)
 
     def read_covariance(self, fn):
@@ -78,18 +78,18 @@ class BaseSNLikelihood(GaussianLikelihood):
         """Read a whitespace/comma-separated light-curve parameter table into a dict of arrays."""
         with open(fn) as file:
             names, values = None, None
-            for iline, line in enumerate(file.readlines()):
+            for line_idx, line in enumerate(file.readlines()):
                 if skip is not None:
                     if isinstance(skip, str):
                         if line.strip().startswith(skip):
                             continue
-                    elif iline <= skip:
+                    elif line_idx <= skip:
                         continue
                 if names is None:
                     names = [name.strip() for name in line[len(header):].split(sep) if name.strip()]
                     values = {name: [] for name in names}
                     continue
-                row = [el for el in line.split(sep) if el.strip()]
+                row = [item for item in line.split(sep) if item.strip()]
                 for name, value in zip(names, row):
                     try: value = float(value)
                     except ValueError: pass  # str

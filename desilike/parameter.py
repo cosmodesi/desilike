@@ -1,10 +1,9 @@
 """Parameter classes for desilike."""
 
-import itertools
 import re
-import copy
 import json
 import threading
+import weakref
 from types import MappingProxyType
 
 import numpy as np
@@ -14,27 +13,64 @@ from scipy import stats as sp
 from .utils import NumpyEncoder, register_type, write as _utils_write, read as _utils_read
 
 
-_compile_context = threading.local()
-#: Set while a build is re-running a tree's constructors (`_init_graph`), so that a node whose
-#: `__init__` builds a graph of its own does not restart it again from inside.
-_compile_context.init_graph = False
+class _CompileState(threading.local):
+    """The builds and constructors running in a thread."""
+
+    def __init__(self):
+        #: The token of the outermost build running (None outside a build). A node whose `__post_init__` builds a graph of its own nests
+        #: a build in it, and what is done once per build (restarting the tree, starting a provider's requirements afresh) is done once.
+        self.build = None
+        #: The calculators whose constructors are running, innermost last (see `Variable.update`).
+        self.constructors = []
 
 
-_build_counter = itertools.count(1)
+_compile_context = _CompileState()
+
+#: The fields fixed by a Variable's declaration, never recorded as the user's. An expression's depends are recorded, as they go with the
+#: expression, and so is a namespace (the basename, and with it the name, cannot be updated).
+_STRUCTURAL_FIELDS = frozenset(['shape'])
+#: The arguments that name a Variable: a clone given one of them is a new parameter, not a copy of the declared one.
+_NAME_FIELDS = frozenset(['name', 'namespace', 'basename'])
+
+
+def _restore_variable(cls, state):
+    """Rebuild a pickled Variable (:meth:`Variable.__reduce_ex__`)."""
+    variable = cls.__new__(cls)
+    variable.__setstate__(state)
+    return variable
+
+
+def _set_declarer(variable):
+    """Record, once, the calculator whose constructor creates *variable* (none outside a constructor), as a weak reference."""
+    if '_declarer' not in variable.__dict__:
+        constructors = _compile_context.constructors
+        variable._declarer = weakref.ref(constructors[-1]) if constructors else None
 
 
 class _CompileContext:
+    """What one trace of a tree records: the nodes, their dependencies and order, and what a build's ``__call__`` pass returned.
+
+    Its ``id`` keys ownership: the :class:`~desilike.base.CompiledGraph` views over one context own their nodes together.
+    """
+
     def __init__(self):
-        # Identity of this build. `_build_graph` stamps it onto every Calculator it
-        # configures, and a CompiledGraph checks it before running: a node reconfigured by a
-        # later build belongs to that build, and a graph still pointing at it is stale.
-        self.traced = set()           # id(node) seen during dependency discovery (phase 1)
-        self.stack = []               # currently-tracing Calculator stack
+        self.traced = set()           # id(node) seen during dependency discovery
         self.node_deps = {}           # id(node) -> list[Node], in access order, deduplicated
         self.node_order = []          # topological order: leaves first, root last
-        self.call_returns = {}        # id(node) -> return value of node.__call__()
-        self.phase = 'post_init'      # 'post_init' or 'call'
-        self.call_activated = set()   # id(Calculator) nodes accessed during __call__ (phase 2)
+        self.ordered = set()          # id(node) of node_order: a node traced but not ordered yet is on the path being traced
+        self.path = []                # (node, reached through a Variable), from the root to the node being traced
+        self.expressions = {}         # id(parameter) -> the node evaluating its expression in this graph
+        self.writers = {}             # derived parameter name -> the node writing it, decided once for every view (graph._trace_graph)
+        self.root = None              # what the build is over (a Calculator, or a list of them)
+        self.derived_values = []      # the nodes evaluating the values given to the build (`derived=`), run after the root
+        self.duplicate_writers = {}   # name of an output several calculators compute -> their class names (an error at build)
+        self.call_returns = {}        # id(node) -> return value of node.__call__(), for every node in an eager build, else for the external ones
+        self.records = {}             # id(node) -> (tree_flatten aux, children treedef, leaf ShapeDtypeStructs), from the abstract pass
+        self.external_caches = {}     # id(node) -> an external node's outputs at the inputs it last ran at, shared by the views
+        self.snap_groups = None       # the calculators run as one vmapped call in traced graphs, grouped at the first view (CompiledGraph)
+        self.snap_apart = {}          # id(node) -> why it could not join the first snap group of its kind (it starts one), for explain
+        self.dropped = {}             # id(node) -> the attributes its `__call__` set that its outputs do not carry, dropped in the build's pass
+        self.external_reads = {}      # id(external node) -> the calculators it reads through its dependencies, whose outputs its callback is handed
 
 jax.config.update('jax_enable_x64', True)
 
@@ -108,30 +144,30 @@ def find_names(allnames, name, quiet=True):
     if not allnames:
         return []
     if isinstance(name, (list, tuple)):
-        toret = []
-        for n in name:
-            toret += find_names(allnames, n, quiet=quiet)
-        return toret
+        matches = []
+        for each_name in name:
+            matches += find_names(allnames, each_name, quiet=quiet)
+        return matches
     if isinstance(name, re.Pattern):
         pattern, ranges = name, []
     else:
-        pat_str = name.replace('*', '.*?') + '$'
-        strings, ranges = decode_name(pat_str)
+        regex = name.replace('*', '.*?') + '$'
+        strings, ranges = decode_name(regex)
         pattern = re.compile(r'([-+]?\d*)'.join(strings))
-    toret = []
+    matches = []
     for candidate in allnames:
         match = re.match(pattern, candidate)
         if match:
             add = True
-            for s, ra in zip(match.groups(), ranges):
-                if int(s) not in ra:
+            for number, allowed in zip(match.groups(), ranges):
+                if int(number) not in allowed:
                     add = False
                     break
             if add:
-                toret.append(candidate)
-    if not toret and not quiet:
+                matches.append(candidate)
+    if not matches and not quiet:
         raise ValueError(f'No match found for {name}')
-    return toret
+    return matches
 
 
 # ── Parameter-specific JSON encoder / decoder ─────────────────────────────────
@@ -148,34 +184,16 @@ class ParameterEncoder(NumpyEncoder):
         if isinstance(obj, ParameterFiniteDifference):
             return {'__class__': 'ParameterFiniteDifference', **obj.__getstate__()}
         if isinstance(obj, ParameterPrior):
-            lo, hi = obj.limits
-            d = {'__class__': 'ParameterPrior',
-                 'dist': obj.dist,
-                 'limits': [None if not np.isfinite(lo) else float(lo),
-                            None if not np.isfinite(hi) else float(hi)]}
+            low, high = obj.limits
+            fields = {'__class__': 'ParameterPrior',
+                      'dist': obj.dist,
+                      'limits': [None if not np.isfinite(low) else float(low),
+                                 None if not np.isfinite(high) else float(high)]}
             if obj.shape is not None:
-                d['shape'] = list(obj.shape)
-            d.update(obj.attrs)
-            return d
+                fields['shape'] = list(obj.shape)
+            fields.update(obj.attrs)
+            return fields
         return super().default(obj)
-
-
-def _parameter_object_hook(d):
-    """``object_hook`` for :func:`json.loads` that reconstructs :class:`ParameterPrior` and
-    :class:`ParameterFiniteDifference`."""
-    if d.get('__class__') == 'ParameterFiniteDifference':
-        d = dict(d)
-        d.pop('__class__')
-        return ParameterFiniteDifference(**d)
-    if d.get('__class__') == 'ParameterPrior':
-        d = dict(d)
-        d.pop('__class__')
-        if d.get('limits') is not None:
-            d['limits'] = tuple(d['limits'])   # __init__ maps None → ±inf
-        if d.get('shape') is not None:
-            d['shape'] = tuple(d['shape'])
-        return ParameterPrior(**d)
-    return d
 
 
 def _iter_node(value, _seen=None):
@@ -194,55 +212,23 @@ def _iter_node(value, _seen=None):
     if isinstance(value, Node):
         yield value            # a Node is a leaf dependency; do not descend into it
     elif isinstance(value, dict):
-        for key, val in value.items():
+        for key, item in value.items():
             yield from _iter_node(key, _seen)
-            yield from _iter_node(val, _seen)
+            yield from _iter_node(item, _seen)
     elif isinstance(value, (list, tuple, set, frozenset, VariableCollection)):
-        for val in value:
-            yield from _iter_node(val, _seen)
+        for item in value:
+            yield from _iter_node(item, _seen)
     # else: array / scalar / str / arbitrary object → not a dependency container
-
-
-def _replace_node(value, match, new):
-    """Return *value* with every Node satisfying ``match(node)`` replaced by *new* (a Node, or a callable giving the replacement of the
-    matched node).
-
-    Mutating, path-aware sibling of :func:`_iter_node`: rebuilds standard containers
-    (``list``/``tuple``/``set``/``frozenset``/``dict``, keys and values) and
-    :class:`VariableCollection` so a node held in e.g. a tuple-of-tuples or a collection
-    is replaced.  Does not descend into Nodes (a Node is replaced as a whole when it matches).
-    """
-    if isinstance(value, Node):
-        if not match(value):
-            return value
-        return new if isinstance(new, Node) else new(value)
-    if isinstance(value, dict):
-        return {_replace_node(key, match, new): _replace_node(val, match, new) for key, val in value.items()}
-    if isinstance(value, list):
-        return [_replace_node(val, match, new) for val in value]
-    if isinstance(value, tuple):
-        return tuple(_replace_node(val, match, new) for val in value)
-    if isinstance(value, set):
-        return {_replace_node(val, match, new) for val in value}
-    if isinstance(value, frozenset):
-        return frozenset(_replace_node(val, match, new) for val in value)
-    if isinstance(value, VariableCollection):
-        substituted = VariableCollection()
-        for val in value:
-            substituted.set(_replace_node(val, match, new))
-        return substituted
-    return value
 
 
 class Node:
     """Common base for mutable objects traced in the pipeline."""
 
-    _is_calculator = False
-    #: The compiled graphs currently built over this node, as a WeakSet -- one concept for what
-    #: used to be a build stamp and a lock count. A build takes ownership and invalidates whoever
-    #: held it before; reconfiguring the node invalidates its owners too, each with the reason.
+    #: The compiled graphs currently built over this node, as a WeakSet. A build takes ownership
+    #: and invalidates whoever held it before; reconfiguring the node invalidates its owners too,
+    #: each with the reason.
     #: `Posterior` builds several views over one context and they own it together, none
-    #: invalidating the others (`_take_ownership` keys on the context).
+    #: invalidating the others (a graph keys its ownership on the context, `CompiledGraph.__init__`).
     _owners = None
 
     def __init_subclass__(cls, **kwargs):
@@ -253,22 +239,6 @@ class Node:
             cls.tree_unflatten,
         )
 
-    def __getattribute__(self, name):
-        value = object.__getattribute__(self, name)
-        if not name.startswith('_'):
-            ctx = getattr(_compile_context, 'ctx', None)
-            if ctx is not None and ctx.phase == 'call' and ctx.stack and ctx.stack[-1] is self:
-                for node in _iter_node(value):
-                    if object.__getattribute__(node, '_is_calculator'):
-                        if id(node) not in ctx.traced:
-                            raise RuntimeError(
-                                f"{type(self).__name__}.__call__ introduced new Calculator "
-                                f"{type(node).__name__!r} not declared in __post_init__; "
-                                f"all Calculator dependencies must be declared in __post_init__"
-                            )
-                        ctx.call_activated.add(id(node))
-        return value
-
 
 class Variable(Node):
     """Named mutable value container, traced in the pipeline.
@@ -277,20 +247,34 @@ class Variable(Node):
     Parameter is a subclass adding prior/ref/sampling metadata.
     """
 
+    #: The fields set with :meth:`update` outside the constructor of the calculator that declares this Variable: the user's
+    #: settings, kept when that calculator is updated.
+    _user_fields = frozenset()
+    #: The calculator whose constructor created this Variable, as a weak reference (``None`` if created outside any).
+    _declarer = None
+    #: The name this Variable was declared with, once a namespace set outside its declaring constructor has changed it (``None``
+    #: until then). A calculator's ``update()`` and ``copy()`` recognise the Variables its constructor declares again by that name.
+    _declared_name = None
+    #: The calculator that computes this Variable (``derived=calculator``): it sets the value when it runs, before any calculator
+    #: reading the Variable does.
+    _writer = None
+
     def __init__(self, name=None, value=None, derived=False, latex=None, namespace=None, basename=None, shape=None):
+        _set_declarer(self)
         # Name may embed a namespace via NAMESPACE_SEP ('.'); ``basename`` overrides the
         # parsed basename and ``namespace`` is prepended to any embedded namespace.
         parts = str(name).split(NAMESPACE_SEP) if name is not None else ['']
-        bn = str(basename) if basename is not None else parts[-1]
-        embedded_ns = NAMESPACE_SEP.join(parts[:-1])
-        ns = NAMESPACE_SEP.join(filter(None, [namespace, embedded_ns])) if namespace else embedded_ns
-        self._name = NAMESPACE_SEP.join([ns, bn]) if ns else bn
+        basename = str(basename) if basename is not None else parts[-1]
+        embedded_namespace = NAMESPACE_SEP.join(parts[:-1])
+        full_namespace = NAMESPACE_SEP.join(filter(None, [namespace, embedded_namespace])) if namespace else embedded_namespace
+        self._name = NAMESPACE_SEP.join([full_namespace, basename]) if full_namespace else basename
         self._latex = latex
+        self._writer = derived if isinstance(derived, Node) and not isinstance(derived, Variable) else None
         self._derived = bool(derived)
         if value is not None:
-            v = np.asarray(value)
-            self.shape = tuple(shape) if shape is not None else v.shape
-            self.value = float(v) if v.shape == () else v
+            array = np.asarray(value)
+            self.shape = tuple(shape) if shape is not None else array.shape
+            self.value = float(array) if array.shape == () else array
         else:
             self.shape = tuple(shape) if shape is not None else ()
             self._value = None
@@ -311,6 +295,19 @@ class Variable(Node):
     @property
     def derived(self):
         return self._derived
+
+    @property
+    def writer(self):
+        """The calculator that computes this Variable (``derived=calculator``), or ``None``."""
+        return self._writer
+
+    def _dependencies(self):
+        """The nodes this Variable is computed from: the calculator writing it (``derived=calculator``), or those its expression reads
+        (:class:`Parameter`). It is empty for a Variable sampled, fixed, or set by the calculator holding it.
+
+        A build follows them from a Variable to the calculators computing it, and so do :func:`~desilike.base.copy`,
+        :func:`~desilike.base.replace` and :func:`~desilike.base.share_params`."""
+        return [self._writer] if self._writer is not None else []
 
     def latex(self, namespace=None, inline=False):
         """
@@ -353,19 +350,20 @@ class Variable(Node):
             if namespace and (force_namespace or auto_namespace):
                 match1 = re.match('(.*)_(.)$', self._latex)
                 match2 = re.match('(.*)_{(.*)}$', self._latex)
-                latex_namespace = namespace if provided_namespace else (r'\mathrm{%s}' % namespace.replace(r'\_', '_').replace('_', r'\_'))
+                escaped_namespace = namespace.replace(r'\_', '_').replace('_', r'\_')
+                latex_namespace = namespace if provided_namespace else rf'\mathrm{{{escaped_namespace}}}'
                 for match in [match1, match2, None]:
                     if match is not None:
                         if force_namespace or (auto_namespace and add_namespace(match.group(2))):  # check namespace is not in latex str already
-                            latex = r'%s_{%s, %s}' % (match.group(1), match.group(2), latex_namespace)
+                            latex = rf'{match.group(1)}_{{{match.group(2)}, {latex_namespace}}}'
                         break
                     elif force_namespace or (auto_namespace and add_namespace(namespace)):
                         # The namespace could not be merged into a trailing subscript. If the latex
                         # already carries one elsewhere (e.g. r'v_\mathrm{smear}', r'\Omega_\mathrm{m}'),
                         # appending a second one gives 'a_b_{ns}', which mathtext rejects as a double
                         # subscript; brace the base so the appended subscript applies to the whole.
-                        base = r'{%s}' % self._latex if '_' in self._latex else self._latex
-                        latex = r'%s_{%s}' % (base, latex_namespace)
+                        base = rf'{{{self._latex}}}' if '_' in self._latex else self._latex
+                        latex = rf'{base}_{{{latex_namespace}}}'
             if inline:
                 latex = f'${latex}$'
             return latex
@@ -376,22 +374,71 @@ class Variable(Node):
         return self._value
 
     @value.setter
-    def value(self, v):
+    def value(self, value):
         if self.shape:
-            v_shape = getattr(v, 'shape', None)
-            if v_shape is None:
-                v_shape = np.shape(v)
-            if v_shape[-len(self.shape):] != self.shape:
-                raise ValueError(f"'{self._name}': value shape {v_shape} incompatible with parameter shape {self.shape}")
-        self._value = v
+            value_shape = getattr(value, 'shape', None)
+            if value_shape is None:
+                value_shape = np.shape(value)
+            if value_shape[-len(self.shape):] != self.shape:
+                raise ValueError(f"'{self._name}': value shape {value_shape} incompatible with parameter shape {self.shape}")
+        self._value = value
 
     def __call__(self):
         return self._value
 
     def update(self, **kwargs):
-        state = self.__getstate__()
-        state.update(kwargs)
-        self.__init__(**state)
+        """Set the fields given in *kwargs* in place, keeping the others.
+
+        A ``namespace`` given replaces the current one (``''`` removes it). The basename is fixed by the declaration: ``name`` and
+        ``basename`` are refused, and :meth:`clone` makes a parameter of another name.
+
+        Parameters
+        ----------
+        **kwargs : dict
+            The constructor arguments to change.
+
+        Returns
+        -------
+        self : Variable
+        """
+        refused = sorted(_NAME_FIELDS.intersection(kwargs) - {'namespace'})
+        if refused:
+            raise ValueError(f"'{self._name}': update() cannot change {' or '.join(refused)}, fixed by the declaration of the parameter. "
+                             f"Give namespace= to change its namespace, or make a new parameter with clone(name=...)")
+        # An update made while the constructor of the calculator that created this Variable runs (also from a calculator it constructs)
+        # is that calculator's declaration. Any other is the user's setting, which an ``update()`` of the calculator keeps
+        # (`Calculator.update`), as one made outside any constructor, or in another calculator's constructor, as by a calculator that
+        # computes this Variable (``variable.update(derived=self)``).
+        declarer = self._declarer() if self._declarer is not None else None
+        in_declaration = declarer is not None and any(constructor is declarer for constructor in _compile_context.constructors)
+        if in_declaration:
+            user_fields = self._user_fields
+        else:
+            user_fields = self._user_fields | (frozenset(kwargs) - _STRUCTURAL_FIELDS)
+        before = self.__getstate__()
+        arguments = {**before, **kwargs}
+        if 'namespace' in kwargs:
+            # The namespace given replaces the current one. The user's first one leaves the declared name on record, by which the
+            # calculator's update() and copy() recognise this Variable.
+            arguments['name'] = self.basename
+            if not in_declaration and self._declared_name is None:
+                self._declared_name = self._name
+        self.__init__(**arguments)
+        self._user_fields = user_fields
+        after = self.__getstate__()
+
+        def same(key):
+            try:
+                return np.array_equal(before[key], after[key]) if key == 'value' else bool(before[key] == after[key])
+            except (TypeError, ValueError):   # not comparable, e.g. a prior with array attributes: taken as changed
+                return False
+
+        # The graphs built over this Variable read its fields when they were traced: a change makes them refuse to run from now on
+        # (build again, or change the fit-time settings of a built graph with `override`). A constructor run again by a calculator's
+        # update() repeats its own updates, which change nothing.
+        if before.keys() != after.keys() or not all(same(key) for key in before):
+            from .calculator import _invalidate_owners
+            _invalidate_owners(self, f'{self.name} was updated')
         return self
 
     def __getstate__(self, to_file=False):
@@ -405,7 +452,7 @@ class Variable(Node):
             if self._value is not None:
                 state['value'] = np.asarray(self._value)
             return state
-        return {'name': self._name, 'value': self._value, 'derived': self._derived,
+        return {'name': self._name, 'value': self._value, 'derived': self._writer if self._writer is not None else self._derived,
                 'latex': self._latex, 'shape': self.shape}
 
     def __setstate__(self, state):
@@ -456,6 +503,15 @@ class Variable(Node):
             return self._value.ndim
         return np.ndim(self._value)
 
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        # When numpy meets a variable in an operation (``k ** tilt`` with k a numpy array, ``np.exp(chain['logA'])``), the operation runs
+        # on its value. It runs with jax.numpy where a value is a jax array (traced, under jit), which numpy cannot convert, else with numpy.
+        values = [operand._value if isinstance(operand, Variable) else operand for operand in inputs]
+        if method == '__call__' and any(isinstance(value, jax.Array) for value in values):
+            function = getattr(jnp, ufunc.__name__, None)
+            return NotImplemented if function is None else function(*values, **kwargs)
+        return getattr(ufunc, method)(*values, **kwargs)
+
     def __jax_array__(self):
         return jnp.asarray(self._value)
 
@@ -465,19 +521,19 @@ class Variable(Node):
     def __float__(self):   return float(self._value)
     def __int__(self):     return int(self._value)
 
-    def __add__(self, o):      return self._value + o
-    def __radd__(self, o):     return o + self._value
-    def __sub__(self, o):      return self._value - o
-    def __rsub__(self, o):     return o - self._value
-    def __mul__(self, o):      return self._value * o
-    def __rmul__(self, o):     return o * self._value
-    def __truediv__(self, o):  return self._value / o
-    def __rtruediv__(self, o): return o / self._value
-    def __pow__(self, o):      return self._value ** o
-    def __rpow__(self, o):     return o ** self._value
-    def __neg__(self):         return -self._value
-    def __pos__(self):         return +self._value
-    def __abs__(self):         return abs(self._value)
+    def __add__(self, other):         return self._value + other
+    def __radd__(self, other):        return other + self._value
+    def __sub__(self, other):         return self._value - other
+    def __rsub__(self, other):        return other - self._value
+    def __mul__(self, other):         return self._value * other
+    def __rmul__(self, other):        return other * self._value
+    def __truediv__(self, other):     return self._value / other
+    def __rtruediv__(self, other):    return other / self._value
+    def __pow__(self, other):         return self._value ** other
+    def __rpow__(self, other):        return other ** self._value
+    def __neg__(self):                return -self._value
+    def __pos__(self):                return +self._value
+    def __abs__(self):                return abs(self._value)
 
     def __eq__(self, other):
         return type(other) is type(self) and self._name == other._name
@@ -489,7 +545,26 @@ class Variable(Node):
         """Return a copy with selected attributes overridden."""
         state = self.__getstate__()
         state.update(kwargs)
-        return Variable(**state)
+        clone = Variable(**state)
+        clone._user_fields = self._user_fields
+        if _NAME_FIELDS.isdisjoint(kwargs):
+            clone._declared_name = self._declared_name
+        return clone
+
+    def _record_state(self):
+        """The in-memory state of a record of this Variable (pickled, deep-copied, in samples and profiles), without the calculators
+        it names (the one computing it, those its expression reads). These are links of a graph, which would bring all of it along. A
+        Variable computed by them is recorded as a derived output."""
+        state = self.__getstate__()
+        depends = state.get('depends', None) or {}
+        if any(isinstance(value, Node) and not isinstance(value, Variable) for value in [state['derived'], *depends.values()]):
+            state['derived'] = True
+            if 'depends' in state:
+                state['depends'] = {}
+        return state
+
+    def __reduce_ex__(self, protocol):
+        return (_restore_variable, (type(self), self._record_state()))
 
     def tree_flatten(self):
         return [self._value], (self._name, self._derived, self._latex, self.shape)
@@ -559,7 +634,11 @@ class Constraint(Variable):
         """Return a copy with selected attributes overridden."""
         state = self.__getstate__()
         state.update(kwargs)
-        return Constraint(**state)
+        clone = Constraint(**state)
+        clone._user_fields = self._user_fields
+        if _NAME_FIELDS.isdisjoint(kwargs):
+            clone._declared_name = self._declared_name
+        return clone
 
     def tree_flatten(self):
         return [self._value], (self._name, self._derived, self._latex, self.shape, self._scale, self._description)
@@ -610,41 +689,157 @@ class ParameterPrior:
         dist : str or ParameterPrior
             Distribution name (jax.scipy.stats), or a ParameterPrior to copy.
         limits : tuple, optional
-            (lo, hi) bounds; None/±inf entries become ±inf.
+            (low, high) bounds; None/±inf entries become ±inf.
         shape : tuple, optional
             Array shape of the parameter this prior belongs to. None means unset.
         **attrs
             Distribution parameters (e.g. loc=0.3, scale=0.01 for 'norm').
         """
         if isinstance(dist, ParameterPrior):
-            for k, v in dist.__dict__.items():
-                if k != '_frozen':
-                    object.__setattr__(self, k, v)
+            for key, value in dist.__dict__.items():
+                if key != '_frozen':
+                    object.__setattr__(self, key, value)
             object.__setattr__(self, 'attrs', dict(dist.attrs))
             object.__setattr__(self, '_frozen', True)
             return
         if isinstance(dist, dict):
-            kw = {**dist, **attrs}
-            dist = kw.pop('dist', 'uniform')
-            limits = kw.pop('limits', limits)
-            shape = kw.pop('shape', shape)
-            attrs = kw
+            fields = {**dist, **attrs}
+            dist = fields.pop('dist', 'uniform')
+            limits = fields.pop('limits', limits)
+            shape = fields.pop('shape', shape)
+            attrs = fields
         self.dist = str(dist).lower()
         if limits is None:
             limits = (-np.inf, np.inf)
-        lo, hi = limits
-        if lo is None: lo = -np.inf
-        if hi is None: hi = np.inf
-        lo, hi = float(lo), float(hi)
-        if hi <= lo:
-            raise ValueError(f'Prior limits ({lo}, {hi}): lower >= upper')
-        self.limits = (lo, hi)
+        low, high = limits
+        if low is None: low = -np.inf
+        if high is None: high = np.inf
+        low, high = float(low), float(high)
+        if high <= low:
+            raise ValueError(f'Prior limits ({low}, {high}): lower >= upper')
+        self.limits = (low, high)
         self.shape = tuple(shape) if shape is not None else None
         # Read-only: `__setattr__` already refuses to rebind attributes, and this closes
         # the remaining hole -- a mutable dict reachable through a frozen object. With it
         # the instance is immutable in full, which is what lets `copy` return self.
         self.attrs = MappingProxyType(dict(attrs))
-        self._setup()
+        # The JAX logpdf, sample and ppf closures and the moments (through scipy), built once here; low and high are self.limits.
+        dist, attrs = self.dist, self.attrs
+
+        # ── uniform ──────────────────────────────────────────────────────────
+        if dist == 'uniform':
+            self._is_proper = np.isfinite(low) and np.isfinite(high)
+            if not self._is_proper:
+                def logpdf(x):
+                    x = jnp.asarray(x, dtype=float)
+                    return jnp.where((low < x) & (x < high), 0., -jnp.inf)
+                self._logpdf_fn = logpdf
+                self._sample_fn = None
+                self._ppf_fn = None
+                finite = [limit for limit in (low, high) if np.isfinite(limit)]
+                self._center = float(np.mean(finite)) if finite else 0.
+                self._std = np.inf
+            else:
+                def logpdf(x):
+                    return jax.scipy.stats.uniform.logpdf(jnp.asarray(x), loc=low, scale=high - low)
+                def sample(key, shape):
+                    return jax.random.uniform(key, shape=shape, minval=low, maxval=high, dtype=jnp.float64)
+                def ppf(u, low=low, high=high):
+                    return low + jnp.asarray(u, dtype=float) * (high - low)
+                self._logpdf_fn = logpdf
+                self._sample_fn = sample
+                self._ppf_fn = ppf
+                self._center = (low + high) / 2.
+                self._std = (high - low) / float(np.sqrt(12.))
+
+        # ── norm (with optional truncation via truncnorm) ─────────────────────
+        elif dist == 'norm':
+            self._is_proper = True
+            loc = float(attrs.get('loc', 0.))
+            scale = float(attrs.get('scale', 1.))
+            if np.isinf(low) and np.isinf(high):
+                def logpdf(x):
+                    return jax.scipy.stats.norm.logpdf(jnp.asarray(x), loc=loc, scale=scale)
+                def sample(key, shape):
+                    return jax.random.normal(key, shape=shape, dtype=jnp.float64) * scale + loc
+                def ppf(u, scale=scale, loc=loc):
+                    return jax.scipy.special.ndtri(jnp.asarray(u, dtype=float)) * scale + loc
+                self._center, self._std = loc, scale
+            else:
+                standard_low = float((low - loc) / scale) if np.isfinite(low) else -np.inf
+                standard_high = float((high - loc) / scale) if np.isfinite(high) else np.inf
+                def logpdf(x):
+                    return jax.scipy.stats.truncnorm.logpdf(jnp.asarray(x), standard_low, standard_high, loc=loc, scale=scale)
+                # inverse-CDF sampling: uniform → ndtri (inverse normal CDF)
+                cdf_low = float(sp.norm.cdf(standard_low))
+                cdf_high = float(sp.norm.cdf(standard_high))
+                def sample(key, shape, cdf_low=cdf_low, cdf_high=cdf_high, scale=scale, loc=loc):
+                    u = jax.random.uniform(key, shape=shape, minval=cdf_low, maxval=cdf_high, dtype=jnp.float64)
+                    return jax.scipy.special.ndtri(u) * scale + loc
+                truncated_distribution = sp.truncnorm(standard_low, standard_high, loc=loc, scale=scale)
+                # The inverse truncated-normal CDF maps u in [0, 1] into the truncated quantile range [cdf_low, cdf_high],
+                # then applies the (JAX) inverse normal CDF.
+                def ppf(u, cdf_low=cdf_low, cdf_high=cdf_high, scale=scale, loc=loc):
+                    return jax.scipy.special.ndtri(cdf_low + jnp.asarray(u, dtype=float) * (cdf_high - cdf_low)) * scale + loc
+                self._center, self._std = float(truncated_distribution.mean()), float(truncated_distribution.std())
+            self._logpdf_fn = logpdf
+            self._sample_fn = sample
+            self._ppf_fn = ppf
+
+        # ── other dists via jax.scipy.stats ──────────────────────────────────
+        else:
+            jax_distribution = getattr(jax.scipy.stats, dist, None)
+            if jax_distribution is None or not hasattr(jax_distribution, 'logpdf'):
+                raise ValueError(f'Distribution {dist!r} not supported; not found in jax.scipy.stats')
+            self._is_proper = True
+
+            if np.isinf(low) and np.isinf(high):
+                def logpdf(x):
+                    return jax_distribution.logpdf(jnp.asarray(x), **attrs)
+            else:
+                scipy_distribution = getattr(sp, dist)(**attrs)
+                log_norm = float(np.log(max(float(scipy_distribution.cdf(high)) - float(scipy_distribution.cdf(low)), 1e-300)))
+                def logpdf(x, log_norm=log_norm, low=low, high=high):
+                    x = jnp.asarray(x)
+                    return jnp.where((low < x) & (x < high), jax_distribution.logpdf(x, **attrs) - log_norm, -jnp.inf)
+            self._logpdf_fn = logpdf
+
+            # sampling and ppf via inverse CDF (scipy, result converted to JAX)
+            scipy_distribution = getattr(sp, dist)(**attrs)
+            cdf_low = float(scipy_distribution.cdf(low) if np.isfinite(low) else 0.)
+            cdf_high = float(scipy_distribution.cdf(high) if np.isfinite(high) else 1.)
+            def sample(key, shape, scipy_distribution=scipy_distribution, cdf_low=cdf_low, cdf_high=cdf_high):
+                u = jax.random.uniform(key, shape=shape, minval=cdf_low, maxval=cdf_high, dtype=jnp.float64)
+                return jnp.asarray(scipy_distribution.ppf(np.asarray(u)), dtype=jnp.float64)
+            # jax.scipy.stats has no generic ppf; keep scipy's inverse CDF but expose it
+            # through jax.pure_callback so it stays traceable under jit/vmap (same pattern
+            # as _is_external=True calculators in graph.py).
+            def ppf(u, scipy_distribution=scipy_distribution, cdf_low=cdf_low, cdf_high=cdf_high):
+                u = jnp.asarray(u, dtype=jnp.float64)
+                def scipy_ppf(quantiles):
+                    return np.asarray(scipy_distribution.ppf(cdf_low + np.asarray(quantiles) * (cdf_high - cdf_low)), dtype='f8')
+                return jax.pure_callback(
+                    scipy_ppf, jax.ShapeDtypeStruct(jnp.shape(u), jnp.float64), u,
+                    vmap_method='broadcast_all')
+            self._sample_fn = sample
+            self._ppf_fn = ppf
+
+            # moments via scipy
+            try:
+                trunc_name = f'trunc{dist}'
+                if not (np.isinf(low) and np.isinf(high)) and hasattr(sp, trunc_name):
+                    loc = float(attrs.get('loc', 0.))
+                    scale = float(attrs.get('scale', 1.))
+                    standard_low = float((low - loc) / scale) if np.isfinite(low) else -np.inf
+                    standard_high = float((high - loc) / scale) if np.isfinite(high) else np.inf
+                    moments_distribution = getattr(sp, trunc_name)(standard_low, standard_high, **attrs)
+                else:
+                    moments_distribution = scipy_distribution
+                mean, std = float(moments_distribution.mean()), float(moments_distribution.std())
+                self._center = mean if np.isfinite(mean) else 0.
+                self._std = std
+            except Exception:
+                self._center, self._std = 0., None
         # The offset that makes logpdf(center) = 0 is part of the prior's definition, so it is
         # computed here, once. It was lazy while `Parameter.clone` rebuilt the prior on every
         # parameter copy -- 37 constructions per emcee step, 83% of the step; parameters are
@@ -659,129 +854,6 @@ class ParameterPrior:
         if getattr(self, '_frozen', False):
             raise AttributeError(f'{self.__class__.__name__} is immutable; use clone() to get a modified copy')
         object.__setattr__(self, name, value)
-
-    def _setup(self):
-        """Build JAX logpdf/sample closures and compute moments (via scipy, once at init)."""
-        dist, (lo, hi), attrs = self.dist, self.limits, self.attrs
-
-        # ── uniform ──────────────────────────────────────────────────────────
-        if dist == 'uniform':
-            self._is_proper = np.isfinite(lo) and np.isfinite(hi)
-            if not self._is_proper:
-                lo_, hi_ = lo, hi
-                def _logpdf(x):
-                    x = jnp.asarray(x, dtype=float)
-                    return jnp.where((lo_ < x) & (x < hi_), 0., -jnp.inf)
-                self._logpdf_fn = _logpdf
-                self._sample_fn = None
-                self._ppf_fn = None
-                finite = [l for l in (lo, hi) if np.isfinite(l)]
-                self._center = float(np.mean(finite)) if finite else 0.
-                self._std = np.inf
-            else:
-                lo_, hi_ = lo, hi
-                def _logpdf(x):
-                    return jax.scipy.stats.uniform.logpdf(jnp.asarray(x), loc=lo_, scale=hi_ - lo_)
-                def _sample(key, shape):
-                    return jax.random.uniform(key, shape=shape, minval=lo_, maxval=hi_, dtype=jnp.float64)
-                def _ppf(u, _lo=lo_, _hi=hi_):
-                    return _lo + jnp.asarray(u, dtype=float) * (_hi - _lo)
-                self._logpdf_fn = _logpdf
-                self._sample_fn = _sample
-                self._ppf_fn = _ppf
-                self._center = (lo + hi) / 2.
-                self._std = (hi - lo) / float(np.sqrt(12.))
-            return
-
-        # ── norm (with optional truncation via truncnorm) ─────────────────────
-        if dist == 'norm':
-            self._is_proper = True
-            loc_ = float(attrs.get('loc', 0.))
-            scale_ = float(attrs.get('scale', 1.))
-            if np.isinf(lo) and np.isinf(hi):
-                def _logpdf(x):
-                    return jax.scipy.stats.norm.logpdf(jnp.asarray(x), loc=loc_, scale=scale_)
-                def _sample(key, shape):
-                    return jax.random.normal(key, shape=shape, dtype=jnp.float64) * scale_ + loc_
-                def _ppf(u, _s=scale_, _l=loc_):
-                    return jax.scipy.special.ndtri(jnp.asarray(u, dtype=float)) * _s + _l
-                self._center, self._std = loc_, scale_
-            else:
-                a = float((lo - loc_) / scale_) if np.isfinite(lo) else -np.inf
-                b = float((hi - loc_) / scale_) if np.isfinite(hi) else np.inf
-                def _logpdf(x):
-                    return jax.scipy.stats.truncnorm.logpdf(jnp.asarray(x), a, b, loc=loc_, scale=scale_)
-                # inverse-CDF sampling: uniform → ndtri (inverse normal CDF)
-                p_lo_ = float(sp.norm.cdf(a))
-                p_hi_ = float(sp.norm.cdf(b))
-                def _sample(key, shape, _plo=p_lo_, _phi=p_hi_, _s=scale_, _l=loc_):
-                    u = jax.random.uniform(key, shape=shape, minval=_plo, maxval=_phi, dtype=jnp.float64)
-                    return jax.scipy.special.ndtri(u) * _s + _l
-                rv = sp.truncnorm(a, b, loc=loc_, scale=scale_)
-                # inverse truncated-normal CDF: map u in [0, 1] into the truncated
-                # quantile range [p_lo_, p_hi_], then apply the (JAX) inverse normal CDF.
-                def _ppf(u, _plo=p_lo_, _phi=p_hi_, _s=scale_, _l=loc_):
-                    return jax.scipy.special.ndtri(_plo + jnp.asarray(u, dtype=float) * (_phi - _plo)) * _s + _l
-                self._center, self._std = float(rv.mean()), float(rv.std())
-            self._logpdf_fn = _logpdf
-            self._sample_fn = _sample
-            self._ppf_fn = _ppf
-            return
-
-        # ── other dists via jax.scipy.stats ──────────────────────────────────
-        jss = getattr(jax.scipy.stats, dist, None)
-        if jss is None or not hasattr(jss, 'logpdf'):
-            raise ValueError(f'Distribution {dist!r} not supported; not found in jax.scipy.stats')
-        self._is_proper = True
-
-        if np.isinf(lo) and np.isinf(hi):
-            def _logpdf(x):
-                return jss.logpdf(jnp.asarray(x), **attrs)
-        else:
-            rv_sp = getattr(sp, dist)(**attrs)
-            log_z = float(np.log(max(float(rv_sp.cdf(hi)) - float(rv_sp.cdf(lo)), 1e-300)))
-            lo_, hi_ = lo, hi
-            def _logpdf(x, _lz=log_z, _lo=lo_, _hi=hi_):
-                x = jnp.asarray(x)
-                return jnp.where((_lo < x) & (x < _hi), jss.logpdf(x, **attrs) - _lz, -jnp.inf)
-        self._logpdf_fn = _logpdf
-
-        # sampling and ppf via inverse CDF (scipy, result converted to JAX)
-        rv_sp = getattr(sp, dist)(**attrs)
-        p_lo_ = float(rv_sp.cdf(lo) if np.isfinite(lo) else 0.)
-        p_hi_ = float(rv_sp.cdf(hi) if np.isfinite(hi) else 1.)
-        def _sample(key, shape, _rv=rv_sp, _plo=p_lo_, _phi=p_hi_):
-            u = jax.random.uniform(key, shape=shape, minval=_plo, maxval=_phi, dtype=jnp.float64)
-            return jnp.asarray(_rv.ppf(np.asarray(u)), dtype=jnp.float64)
-        # jax.scipy.stats has no generic ppf; keep scipy's inverse CDF but expose it
-        # through jax.pure_callback so it stays traceable under jit/vmap (same pattern
-        # as _is_external=True calculators in base.py).
-        def _ppf(u, _rv=rv_sp, _plo=p_lo_, _phi=p_hi_):
-            u = jnp.asarray(u, dtype=jnp.float64)
-            def _scipy_ppf(uu):
-                return np.asarray(_rv.ppf(_plo + np.asarray(uu) * (_phi - _plo)), dtype='f8')
-            return jax.pure_callback(
-                _scipy_ppf, jax.ShapeDtypeStruct(jnp.shape(u), jnp.float64), u,
-                vmap_method='broadcast_all')
-        self._sample_fn = _sample
-        self._ppf_fn = _ppf
-
-        # moments via scipy
-        try:
-            trunc_name = f'trunc{dist}'
-            if not (np.isinf(lo) and np.isinf(hi)) and hasattr(sp, trunc_name):
-                loc_ = float(attrs.get('loc', 0.))
-                scale_ = float(attrs.get('scale', 1.))
-                a = float((lo - loc_) / scale_) if np.isfinite(lo) else -np.inf
-                b = float((hi - loc_) / scale_) if np.isfinite(hi) else np.inf
-                rv_m = getattr(sp, trunc_name)(a, b, **attrs)
-            else:
-                rv_m = rv_sp
-            m, s = float(rv_m.mean()), float(rv_m.std())
-            self._center = m if np.isfinite(m) else 0.
-            self._std = s
-        except Exception:
-            self._center, self._std = 0., None
 
     def logpdf(self, x):
         """Return log PDF relative to center: logpdf(x) - logpdf(center) ≤ 0.
@@ -859,8 +931,8 @@ class ParameterPrior:
     def affine_transform(self, loc=0., scale=1.):
         """Return new ParameterPrior for the transformed variable y = scale * x + loc."""
         state = self.__getstate__()
-        lo, hi = self.limits
-        state['limits'] = (lo * scale + loc if np.isfinite(lo) else lo, hi * scale + loc if np.isfinite(hi) else hi)
+        low, high = self.limits
+        state['limits'] = (low * scale + loc if np.isfinite(low) else low, high * scale + loc if np.isfinite(high) else high)
         if 'loc' in state:
             state['loc'] = state['loc'] * scale + loc
         if 'scale' in state:
@@ -885,7 +957,7 @@ class ParameterPrior:
         parts = [repr(self.dist)]
         if self.is_limited():
             parts.append(f'limits={self.limits}')
-        parts += [f'{k}={v}' for k, v in self.attrs.items()]
+        parts += [f'{key}={value}' for key, value in self.attrs.items()]
         if self.shape is not None:
             parts.append(f'shape={self.shape}')
         return f'ParameterPrior({", ".join(parts)})'
@@ -898,7 +970,7 @@ class ParameterPrior:
 
     def copy(self):
         # Immutable in full (frozen attributes, read-only `attrs`), so a copy needs no state
-        # of its own: a distinct object sharing this one's instance dict. `_setup` and the
+        # of its own: a distinct object sharing this one's instance dict. The closures and the
         # centering constant -- the whole cost of a construction -- are shared rather than
         # recomputed. Samplers copy parameters freely.
         new = object.__new__(self.__class__)
@@ -917,7 +989,7 @@ class ParameterFiniteDifference:
     acc : int, default=2
         Derivative accuracy (number of extra stencil points).
     transform : str, optional
-        Named expansion-variable transform (see ``base._FD_TRANSFORMS``, e.g. ``'sqrt'``);
+        Named expansion-variable transform (see ``differentiation._FD_TRANSFORMS``, e.g. ``'sqrt'``);
         with a transform, ``eps`` and ``center`` are in transformed units and
         transform-aware consumers (``differentiate(fd_transform=True)``)
         take derivatives w.r.t. the transformed variable.
@@ -1015,9 +1087,12 @@ class Parameter(Variable):
             LaTeX string (without surrounding $).
         fixed : bool, optional
             Whether the parameter is fixed. Defaults to True when no prior/ref given.
-        derived : bool or str
-            False (default), True, 'best' or 'marg' (solved), or an expression string using
-            {param_name} placeholders (e.g. '{omega_m} * {h}**2').
+        derived : bool, str or Calculator
+            False (default), True (an output, computed by the calculator holding it), 'best' or 'marg' (solved), an expression
+            of the names in *depends* (e.g. ``'b1p / template.sigma8'``), or the calculator that computes this parameter: it sets
+            ``.value`` when it runs, before any calculator reading the parameter does (``param.update(derived=self)`` in its
+            constructor).  :meth:`update` with a computed ``derived`` (True, an expression, a calculator) drops the prior (flat,
+            adding nothing), unless *prior* is given with it.
         shape : tuple or None
             Array shape; () for scalars. None (default) infers shape from value when provided,
             falling back to () when value is absent.
@@ -1029,27 +1104,59 @@ class Parameter(Variable):
             Namespace prefix prepended to the parsed name.
         depends : dict or list, optional
             Dependencies for the derived expression: either a dict mapping placeholder
-            names to Parameter/Variable objects, or a list of Parameter/Variable objects
-            whose ``.name`` attribute is used as the placeholder name.
+            names to Parameter/Variable objects or calculators (whose attributes the expression reads, e.g. ``template.sigma8``),
+            or a list of Parameter/Variable objects whose ``.name`` attribute is used as the placeholder name.  A calculator
+            given here is a dependency of the graph, as if the calculators reading this parameter held it.
         """
+        def build_call_fn():
+            # The derived expression is compiled once into a callable of no argument, which reads the values of its depends.
+            depends = dict(self.depends)
+
+            # Parameter names may contain dots (e.g. "LRG_ell0.b1"), which are not valid
+            # Python identifiers. Substitute dots before compiling; restore mapping in locals.
+            safe_keys = {key: key.replace('.', '__dot__') for key in depends}
+            expression = self._derived
+            for key in sorted(safe_keys, key=len, reverse=True):
+                if '.' in key:
+                    expression = expression.replace(key, safe_keys[key])
+
+            code = compile(expression, '<derived>', 'eval')   # the Python builtin, not desilike's build
+            namespace = {'__builtins__': {}, 'np': np, 'jnp': jnp}
+
+            def call_fn(overrides=None):
+                # a Variable is read by value, a calculator as itself (its attributes are its outputs); *overrides* replace values by key
+                values = {key: dep.value if isinstance(dep, Variable) else dep for key, dep in depends.items()}
+                values.update(overrides or {})
+                return eval(code, namespace, {safe_keys[key]: value for key, value in values.items()})  # noqa: S307
+
+            try:
+                call_fn()
+            except NameError as exc:
+                raise NameError(f"derived expression {self._derived!r} references unknown name: {exc}") from exc
+            except Exception:
+                pass
+
+            return call_fn
+
         if isinstance(name, Parameter):
             self.__dict__.update(name.__dict__)
             self.depends = dict(name.depends)
             if isinstance(self._derived, str) and self._derived not in self._solved_values:
-                self._call_fn = self._build_call_fn()
+                self._call_fn = build_call_fn()
             else:
                 self._call_fn = None
             return
 
+        _set_declarer(self)
         # Parse full name: namespace kwarg (if any) prefixes the embedded namespace in name
         parts = str(name).split(NAMESPACE_SEP)
         basename = parts[-1]
-        embedded_ns = NAMESPACE_SEP.join(parts[:-1])
+        embedded_namespace = NAMESPACE_SEP.join(parts[:-1])
         if namespace:
-            ns = NAMESPACE_SEP.join(filter(None, [namespace, embedded_ns]))
+            full_namespace = NAMESPACE_SEP.join(filter(None, [namespace, embedded_namespace]))
         else:
-            ns = embedded_ns
-        self._name = NAMESPACE_SEP.join([ns, basename]) if ns else basename
+            full_namespace = embedded_namespace
+        self._name = NAMESPACE_SEP.join([full_namespace, basename]) if full_namespace else basename
         self._latex = latex
         self._call_fn = None  # set early so value setter guard works during __init__
 
@@ -1064,9 +1171,9 @@ class Parameter(Variable):
         # Value and shape: set shape first when explicit, then assign value.
         # When shape=None, infer from value; fall back to () when value is absent.
         if value is not None:
-            v = np.asarray(value)
-            self.shape = v.shape if shape is None else (tuple(shape) if shape else ())
-            self.value = float(v) if v.shape == () else v
+            array = np.asarray(value)
+            self.shape = array.shape if shape is None else (tuple(shape) if shape else ())
+            self.value = float(array) if array.shape == () else array
         else:
             self.shape = () if shape is None else (tuple(shape) if shape else ())
             if self.prior.is_proper():
@@ -1095,18 +1202,19 @@ class Parameter(Variable):
             self.depends = dict(depends)
         else:
             self.depends = {dep.name: dep for dep in depends}
+        self._writer = derived if isinstance(derived, Node) and not isinstance(derived, Variable) else None
         if isinstance(derived, str):
             self._derived = derived
-            self._call_fn = self._build_call_fn() if derived not in self._solved_values else None
+            self._call_fn = build_call_fn() if derived not in self._solved_values else None
         else:
             self._derived = bool(derived)
             self._call_fn = None
         for attr in ('prior', 'ref'):
-            p = getattr(self, attr)
-            if p.shape is None:
-                setattr(self, attr, p.clone(shape=self.shape))
-            elif p.shape != self.shape:
-                raise ValueError(f'{attr} shape {p.shape} inconsistent with parameter shape {self.shape}')
+            distribution = getattr(self, attr)
+            if distribution.shape is None:
+                setattr(self, attr, distribution.clone(shape=self.shape))
+            elif distribution.shape != self.shape:
+                raise ValueError(f'{attr} shape {distribution.shape} inconsistent with parameter shape {self.shape}')
         # Finite-difference spec: None (defaults), a dict of ParameterFiniteDifference
         # fields, or a ParameterFiniteDifference instance.
         if fd is None:
@@ -1128,37 +1236,14 @@ class Parameter(Variable):
     # ── value setter override: block direct assignment on derived-expression params ──
 
     @Variable.value.setter
-    def value(self, v):
+    def value(self, value):
         if self._call_fn is not None:
             raise AttributeError(f"'{self._name}': cannot set value on a parameter with a derived expression; use update(value=...)")
-        Variable.value.fset(self, v)
+        Variable.value.fset(self, value)
 
-    def _build_call_fn(self):
-        """Compile the derived expression once into a no-arg callable that reads dep.value."""
-        _deps = dict(self.depends)
-
-        # Parameter names may contain dots (e.g. "LRG_ell0.b1"), which are not valid
-        # Python identifiers. Substitute dots before compiling; restore mapping in locals.
-        _safe_keys = {k: k.replace('.', '__dot__') for k in _deps}
-        expr = self._derived
-        for k in sorted(_safe_keys, key=len, reverse=True):
-            if '.' in k:
-                expr = expr.replace(k, _safe_keys[k])
-
-        code = compile(expr, '<derived>', 'eval')   # the Python builtin, not desilike's build
-        _ns = {'__builtins__': {}, 'np': np, 'jnp': jnp}
-
-        def _fn():
-            return eval(code, _ns, {_safe_keys[k]: dep.value for k, dep in _deps.items()})  # noqa: S307
-
-        try:
-            _fn()
-        except NameError as exc:
-            raise NameError(f"derived expression {self._derived!r} references unknown name: {exc}") from exc
-        except Exception:
-            pass
-
-        return _fn
+    def _dependencies(self):
+        # an expression depends on the Variables it reads and on the calculators it reads as themselves (``template.sigma8``)
+        return list(self.depends.values()) if self._call_fn is not None else super()._dependencies()
 
     def __call__(self):
         """Evaluate derived expression (if any), set and return self.value."""
@@ -1197,11 +1282,20 @@ class Parameter(Variable):
     # ── cloning / serialisation ───────────────────────────────────────────────
 
     def update(self, **kwargs):
-        """Re-initialize in-place with overridden attributes; value= bypasses the derived-expression guard."""
-        state = self.__getstate__()
-        state.update(kwargs)
-        self.__init__(**state)
-        return self
+        """Re-initialize in-place with overridden attributes; value= bypasses the derived-expression guard.
+
+        Outside the constructor of the calculator that declares this parameter, the fields given are the user's settings, a namespace
+        included: an ``update()`` of that calculator keeps them, while its other fields follow the new declaration. A ``namespace`` given
+        replaces the current one; ``name`` and ``basename`` are fixed by the declaration and refused.
+
+        A computed ``derived`` (True, an expression, a calculator) makes the parameter no longer sampled: its prior is the one given
+        with it, none by default.  The prior it was declared with would otherwise apply to its computed value, on top of the priors
+        of what it is computed from.
+        """
+        derived = kwargs.get('derived', False)
+        if derived is True or (isinstance(derived, Node) and not isinstance(derived, Variable)) or (isinstance(derived, str) and derived not in self._solved_values):
+            kwargs.setdefault('prior', None)   # the prior becomes flat, adding nothing; `fixed` is left alone, as a calculator may branch on it
+        return super().update(**kwargs)
 
     def clone(self, **kwargs):
         """Return a copy with selected attributes overridden.
@@ -1210,11 +1304,15 @@ class Parameter(Variable):
         """
         state = self.__getstate__()
         if 'namespace' in kwargs:
-            ns = kwargs.pop('namespace')
+            namespace = kwargs.pop('namespace')
             state['name'] = self.basename  # strip current namespace
-            kwargs['namespace'] = ns
+            kwargs['namespace'] = namespace
         state.update(kwargs)
-        return Parameter(**state)
+        clone = Parameter(**state)
+        clone._user_fields = self._user_fields
+        if _NAME_FIELDS.isdisjoint(kwargs):
+            clone._declared_name = self._declared_name
+        return clone
 
     def __copy__(self):
         new = object.__new__(self.__class__)
@@ -1231,10 +1329,11 @@ class Parameter(Variable):
             'ref': self.ref if to_file else self.ref.__getstate__(),
             'latex': self._latex,
             'fixed': self.fixed,
-            'derived': self._derived,
+            'derived': self._writer if self._writer is not None and not to_file else self._derived,
             'shape': list(self.shape) if to_file else self.shape,
             'fd': self._fd if to_file else self._fd.__getstate__(),
-            'depends': {k: dep.name for k, dep in self.depends.items()} if to_file else dict(self.depends),
+            # a calculator is not written to file (an expression reading one is left as stored when read back)
+            'depends': {key: dep.name if isinstance(dep, Variable) else None for key, dep in self.depends.items()} if to_file else dict(self.depends),
         }
         if to_file:
             file_state = {'attrs': {'meta': json.dumps({'__class__': 'Parameter', **state}, cls=ParameterEncoder)}}
@@ -1250,7 +1349,23 @@ class Parameter(Variable):
             raw = state['attrs'].get('meta', '{}')
             if isinstance(raw, bytes):
                 raw = raw.decode()
-            meta = json.loads(raw, object_hook=_parameter_object_hook)
+            def object_hook(fields):
+                # ParameterPrior and ParameterFiniteDifference are rebuilt from their JSON fields.
+                if fields.get('__class__') == 'ParameterFiniteDifference':
+                    fields = dict(fields)
+                    fields.pop('__class__')
+                    return ParameterFiniteDifference(**fields)
+                if fields.get('__class__') == 'ParameterPrior':
+                    fields = dict(fields)
+                    fields.pop('__class__')
+                    if fields.get('limits') is not None:
+                        fields['limits'] = tuple(fields['limits'])   # __init__ maps None to +-inf
+                    if fields.get('shape') is not None:
+                        fields['shape'] = tuple(fields['shape'])
+                    return ParameterPrior(**fields)
+                return fields
+
+            meta = json.loads(raw, object_hook=object_hook)
             fd = meta.get('fd')
             if fd is None:
                 # legacy file keys; a 3-tuple fd_eps is (center, eps_below, eps_above)
@@ -1293,17 +1408,6 @@ class Parameter(Variable):
         return f'Parameter({self._name!r}, {"fixed" if self.fixed else "varied"})'
 
 
-def _cumsize_params(params):
-    """Return the cumulative flat-vector offsets of *params*, as an ``(len(params) + 1,)`` array.
-
-    Entry *i* is where parameter *i* starts in a flat parameter vector, so a parameter's
-    slice is ``[cumsize[i]:cumsize[i + 1]]`` and ``cumsize[-1]`` is the total width.
-    Written as an array rather than a running offset so that it can be used inside a
-    comprehension.
-    """
-    return np.cumsum([0] + [param.size for param in params])
-
-
 def _flat_to_dict(sample, varied_params):
     """Convert a flat ``(ndim,)`` array to a ``{name: shaped_array}`` dict.
 
@@ -1319,18 +1423,12 @@ def _flat_to_dict(sample, varied_params):
         scalar when ``param.shape`` is empty.  The values keep the dtype of
         *sample* (so this stays JAX-traceable when *sample* is a tracer).
     """
-    cumsize = _cumsize_params(varied_params)
+    cumsize = np.cumsum([0] + [param.size for param in varied_params])
     result = {}
-    for i, param in enumerate(varied_params):
-        chunk = sample[cumsize[i]:cumsize[i + 1]]
+    for param_idx, param in enumerate(varied_params):
+        chunk = sample[cumsize[param_idx]:cumsize[param_idx + 1]]
         result[param.name] = chunk.reshape(param.shape) if param.shape else chunk[0]
     return result
-
-
-def _dict_to_flat(sample, varied_params):
-    """Inverse of :func:`_flat_to_dict`: ``{name: value}`` -> flat ``(ndim,)`` JAX array, in the
-    order of *varied_params*."""
-    return jnp.concatenate([jnp.atleast_1d(jnp.ravel(jnp.asarray(sample[param.name]))) for param in varied_params])
 
 
 @register_type
@@ -1353,55 +1451,64 @@ class VariableCollection:
         if isinstance(data, VariableCollection):
             self._data = list(data._data)
             return
+        variables = []
         if isinstance(data, list):
             for item in data:
                 if isinstance(item, Variable):
-                    self.set(item)
+                    variables.append(item)
                 elif isinstance(item, dict):
-                    self.set(Parameter(**item))
+                    variables.append(Parameter(**item))
                 else:
                     raise ValueError(f'Cannot interpret {item!r} as Variable')
-            return
-        if isinstance(data, dict):
-            for name, conf in data.items():
-                if isinstance(conf, Variable):
-                    self.set(conf)
-                elif isinstance(conf, dict):
-                    self.set(Parameter(name=name, **conf))
+        elif isinstance(data, dict):
+            for name, config in data.items():
+                if isinstance(config, Variable):
+                    variables.append(config)
+                elif isinstance(config, dict):
+                    variables.append(Parameter(name=name, **config))
                 else:
                     # scalar or array value: backward-compatible {'omega_m': 0.3}
-                    self.set(Parameter(name=name, value=conf))
-            return
-        raise ValueError(f'Cannot construct VariableCollection from {type(data).__name__}')
+                    variables.append(Parameter(name=name, value=config))
+        else:
+            raise ValueError(f'Cannot construct VariableCollection from {type(data).__name__}')
+        # This does what `set` does for each in turn (a same-named variable replaces the earlier one, in its position) without the linear
+        # scan of `set`, so building a collection is linear in its size.
+        positions = {}
+        for variable in variables:
+            if variable.name in positions:
+                self._data[positions[variable.name]] = variable
+            else:
+                positions[variable.name] = len(self._data)
+                self._data.append(variable)
 
     def set(self, param):
         """Insert or replace a variable by name."""
         if not isinstance(param, Variable):
             raise ValueError(f'{param!r} is not a Variable')
-        for i, p in enumerate(self._data):
-            if p.name == param.name:
-                self._data[i] = param
+        for param_idx, existing in enumerate(self._data):
+            if existing.name == param.name:
+                self._data[param_idx] = param
                 return
         self._data.append(param)
 
     def __getitem__(self, key):
         if isinstance(key, int):
             return self._data[key]
-        for p in self._data:
-            if p.name == key:
-                return p
+        for param in self._data:
+            if param.name == key:
+                return param
         raise KeyError(f'Variable {key!r} not found')
 
     def get(self, key, default=None):
         """Return the variable named *key*, or *default* if not found (dict-like; no int/wildcard support)."""
-        for p in self._data:
-            if p.name == key:
-                return p
+        for param in self._data:
+            if param.name == key:
+                return param
         return default
 
     def __contains__(self, item):
         name = item.name if isinstance(item, Variable) else str(item)
-        return any(p.name == name for p in self._data)
+        return any(param.name == name for param in self._data)
 
     def __iter__(self):
         return iter(self._data)
@@ -1412,8 +1519,8 @@ class VariableCollection:
     def names(self, **kwargs):
         """Return list of variable names, optionally after select(**kwargs)."""
         if kwargs:
-            return [p.name for p in self.select(**kwargs)]
-        return [p.name for p in self._data]
+            return [param.name for param in self.select(**kwargs)]
+        return [param.name for param in self._data]
 
     def select(self, **kwargs):
         """Return new collection containing variables whose attributes match all kwargs.
@@ -1433,14 +1540,14 @@ class VariableCollection:
         result = type(self)()
         result._data = []
         allnames_cache = {}  # cached per string attribute key
-        for p in self._data:
+        for param in self._data:
             match = True
             for key, value in kwargs.items():
-                param_value = getattr(p, key, None)
+                param_value = getattr(param, key, None)
                 if key in _name_attrs:
                     # Build the per-key candidate list once
                     if key not in allnames_cache:
-                        allnames_cache[key] = [getattr(q, key, None) for q in self._data]
+                        allnames_cache[key] = [getattr(other, key, None) for other in self._data]
                     candidates = allnames_cache[key]
                     matched_names = find_names(candidates, value)
                     key_match = param_value in matched_names
@@ -1448,30 +1555,30 @@ class VariableCollection:
                     key_match = (value == param_value)
                     if not key_match:
                         try:
-                            key_match = any(v == param_value for v in value)
+                            key_match = any(option == param_value for option in value)
                         except TypeError:
                             pass
                 if not key_match:
                     match = False
                     break
             if match:
-                result._data.append(p)
+                result._data.append(param)
         return result
 
     def __add__(self, other):
         """Merge two collections; variables in other override those with the same name."""
         result = VariableCollection(self)
-        for p in VariableCollection(other):
-            result.set(p)
+        for param in VariableCollection(other):
+            result.set(param)
         return result
 
     def __sub__(self, other):
         """Return collection with variables from other removed."""
         other = VariableCollection(other)
         result = VariableCollection()
-        for p in self._data:
-            if p not in other:
-                result._data.append(p)
+        for param in self._data:
+            if param not in other:
+                result._data.append(param)
         return result
 
     def __repr__(self):
@@ -1496,9 +1603,9 @@ class VariableCollection:
         state = {}
         if to_file:
             state['attrs'] = {'__class__': self._name}
-            state['__names__'] = np.array([p.name for p in self._data])
-        for p in self._data:
-            state[p.name] = p.__getstate__(to_file=to_file)
+            state['__names__'] = np.array([variable.name for variable in self._data])
+        for variable in self._data:
+            state[variable.name] = variable.__getstate__(to_file=True) if to_file else variable._record_state()
         return state
 
     def __setstate__(self, state):
@@ -1508,56 +1615,56 @@ class VariableCollection:
 
         # Determine ordered names
         if is_file:
-            names = [str(n) for n in state.get('__names__', [])]
+            names = [str(name) for name in state.get('__names__', [])]
         else:
-            names = [k for k in state if k not in ('__names__', 'attrs')]
+            names = [key for key in state if key not in ('__names__', 'attrs')]
 
         # Helper: determine Variable vs Parameter from a sub-state
-        def _is_parameter(pstate):
-            if 'attrs' in pstate:
-                raw = pstate['attrs'].get('meta', '{}')
+        def is_parameter(param_state):
+            if 'attrs' in param_state:
+                raw = param_state['attrs'].get('meta', '{}')
                 if isinstance(raw, bytes):
                     raw = raw.decode()
                 return json.loads(raw).get('__class__') == 'Parameter'
-            return 'prior' in pstate
+            return 'prior' in param_state
 
         # First pass: build objects (depends left empty for file format)
         params_by_name = {}
         for name in names:
-            pstate = state[name]
-            cls = Parameter if _is_parameter(pstate) else Variable
-            p = cls.__new__(cls)
-            p.__setstate__(pstate)
-            params_by_name[p.name] = p
+            param_state = state[name]
+            cls = Parameter if is_parameter(param_state) else Variable
+            param = cls.__new__(cls)
+            param.__setstate__(param_state)
+            params_by_name[param.name] = param
 
         # Second pass: resolve depends (file format stores them as name-strings)
         if is_file:
             for name in names:
-                pstate = state[name]
-                if not _is_parameter(pstate):
+                param_state = state[name]
+                if not is_parameter(param_state):
                     continue
-                raw = pstate['attrs'].get('meta', '{}')
+                raw = param_state['attrs'].get('meta', '{}')
                 if isinstance(raw, bytes):
                     raw = raw.decode()
                 dep_names = json.loads(raw).get('depends', {})
                 if dep_names:
-                    resolved = {k: params_by_name[n] for k, n in dep_names.items() if n in params_by_name}
-                    if resolved:
+                    resolved = {key: params_by_name[dep_name] for key, dep_name in dep_names.items() if dep_name in params_by_name}
+                    if len(resolved) == len(dep_names):  # otherwise the expression stays uncompiled, at the value stored (e.g. one reading a calculator)
                         params_by_name[name].update(depends=resolved)
 
-        self._data = [params_by_name[n] for n in names if n in params_by_name]
+        self._data = [params_by_name[name] for name in names if name in params_by_name]
 
     def tree_flatten(self):
-        return [p._value for p in self._data], tuple(self._data)
+        return [param._value for param in self._data], tuple(self._data)
 
     @classmethod
     def tree_unflatten(cls, params, children):
         obj = cls.__new__(cls)
         obj._data = []
-        for param, val in zip(params, children):
+        for param, value in zip(params, children):
             new_param = param.__class__.__new__(param.__class__)
             new_param.__dict__.update(param.__dict__)
-            new_param._value = val
+            new_param._value = value
             obj._data.append(new_param)
         return obj
 
@@ -1593,17 +1700,17 @@ class VariableCollection:
 
 
 # VariableCollection is not a Node, so it does not auto-register via Node.__init_subclass__.
-jax.tree_util.register_pytree_node(VariableCollection, lambda vc: vc.tree_flatten(), VariableCollection.tree_unflatten)
+jax.tree_util.register_pytree_node(VariableCollection, lambda collection: collection.tree_flatten(), VariableCollection.tree_unflatten)
 
 
 
-def expand_dict(di, names):
+def expand_dict(mapping, names):
     """Expand a (possibly wildcard) dict to cover all *names*.
 
     Parameters
     ----------
-    di : dict, sequence, or scalar
-        Input mapping.  A bare scalar is treated as ``{'*': di}`` (applied to
+    mapping : dict, sequence, or scalar
+        Input mapping.  A bare scalar is treated as ``{'*': mapping}`` (applied to
         all names).  A sequence is zipped with *names*.  Wildcard ``*`` in
         keys matches any suffix.
     names : list of str
@@ -1621,15 +1728,15 @@ def expand_dict(di, names):
     >>> expand_dict({'a*': 2, 'b': 1}, ['a1', 'a2', 'b'])
     {'a1': 2, 'a2': 2, 'b': 1}
     """
-    toret = dict.fromkeys(names)
-    if isinstance(di, (list, tuple)):
-        di = dict(zip(names, di))
-    if not hasattr(di, 'items'):
-        di = {'*': di}
-    for template, value in di.items():
+    expanded = dict.fromkeys(names)
+    if isinstance(mapping, (list, tuple)):
+        mapping = dict(zip(names, mapping))
+    if not hasattr(mapping, 'items'):
+        mapping = {'*': mapping}
+    for template, value in mapping.items():
         for matched_name in find_names(names, template):
-            toret[matched_name] = value
-    return toret
+            expanded[matched_name] = value
+    return expanded
 
 
 def truncate_priors(params, ranges):

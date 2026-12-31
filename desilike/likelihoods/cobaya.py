@@ -2,8 +2,8 @@ r"""Generic adapter: wrap a cobaya ``Likelihood`` as a desilike ``Likelihood``.
 
 Rather than hand-porting each cobaya likelihood's physics to JAX (as
 ``desilike/likelihoods/cmb/camspec.py`` and ``desilike/likelihoods/bbn/__init__.py`` do),
-:class:`CobayaLikelihood` constructs the *unmodified* cobaya class standalone, translates
-its ``get_requirements()`` into calls to ``cosmo.add_requirements(...)``, and feeds it a
+:class:`CobayaLikelihood` constructs the *unmodified* cobaya class standalone, checks its
+``get_requirements()`` against what the cosmology provides, and feeds it a
 :class:`_Provider` shim so its own ``logp()``/``calculate()`` runs as-is against a desilike
 :class:`~desilike.theories.primordial_cosmology.PrimordialCosmology`.
 
@@ -90,90 +90,6 @@ _DEFAULT_PARAM_MAP = {
 _UNSUPPORTED_COSMO_KEYS = {'lensed_scal_Cl', 'source_Cl', 'CAMBdata', 'angular_diameter_distance_2'}
 
 
-def _normalize_requirements(requirements):
-    """Normalize cobaya's ``get_requirements()`` return value to a plain dict."""
-    if not requirements:
-        return {}
-    if isinstance(requirements, dict):
-        return dict(requirements)
-    normalized = {}
-    for item in requirements:
-        if isinstance(item, str):
-            normalized[item] = None
-        else:
-            name, options = item
-            normalized[name] = options
-    return normalized
-
-
-def _convert_prior(cobaya_prior):
-    """Translate a cobaya prior/ref dict into desilike ``ParameterPrior`` kwargs.
-
-    cobaya's ``{dist: 'norm', loc:, scale:}`` already matches desilike's convention and is
-    passed through as-is; cobaya's flat ``{min: a, max: b}`` (no ``dist`` key) becomes
-    desilike's ``{limits: [a, b]}``.
-    """
-    if cobaya_prior is None:
-        return None
-    prior = dict(cobaya_prior)
-    if 'min' in prior or 'max' in prior:
-        prior['limits'] = [prior.pop('min', None), prior.pop('max', None)]
-    return prior
-
-
-def _params_from_cobaya(cobaya_params):
-    """Build a desilike ``VariableCollection`` from a cobaya Likelihood's own ``params`` dict."""
-    variables = []
-    for name, spec in (cobaya_params or {}).items():
-        if spec is None:
-            continue
-        if isinstance(spec, (int, float)):
-            variables.append(Parameter(name, value=float(spec), fixed=True))
-            continue
-        if not isinstance(spec, dict):
-            continue
-        value = spec.get('value')
-        if isinstance(value, str):
-            # cobaya lambda-expression derived parameter: not translated in this first
-            # version. Typically a pure output (not needed by logp), so just skip it here;
-            # if logp genuinely needs it as an input, the missing kwarg will raise clearly.
-            continue
-        if 'prior' in spec:
-            # cobaya allows a bare number as `ref`, meaning "start exactly here" (SP4A declares
-            # `Ecal: {prior: {min: 0.8, max: 1.2}, ref: 1.0}`). desilike has no zero-width
-            # reference distribution, so that becomes the parameter's value instead.
-            ref = spec.get('ref')
-            value = float(ref) if isinstance(ref, (int, float)) else None
-            variables.append(Parameter(name, prior=_convert_prior(spec['prior']),
-                                        ref=None if value is not None else _convert_prior(ref),
-                                        value=value, latex=spec.get('latex')))
-        elif value is not None:
-            variables.append(Parameter(name, value=float(value), fixed=True, latex=spec.get('latex')))
-        # else: derived-only output (e.g. {'derived': True}), or a bare renamed alias --
-        # not needed as a logp input, skip.
-    return VariableCollection(variables)
-
-
-def _translate_of(name):
-    """Translate a single cobaya Pk/sigma_R variable name to its cosmoprimo ``of`` name."""
-    return _OF_NAME_MAP.get(name, name)
-
-
-def _first_vars_pair(vars_pairs):
-    """Extract a single (translated) ``of`` pair from cobaya's ``vars_pairs`` list.
-
-    cobaya's default (``vars_pairs`` empty/``None``) is the total-matter auto-spectrum;
-    cross-spectra (e.g. ``('delta_tot', 'theta_cb')``) are supported, multiple pairs in a
-    single requirement are not (core-subset scope).
-    """
-    if not vars_pairs:
-        vars_pairs = [['delta_tot', 'delta_tot']]
-    if len(vars_pairs) > 1:
-        raise NotImplementedError(f'Multiple vars_pairs in a single requirement are not supported yet: {vars_pairs!r}.')
-    var_a, var_b = vars_pairs[0]
-    return (_translate_of(var_a), _translate_of(var_b))
-
-
 def _apply_cl_units(cl, ells, ell_factor, units):
     """Apply cobaya's ell-factor and CMB-unit conversion to a raw (dimensionless) Cl dict; the spectra it serves only (an emulated
     cosmology without a BB network serves no 'bb': a likelihood reading it fails, rather than reading zeros)."""
@@ -205,9 +121,6 @@ class _Provider:
     def __init__(self, wrapper):
         self._wrapper = wrapper
         self.cosmo = wrapper.cosmo
-
-    def _h(self):
-        return float(np.asarray(self.cosmo['h']))
 
     def get_Cl(self, ell_factor=False, units='FIRASmuK2'):
         wrapper = self._wrapper
@@ -241,7 +154,7 @@ class _Provider:
     def get_Hubble(self, z, units='km/s/Mpc'):
         z = np.atleast_1d(z)
         efunc = np.asarray(self.cosmo.get_background().efunc(z))
-        H = 100. * self._h() * efunc  # km/s/Mpc
+        H = 100. * float(self.cosmo['h']) * efunc  # km/s/Mpc
         if units == 'km/s/Mpc':
             return H
         if units == '1/Mpc':
@@ -250,14 +163,14 @@ class _Provider:
 
     def get_angular_diameter_distance(self, z):
         z = np.atleast_1d(z)
-        d_m = np.asarray(self.cosmo.get_background().comoving_transverse_distance(z)) / self._h()  # Mpc
+        d_m = np.asarray(self.cosmo.get_background().comoving_transverse_distance(z)) / float(self.cosmo['h'])  # Mpc
         return d_m / (1. + z)
 
     def get_comoving_radial_distance(self, z):
         z = np.atleast_1d(z)
         # Flat universe (desilike's cosmology requirements assume flat): comoving radial ==
         # comoving transverse.
-        return np.asarray(self.cosmo.get_background().comoving_transverse_distance(z)) / self._h()  # Mpc
+        return np.asarray(self.cosmo.get_background().comoving_transverse_distance(z)) / float(self.cosmo['h'])  # Mpc
 
     def get_sigma8_z(self, z):
         z = np.atleast_1d(z)
@@ -281,8 +194,8 @@ class _Provider:
 
     def get_Pk_grid(self, var_pair=('delta_tot', 'delta_tot'), nonlinear=True):
         wrapper = self._wrapper
-        of_pair = (_translate_of(var_pair[0]), _translate_of(var_pair[1]))
-        h = self._h()
+        of_pair = (_OF_NAME_MAP.get(var_pair[0], var_pair[0]), _OF_NAME_MAP.get(var_pair[1], var_pair[1]))
+        h = float(self.cosmo['h'])
         rows = [np.asarray(self.cosmo.get_fourier().pk(of=of_pair, z=float(z), k=wrapper._pk_k_grid_hmpc))
                 for z in wrapper._pk_zs]
         pk_hmpc3 = np.stack(rows, axis=0)  # (nz, nk), (Mpc/h)^3
@@ -308,8 +221,8 @@ class _Provider:
         # cobaya's own provider interface method name; cosmoprimo's matching method is
         # Fourier.sigma_rz(r, z, of=...), registered here as 'fourier.sigma_rz'.
         wrapper = self._wrapper
-        of_pair = (_translate_of(var_pair[0]), _translate_of(var_pair[1]))
-        h = self._h()
+        of_pair = (_OF_NAME_MAP.get(var_pair[0], var_pair[0]), _OF_NAME_MAP.get(var_pair[1], var_pair[1]))
+        h = float(self.cosmo['h'])
         rows = [np.asarray(self.cosmo.get_fourier().sigma_rz(z=float(z), r=wrapper._sigma_r_grid_hmpc, of=of_pair))
                 for z in wrapper._sigma_r_zs]
         sigma_r = np.stack(rows, axis=0)  # (nz, nR)
@@ -318,11 +231,11 @@ class _Provider:
 
     def get_param(self, param):
         if not isinstance(param, str):
-            return [self.get_param(p) for p in param]
+            return [self.get_param(name) for name in param]
         method_key, static_kwargs, needs_mpc_over_h_to_mpc = self._wrapper._derived_param_reqs[param]
-        value = float(np.asarray(self.cosmo.get(method_key, **static_kwargs)))
+        value = float(self.cosmo.get(method_key, **static_kwargs))
         if needs_mpc_over_h_to_mpc:
-            value = value / self._h()
+            value = value / float(self.cosmo['h'])
         return value
 
 
@@ -363,16 +276,77 @@ class CobayaLikelihood(Likelihood):
             cosmo = CosmoprimoCosmology(engine='camb', fiducial='DESI')
         self.cosmo = cosmo  # Calculator dep; _trace_graph discovers it from __dict__
         self._param_map = {**_DEFAULT_PARAM_MAP, **(param_map or {})}
-        vc = _params_from_cobaya(getattr(self._cobaya_like, 'params', None))
+
+        def convert_prior(cobaya_prior):
+            # Translate a cobaya prior / ref dict into desilike prior arguments. cobaya's ``{dist: 'norm', loc:, scale:}`` matches
+            # desilike's convention already and is passed through as is; cobaya's flat ``{min: a, max: b}`` (no ``dist`` key) becomes
+            # desilike's ``{limits: [a, b]}``.
+            if cobaya_prior is None:
+                return None
+            prior = dict(cobaya_prior)
+            if 'min' in prior or 'max' in prior:
+                prior['limits'] = [prior.pop('min', None), prior.pop('max', None)]
+            return prior
+
+        # The desilike parameters of the cobaya likelihood's own ``params`` dict.
+        variables = []
+        for name, spec in (getattr(self._cobaya_like, 'params', None) or {}).items():
+            if spec is None:
+                continue
+            if isinstance(spec, (int, float)):
+                variables.append(Parameter(name, value=float(spec), fixed=True))
+                continue
+            if not isinstance(spec, dict):
+                continue
+            value = spec.get('value')
+            if isinstance(value, str):
+                # cobaya lambda-expression derived parameter: not translated in this first
+                # version. Typically a pure output (not needed by logp), so just skip it here;
+                # if logp genuinely needs it as an input, the missing kwarg will raise clearly.
+                continue
+            if 'prior' in spec:
+                # cobaya allows a bare number as `ref`, meaning "start exactly here" (SP4A declares
+                # `Ecal: {prior: {min: 0.8, max: 1.2}, ref: 1.0}`). desilike has no zero-width
+                # reference distribution, so that becomes the parameter's value instead.
+                ref = spec.get('ref')
+                value = float(ref) if isinstance(ref, (int, float)) else None
+                variables.append(Parameter(name, prior=convert_prior(spec['prior']),
+                                            ref=None if value is not None else convert_prior(ref),
+                                            value=value, latex=spec.get('latex')))
+            elif value is not None:
+                variables.append(Parameter(name, value=float(value), fixed=True, latex=spec.get('latex')))
+            # else: derived-only output (e.g. {'derived': True}), or a bare renamed alias --
+            # not needed as a logp input, skip.
+        variable_collection = VariableCollection(variables)
         if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
 
     def __post_init__(self, cobaya_cls, info=None, cosmo=None, params=None, param_map=None, packages_path=None):
-        requirements = _normalize_requirements(self._cobaya_like.get_requirements())
+        # cobaya's ``get_requirements()`` returns a dict, or a list of names and (name, options) pairs, made a plain dict here.
+        cobaya_requirements = self._cobaya_like.get_requirements()
+        requirements = {}
+        if isinstance(cobaya_requirements, dict):
+            requirements = dict(cobaya_requirements)
+        else:
+            for item in cobaya_requirements or []:
+                name, options = (item, None) if isinstance(item, str) else item
+                requirements[name] = options
         own_nuisance_names = set(getattr(self._cobaya_like, 'params', None) or {})
 
-        cosmo_requirements = {}
+        def first_vars_pair(vars_pairs):
+            # The single (translated) ``of`` pair of cobaya's ``vars_pairs`` list. cobaya's default (``vars_pairs`` empty or ``None``)
+            # is the total-matter auto-spectrum; cross-spectra (e.g. ``('delta_tot', 'theta_cb')``) are supported, several pairs in a
+            # single requirement are not.
+            if not vars_pairs:
+                vars_pairs = [['delta_tot', 'delta_tot']]
+            if len(vars_pairs) > 1:
+                raise NotImplementedError(f'Multiple vars_pairs in a single requirement are not supported yet: {vars_pairs!r}.')
+            var_a, var_b = vars_pairs[0]
+            return (_OF_NAME_MAP.get(var_a, var_a), _OF_NAME_MAP.get(var_b, var_b))
+
+        # The provider reads the cosmology at the redshifts and grids cobaya asks for; the build registers what it reads.
+        # What is kept here is what the provider needs to know: the multipole ranges, the Pk and sigma_R grids, the derived parameters.
         self._ellmax = None
         self._unlensed_ellmax = None
         self._need_lens_potential = False
@@ -388,36 +362,13 @@ class CobayaLikelihood(Likelihood):
                 ellmax = max(value.values())
                 if name == 'Cl':
                     self._ellmax = max(self._ellmax or 0, ellmax)
-                    cosmo_requirements.setdefault('harmonic.lensed_cl', []).append({'ellmax': self._ellmax})
                     if {spec.lower() for spec in value}.intersection({'pp', 'tp', 'ep', 'pt', 'pe'}):
                         self._need_lens_potential = True
-                        cosmo_requirements.setdefault('harmonic.lens_potential_cl', []).append({'ellmax': self._ellmax})
                 else:
                     self._unlensed_ellmax = max(self._unlensed_ellmax or 0, ellmax)
-                    cosmo_requirements.setdefault('harmonic.unlensed_cl', []).append({'ellmax': self._unlensed_ellmax})
                 continue
 
-            if name == 'Hubble':
-                cosmo_requirements.setdefault('background.efunc', []).append({'z': np.asarray(value['z'])})
-                continue
-
-            if name in ('angular_diameter_distance', 'comoving_radial_distance'):
-                cosmo_requirements.setdefault('background.comoving_transverse_distance', []).append({'z': np.asarray(value['z'])})
-                continue
-
-            if name == 'sigma8_z':
-                cosmo_requirements.setdefault('fourier.sigma8_z', []).append({'z': np.asarray(value['z']), 'of': 'delta_m'})
-                continue
-
-            if name == 'fsigma8':
-                z = np.asarray(value['z'])
-                cosmo_requirements.setdefault('fourier.sigma8_z', []).append({'z': z, 'of': 'delta_m'})
-                cosmo_requirements.setdefault('background.growth_rate', []).append({'z': z})
-                continue
-
-            if name in _OMEGA_NAME_MAP:
-                method_key = f'background.{_OMEGA_NAME_MAP[name]}'
-                cosmo_requirements.setdefault(method_key, []).append({'z': np.asarray(value['z'])})
+            if name in ('Hubble', 'angular_diameter_distance', 'comoving_radial_distance', 'sigma8_z', 'fsigma8') or name in _OMEGA_NAME_MAP:
                 continue
 
             if name in ('Pk_interpolator', 'Pk_grid'):
@@ -428,13 +379,13 @@ class CobayaLikelihood(Likelihood):
                         f"cobaya requirement {name!r} asked for a non-linear Pk, but desilike's "
                         "'fourier.pk' requirement only exposes the linear matter power spectrum; "
                         "not supported by CobayaLikelihood yet.")
-                pk_pairs.add(_first_vars_pair(value.get('vars_pairs')))
+                pk_pairs.add(first_vars_pair(value.get('vars_pairs')))
                 pk_zs = np.unique(np.concatenate([pk_zs, np.atleast_1d(value['z'])]))
                 pk_kmax_invmpc = max(pk_kmax_invmpc, float(value['k_max']))
                 continue
 
             if name == 'sigma_R':
-                sigma_r_pairs.add(_first_vars_pair(value.get('vars_pairs')))
+                sigma_r_pairs.add(first_vars_pair(value.get('vars_pairs')))
                 sigma_r_zs = np.unique(np.concatenate([sigma_r_zs, np.atleast_1d(value['z'])]))
                 sigma_r_Rs = np.concatenate([sigma_r_Rs, np.atleast_1d(value['R'])])
                 continue
@@ -445,7 +396,6 @@ class CobayaLikelihood(Likelihood):
             if value is None:
                 method_key, static_kwargs, needs_mpc_over_h_to_mpc = self._param_map.get(name, (f'params.{name}', {}, False))
                 self._derived_param_reqs[name] = (method_key, static_kwargs, needs_mpc_over_h_to_mpc)
-                cosmo_requirements.setdefault(method_key, []).append(dict(static_kwargs))
                 continue
 
             raise NotImplementedError(f'cobaya requirement {name!r} (value={value!r}) is not supported by CobayaLikelihood yet.')
@@ -457,9 +407,6 @@ class CobayaLikelihood(Likelihood):
             # than the exact (unknown) fiducial h.
             self._pk_k_grid_hmpc = np.geomspace(1e-5, max(pk_kmax_invmpc, 1e-4) / 0.4, 300)
             self._pk_zs = pk_zs
-            for of_pair in pk_pairs:
-                cosmo_requirements.setdefault('fourier.pk', []).append(
-                    {'of': of_pair, 'z': self._pk_zs, 'k': self._pk_k_grid_hmpc})
 
         if sigma_r_pairs:
             # Same generous-grid trick as Pk above, but in the opposite direction (R, not
@@ -469,18 +416,13 @@ class CobayaLikelihood(Likelihood):
             # for a downstream consumer that interpolates, not for one that exact-indexes.
             self._sigma_r_grid_hmpc = np.geomspace(0.3 * sigma_r_Rs.min(), 1.1 * sigma_r_Rs.max(), 60)
             self._sigma_r_zs = sigma_r_zs
-            for of_pair in sigma_r_pairs:
-                cosmo_requirements.setdefault('fourier.sigma_rz', []).append(
-                    {'of': of_pair, 'z': self._sigma_r_zs, 'r': self._sigma_r_grid_hmpc})
-
-        self.cosmo.add_requirements(cosmo_requirements)
 
     def __call__(self):
-        params_values = {name: float(np.asarray(param.value)) for name, param in self.params.items()}
+        params_values = {name: float(param.value) for name, param in self.params.items()}
         for cobaya_name, (method_key, static_kwargs, needs_mpc_over_h_to_mpc) in self._derived_param_reqs.items():
-            value = float(np.asarray(self.cosmo.get(method_key, **static_kwargs)))
+            value = float(self.cosmo.get(method_key, **static_kwargs))
             if needs_mpc_over_h_to_mpc:
-                value = value / float(np.asarray(self.cosmo['h']))
+                value = value / float(self.cosmo['h'])
             params_values[cobaya_name] = value
         self._cobaya_like.provider = _Provider(self)
         logp = self._cobaya_like.logp(**params_values)

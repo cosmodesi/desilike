@@ -109,10 +109,6 @@ class CMBAcousticPriorsLikelihood(GaussianLikelihood):
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(mean))
         self.precision = jnp.linalg.inv(jnp.asarray(covariance))
 
-    def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'thermodynamics.theta_star_noreion': None, 'params.omega_b': None,
-                                     'background.a_eq' if self._matter == 'a_eq' else 'params.omega_cdm': None})
-
     def __call__(self):
         omega_b = self.cosmo['omega_b']
         matter = self.cosmo.get_background().a_eq if self._matter == 'a_eq' else omega_b + self.cosmo['omega_cdm']

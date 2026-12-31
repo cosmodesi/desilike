@@ -44,9 +44,6 @@ class _BaseUnion3SNLikelihood(BaseSNLikelihood):
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(self.light_curve_params['mb']))
         self.precision = jnp.asarray(self.covariance)
 
-    def __post_init__(self, *args, **kwargs):
-        self.cosmo.add_requirements({'background.luminosity_distance': [{'z': self.light_curve_params['zcmb']}]})
-
     def __call__(self):
         z = self.light_curve_params['zcmb']
         dL = self.cosmo.get_background().luminosity_distance(z=z)
@@ -66,7 +63,7 @@ class _BaseUnion3SNLikelihood(BaseSNLikelihood):
 
         if installer.reinstall or not exists_path(data_fn):
             github = 'https://raw.githubusercontent.com/rubind/union3_release/master/'
-            download(github + cls.data_file, data_fn)
+            download(f'{github}{cls.data_file}', data_fn)
 
         installer.write({cls.installer_section: {'data_dir': data_dir}})
 

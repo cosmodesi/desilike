@@ -26,9 +26,10 @@ def ypBBN_to_yhe(y_p):
 
 
 def delta_neff_init_from_final(neff, neff_nodes):
-    """LINX initial Delta N_eff giving final ``neff``: natural cubic spline through ``(neff_nodes, DELTA_NEFF_INIT_NODES)``, extrapolated past its ends."""
-    import interpax
-    return interpax.interp1d(neff, jnp.asarray(neff_nodes), jnp.asarray(DELTA_NEFF_INIT_NODES), method='cubic2', extrap=True)
+    """LINX initial Delta N_eff giving final ``neff``: not-a-knot C2 cubic spline through ``(neff_nodes, DELTA_NEFF_INIT_NODES)``, its end pieces continued
+    past its ends. Nodes given as numpy arrays make the spline's knot derivatives one product with a fixed matrix, not a solve."""
+    from cosmoprimo.jax import interp1d
+    return interp1d(neff, neff_nodes, np.asarray(DELTA_NEFF_INIT_NODES), method='cubic2')
 
 
 class LINXAbundances(Calculator):
@@ -95,11 +96,6 @@ class LINXAbundances(Calculator):
             for name in ('diffrax', 'optimistix'):
                 installer.pip(name, no_deps=False)
 
-    @staticmethod
-    def _reaction_names(nuclear_net):
-        from linx.nuclear import NuclearRates
-        return [reaction.name for reaction in NuclearRates(nuclear_net=nuclear_net).reactions]
-
     @classmethod
     def propose_params(cls, nuclear_net='key_PRIMAT_2023', dNeff_convention='final'):
         """Return the default :class:`~desilike.parameter.VariableCollection`: ``tau_n``, ``q_<reaction>``
@@ -114,11 +110,13 @@ class LINXAbundances(Calculator):
                              prior=dict(dist='norm', loc=const.tau_n, scale=const.sigma_tau_n),
                              ref=dict(dist='norm', loc=const.tau_n, scale=const.sigma_tau_n),
                              fd=dict(eps=const.sigma_tau_n), latex=r'\tau_n'))
-        for name in cls._reaction_names(nuclear_net):
-            params.set(Parameter(f'q_{name}', value=0., fixed=False,
+        from linx.nuclear import NuclearRates
+        # one rate rescaling per reaction of the network
+        for reaction in NuclearRates(nuclear_net=nuclear_net).reactions:
+            params.set(Parameter(f'q_{reaction.name}', value=0., fixed=False,
                                  prior=dict(dist='norm', loc=0., scale=1.),
                                  ref=dict(dist='norm', loc=0., scale=1.),
-                                 fd=dict(eps=0.5), latex=rf'q_{{\mathrm{{{name}}}}}'))
+                                 fd=dict(eps=0.5), latex=rf'q_{{\mathrm{{{reaction.name}}}}}'))
         return params
 
     def __init__(self, cosmo=None, nuclear_net='key_PRIMAT_2023', params=None, dNeff_convention='final',
@@ -137,7 +135,8 @@ class LINXAbundances(Calculator):
             proposed = proposed + params
         self.tau_n = proposed['tau_n']
         # in network order: LINX reads `nuclear_rates_q` positionally
-        self.q = [proposed[f'q_{name}'] for name in self._reaction_names(nuclear_net)]
+        from linx.nuclear import NuclearRates
+        self.q = [proposed[f'q_{reaction.name}'] for reaction in NuclearRates(nuclear_net=nuclear_net).reactions]
         if dNeff_convention == 'init':
             self.delta_neff_init = proposed['Delta_N_eff_init']
 
@@ -149,14 +148,11 @@ class LINXAbundances(Calculator):
         from linx.nuclear import NuclearRates
         self._dNeff_convention = dNeff_convention
         self._background = BackgroundModel(throw=throw)
-        self.cosmo.add_requirements({'params.omega_b': None})
-        if dNeff_convention == 'final':
-            self.cosmo.add_requirements({'params.N_eff': None})
+        if dNeff_convention == 'final' and getattr(self, '_neff_nodes', None) is None:
             # final N_eff of the installed LINX at DELTA_NEFF_INIT_NODES; a build re-runs __post_init__
             # on the same instance, so solve only the first time
-            if getattr(self, '_neff_nodes', None) is None:
-                self._neff_nodes = np.array([float(self._background(jnp.asarray(delta_neff_init))[-1][-1])
-                                             for delta_neff_init in DELTA_NEFF_INIT_NODES])
+            self._neff_nodes = np.array([float(self._background(jnp.asarray(delta_neff_init))[-1][-1])
+                                         for delta_neff_init in DELTA_NEFF_INIT_NODES])
         self._abundance = AbundanceModel(NuclearRates(nuclear_net=nuclear_net), throw=throw)
         self._linx_kwargs = dict(linx_kwargs or {})
         self._omega_b_fid, self._tau_n_fid = const.Omegabh2, const.tau_n

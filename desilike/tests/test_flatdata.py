@@ -9,8 +9,9 @@ import numpy as np
 import pytest
 import jax
 import jax.numpy as jnp
+import lsstypes as types
 
-from desilike.base import GaussianLikelihood, Posterior, Prior, build, get_params
+from desilike.base import Calculator, GaussianLikelihood, SumLikelihood, Posterior, Prior, build, get_params
 from desilike.parameter import Parameter, Variable
 
 
@@ -151,27 +152,103 @@ def test_the_clustering_observables_own_their_data():
     assert moved == pytest.approx(-0.5 * 0.01 ** 2 / 1e-4, rel=1e-3)
 
 
-def test_marginalisation_uses_the_data_the_graph_was_built_with():
-    """Known limitation, asserted so it cannot change silently: analytic marginalisation reads
-    each Gaussian component's data once, when `Posterior` is constructed.  Overriding a data
-    Variable afterwards moves the plain chi-squared but not the marginalised solve, so a
-    synthetic vector wants a fresh `Posterior`."""
-    class _Marg(GaussianLikelihood):
+class _Slope(Calculator):
+    """amplitude * K: computed before the solve (stage i), as it reads no solved parameter."""
 
-        def __init__(self, offset=None, data=None):
-            self.offset = offset if offset is not None else Parameter(
-                'offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
-            self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(data))
-            self.precision = jnp.eye(len(data))
+    def __init__(self, amplitude):
+        self.amplitude = amplitude
 
-        def __call__(self):
-            self.flattheory = self.offset * jnp.ones(len(K))
-            return super().__call__()
+    def __call__(self):
+        self.line = self.amplitude.value * K
 
-    data = np.zeros(len(K))
-    graph = build(Posterior(_Marg(data=data), Prior()))
-    baseline = float(graph())
-    assert float(graph(**{'_Marg.flatdata': data + 1.})) == pytest.approx(baseline)
+    def tree_flatten(self):
+        return [self.line], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.line, = children
+        return obj
+
+
+class _Offset(GaussianLikelihood):
+    """An offset solved analytically (plus a slope, if given) against a registered data vector."""
+
+    def __init__(self, data=None, slope=None, name='offset'):
+        self.name = name
+        self.slope = slope
+        self.offset = Parameter(f'{name}.offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
+        self.flatdata = Variable(f'{name}.flatdata', value=jnp.asarray(data))
+        self.precision = jnp.eye(len(data))
+
+    def __call__(self):
+        self.flattheory = (0. if self.slope is None else self.slope.line) + self.offset * jnp.ones(len(K))
+        return super().__call__()
+
+
+class _Observable(Calculator):
+    """An observable owning its data Variable, as the clustering observables do: a slope, plus an offset solved analytically if
+    *solved*. :class:`ObservablesGaussianLikelihood` concatenates the observables' data at each call."""
+
+    def __init__(self, data, slope, solved=True, name='observed'):
+        self.name = name
+        self.slope = slope
+        self.data = types.ObservableLeaf(value=np.asarray(data, dtype='f8'))
+        self.flatdata = Variable(f'{name}.flatdata', value=jnp.asarray(data))
+        self.offset = Parameter(f'{name}.offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.)) if solved else None
+
+    def __call__(self):
+        self.flattheory = self.slope.line + (0. if self.offset is None else self.offset * jnp.ones(len(K)))
+
+    def tree_flatten(self):
+        return [self.flattheory], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.flattheory, = children
+        return obj
+
+
+def _marginalised(layout, shift=0.):
+    """The likelihood of *layout*, the data vector the test overrides shifted by *shift*, and that vector's name."""
+    from desilike.likelihoods import ObservablesGaussianLikelihood
+    data = np.linspace(-0.2, 0.3, len(K))
+    amplitude = Parameter('amplitude', value=1., prior={'limits': [0., 3.]})
+    if layout == 'solved only':
+        return _Offset(data + shift), 'offset.flatdata'
+    if layout == 'stage i':
+        return _Offset(data + K + shift, slope=_Slope(amplitude)), 'offset.flatdata'
+    if layout == 'unsolved component':
+        return SumLikelihood(_Offset(data), _Line(amplitude, data=data + K + shift, name='line')), 'line.flatdata'
+    if layout == 'observables':
+        observable = _Observable(data + K + shift, slope=_Slope(amplitude))
+        return ObservablesGaussianLikelihood(observable, covariance=np.eye(len(K))), 'observed.flatdata'
+    if layout == 'unsolved observables':
+        observable = _Observable(data + K + shift, slope=_Slope(amplitude), solved=False)
+        return SumLikelihood(_Offset(data), ObservablesGaussianLikelihood(observable, covariance=np.eye(len(K)))), 'observed.flatdata'
+    # two solves, one per arm, and the slope computed once for both
+    slope = _Slope(amplitude)
+    return SumLikelihood(_Offset(data + K, slope=slope, name='north'), _Offset(data + 1.1 * K + shift, slope=slope, name='south')), 'south.flatdata'
+
+
+@pytest.mark.parametrize('layout', ['solved only', 'stage i', 'unsolved component', 'observables', 'unsolved observables', 'two groups'])
+def test_marginalisation_reads_the_data_it_is_given(layout):
+    """A data vector overridden by name reaches the analytically marginalised posterior as it reaches the plain chi-squared: the
+    posterior and the solved parameters' values are those of a posterior built on that data, eager and jitted."""
+    likelihood, name = _marginalised(layout)
+    graph = build(Posterior(likelihood))
+    shift = 0.5 * np.cos(np.arange(len(K)))
+    shifted_data = jnp.asarray(get_params(likelihood)[name].value) + shift
+    reference_graph = build(Posterior(_marginalised(layout, shift=shift)[0]))
+    point = {} if layout == 'solved only' else {'amplitude': 1.2}
+    reference, reference_derived = reference_graph(point, return_derived=True)
+    assert not np.allclose(graph(point), reference)  # the shift moves the posterior
+    for transform in [lambda function: function, jax.jit]:
+        value, derived = transform(lambda vector: graph({**point, name: vector}, return_derived=True))(shifted_data)
+        assert np.allclose(value, reference, rtol=1e-10, atol=0.)
+        for solved in graph.params.select(solved=True).names():
+            assert np.allclose(derived[solved], reference_derived[solved], rtol=1e-10, atol=1e-12), solved
 
 
 def test_neither_the_data_nor_the_theory_can_reach_a_chain():

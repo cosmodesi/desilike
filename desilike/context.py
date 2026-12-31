@@ -1,45 +1,120 @@
-"""Local, reversible settings on built graphs: parameter values, priors, refs, and how constraints
-enter the posterior -- one context manager, :func:`override`, undone on exit (also on error), with no
-new :func:`~desilike.base.build`::
+"""Local, reversible settings on built graphs. One context manager, :func:`override`, sets parameter values, priors, refs, which
+parameters are fixed, how the solved ones are solved, how constraints enter the posterior and whether calculators run snapped; it
+undoes them on exit (also on error), with no new :func:`~desilike.base.build`::
 
     with desilike.override(posterior, value={'h': 0.68}, prior={'h': {'limits': [0.6, 0.8]}},
-                           ref={'b1': {'dist': 'norm', 'loc': 2., 'scale': 0.1}},
-                           constraints={'mode': 'soft', 'scale': {'LRG1.training_range': 0.01}}):
+                           ref={'b1': {'dist': 'norm', 'loc': 2., 'scale': 0.1}}, fixed={'n_s': True},
+                           solved={'sn0': 'best'}, constraints={'mode': 'soft', 'scale': {'LRG1.training_range': 0.01}}):
         profiler = Profiler(posterior, ...)
-        profiler.maximize()
+    profiler.maximize()
 
-Settings are read when a graph is traced.  A graph's own jitted function is cached per settings
-version, so a call under new settings retraces rather than reusing the old ones; a kernel
-(profiler, sampler) captures the constraint settings active when it is constructed and keeps them.
+Settings are read when a graph is traced. A function jitted outside an override (the graph's own, or the user's
+``jax.jit(posterior)``) is traced again inside it rather than answering from the old settings. A kernel (profiler, sampler) captures
+the settings active when it is constructed (:func:`capture`) and makes them active again whenever it evaluates (:func:`use_settings`),
+also after the :func:`override` it was constructed in has exited.
 """
 
 from __future__ import annotations
 
 import contextlib
 import fnmatch
+import itertools
 import threading
+import warnings
 
 import numpy as np
 import jax
 import jax.numpy as jnp
 
-_local = threading.local()
+class _SettingsState(threading.local):
+    """The settings active in a thread."""
+
+    def __init__(self):
+        #: The active :class:`Settings`, innermost last.
+        self.stack = []
+
+
+_local = _SettingsState()
 _MODES = ('hard', 'soft', None)
+_tokens = itertools.count(1)
+#: The default of ``constraints=`` / ``snap=``, which keeps the active settings.
+_UNSET = object()
+#: How many times graphs were invalidated (:func:`advance`), which is part of :func:`version`.
+_epoch = 0
+#: The jit cache key of JAX that holds :func:`version`, so that a function traced under other settings is traced again, and what sets its
+#: value outside any override (:func:`advance`): ``make_user_context`` sets local values only, its global value is set on the config it
+#: wraps (a private attribute). A JAX without them is said at import: only the graphs' own jitted functions are then traced again.
+_jit_key = jax.make_user_context(default_value=(_epoch,)) if hasattr(jax, 'make_user_context') else None
+_set_jit_key_global = getattr(getattr(_jit_key, '_obj', None), 'set_global', None)
+if _set_jit_key_global is None:
+    warnings.warn(f'this JAX ({jax.__version__}) has no jax.make_user_context with a global value desilike can set: a jax.jit wrapping a graph '
+                  '(yours, or a sampler\'s) and traced before an override, an update() or a param.update() keeps the settings and the tree it was '
+                  'traced with, rather than being traced again or refusing to run. The graphs called directly are not affected.')
 
 
-def _stack():
-    if not hasattr(_local, 'stack'):
-        _local.stack = []
-    return _local.stack
+class Settings:
+    """What one :func:`override` sets: parameter attributes, how constraints enter the posterior, and whether calculators run
+    snapped (as around it when not given).
+
+    Its token identifies it in :func:`version`, so that making the same settings active again (a kernel does, around each
+    evaluation) finds what was traced under them.
+
+    Parameters
+    ----------
+    edits : sequence of tuple, default=()
+        The ``(parameter, attribute, value)`` to set, in order.
+    constraints : str, dict or None, optional
+        How constraints enter the posterior, as in :func:`override`. If not given, the active settings stay.
+    snap : bool, optional
+        Whether calculators run snapped in traced graphs. If not given, the active setting stays.
+    """
+
+    __slots__ = ('constraints', 'edits', 'snap', 'token')
+
+    def __init__(self, edits=(), constraints=_UNSET, snap=_UNSET):
+        self.token = next(_tokens)
+        self.edits = tuple(edits)   # (parameter, attribute, value), in order
+        self.constraints = None if constraints is _UNSET else _normalize_constraints(constraints)
+        if snap is not _UNSET and not isinstance(snap, (bool, np.bool_)):
+            raise TypeError(f'snap must be True or False, not {snap!r}')
+        self.snap = None if snap is _UNSET else bool(snap)
+
+    def __hash__(self):
+        return self.token
+
+    def __eq__(self, other):
+        return self is other
+
+
+def active_settings():
+    """The active :class:`Settings`, innermost last.
+
+    Returns
+    -------
+    settings : tuple of Settings
+    """
+    return tuple(_local.stack)
 
 
 def version():
-    """Counter bumped by every :func:`constraints` / :func:`override` entry and exit; keys jit caches."""
-    return getattr(_local, 'version', 0)
+    """The active settings, after the number of graph invalidations, as a hashable key. It keys the graphs' jit caches and the eager
+    node caches.
+
+    Returns
+    -------
+    version : tuple
+        ``(epoch,)`` outside any override, followed by the token of each active :class:`Settings`.
+    """
+    return (_epoch,) + tuple(settings.token for settings in _local.stack)
 
 
-def _bump():
-    _local.version = version() + 1
+def advance():
+    """Change :func:`version` for good, when a graph is invalidated (a node reconfigured or superseded by a later build, a parameter
+    updated). Called again, the graph is traced again, also through a ``jax.jit`` of it traced before, and refuses to run."""
+    global _epoch
+    _epoch += 1
+    if _set_jit_key_global is not None:
+        _set_jit_key_global((_epoch,))
 
 
 def _normalize_constraints(settings):
@@ -62,30 +137,95 @@ def _normalize_constraints(settings):
 
 
 def current_constraints():
-    """The innermost active constraint settings, or ``None`` outside any context."""
-    stack = _stack()
-    return stack[-1] if stack else None
+    """The innermost active constraint settings, or ``None`` when no active settings name any."""
+    for settings in reversed(_local.stack):
+        if settings.constraints is not None:
+            return settings.constraints
+    return None
+
+
+def current_snap():
+    """Whether calculators run snapped in traced graphs.
+
+    Returns
+    -------
+    snap : bool
+        The innermost active setting, ``True`` when none sets it.
+    """
+    for settings in reversed(_local.stack):
+        if settings.snap is not None:
+            return settings.snap
+    return True
 
 
 def resolve_constraints(default):
-    """The active settings if any, else *default* (a mode or settings dict): what a kernel captures at construction."""
+    """The active constraint settings if any, else *default* (a mode or settings dict)."""
     current = current_constraints()
     return dict(current) if current is not None else _normalize_constraints(default)
 
 
+def capture(default_constraints):
+    """The active settings, for a kernel to make active again around each evaluation (:func:`use_settings`).
+
+    Parameters
+    ----------
+    default_constraints : str or dict
+        The constraint settings (a mode or settings dict) unless an active :func:`override` sets them.
+
+    Returns
+    -------
+    settings : tuple of Settings
+    """
+    captured = tuple(_local.stack)
+    if current_constraints() is None:
+        captured += (Settings(constraints=default_constraints),)
+    return captured
+
+
 @contextlib.contextmanager
-def use_constraints(settings, bump=False):
-    """Make *settings* active.  Used inside traced kernel objectives (``bump=False``: no jit-cache churn)."""
-    settings = _normalize_constraints(settings)
-    _stack().append(settings)
-    if bump:
-        _bump()
+def use_settings(*settings):
+    """Make *settings* active on top of those already: set their parameter attributes, restored on exit (also on error).
+
+    It does nothing when exactly these are active already, as in a kernel method called from another.
+
+    Parameters
+    ----------
+    *settings : Settings
+        The settings to make active, in order.
+    """
+    stack = _local.stack
+    if tuple(stack) == settings:
+        yield
+        return
+    saved, depth = [], len(stack)
     try:
-        yield settings
+        for record in settings:
+            for param, attribute, value in record.edits:
+                saved.append((param, attribute, getattr(param, attribute)))
+                setattr(param, attribute, value)
+            stack.append(record)
+        with _jit_key(version()) if _jit_key is not None else contextlib.nullcontext():
+            yield
     finally:
-        _stack().pop()
-        if bump:
-            _bump()
+        del stack[depth:]
+        for param, attribute, old in reversed(saved):
+            setattr(param, attribute, old)
+
+
+def use_constraints(settings):
+    """Make the constraint settings *settings* active, nothing else.
+
+    Parameters
+    ----------
+    settings : str, dict or None
+        A mode or settings dict, as ``constraints=`` of :func:`override`.
+
+    Returns
+    -------
+    context : context manager
+        The context of :func:`use_settings`.
+    """
+    return use_settings(Settings(constraints=settings))
 
 
 def constraint_logpdf(constraints, values, settings=None):
@@ -146,30 +286,14 @@ def constraint_logpdf(constraints, values, settings=None):
 _PRIOR_LIKE = ('prior', 'ref')
 
 
-def _merged_distribution(current, update):
-    """A new ParameterPrior: *update* replaces *current* when it names a ``dist``, else is merged into it."""
-    from .parameter import ParameterPrior
-    if 'dist' in update:
-        state = dict(update)
-        state.setdefault('shape', current.shape)
-        return ParameterPrior(**state)
-    state = current.__getstate__()
-    attrs = state.pop('attrs', {}) if isinstance(state.get('attrs', None), dict) else {}
-    state = {**state, **attrs, **update}
-    return ParameterPrior(**state)
-
-
-#: ``override(..., constraints=)`` not given: keep the active constraint settings.
-_UNSET = object()
-
-
 @contextlib.contextmanager
-def override(graph, value=None, prior=None, ref=None, constraints=_UNSET):
-    """Temporarily change parameter values, priors, refs and constraint settings of a built graph.
+def override(graph, value=None, prior=None, ref=None, fixed=None, solved=None, constraints=_UNSET, snap=_UNSET):
+    """Temporarily change parameter values, priors, refs, which parameters are fixed, how the solved ones are solved, the
+    constraint settings of a built graph, and whether its calculators run snapped.
 
-    Everything is restored on exit, also on error.  Structural changes (``fixed``, ``solved``,
-    ``derived``, adding or removing parameters) change the graph itself and need a new
-    :func:`~desilike.base.build`; they cannot be overridden.
+    Everything is restored on exit, also on error.  A kernel constructed inside keeps these settings (:func:`capture`).
+    Structural changes (making a parameter solved or no longer solved, ``derived`` expressions, adding or removing
+    parameters) change the graph itself and need a new :func:`~desilike.base.build`; they cannot be overridden.
 
     Parameters
     ----------
@@ -180,6 +304,11 @@ def override(graph, value=None, prior=None, ref=None, constraints=_UNSET):
     prior, ref : dict, optional
         ``{name: {field: value}}``, merged into the current distribution (``{'limits': [0.6, 0.8]}``
         keeps the distribution and narrows its limits); a dict with ``dist`` replaces it.
+    fixed : dict, optional
+        ``{name: bool}``: fix a parameter, at its value (or the one given in *value*), or free a fixed one.  A kernel samples or
+        fits the parameters varied when it is constructed.  A solved parameter fixed is left out of the solve, at its value.
+    solved : dict, optional
+        ``{name: 'marg' or 'best'}``, for parameters solved at the build: marginalise them, or profile them out.
     constraints : str, dict or None, optional
         How :class:`~desilike.parameter.Constraint` values enter the posterior: a mode, or
         ``{'mode': ..., 'scale': ..., 'grad': ...}``.  Not given: the active settings stay.
@@ -193,36 +322,57 @@ def override(graph, value=None, prior=None, ref=None, constraints=_UNSET):
         - ``grad``: ``'soft'`` takes the derivative from the soft penalty while the value stays
           hard (with ``mode='hard'``).  No effect in NUTS (a step into the wall ends the trajectory
           before its gradient is used); meant for fixed-length HMC.
+    snap : bool, optional
+        With ``False``, every calculator runs on its own in traced graphs, rather than in one ``jax.vmap`` with the others of its class
+        the build grouped it with (see :meth:`~desilike.base.Calculator.snap_flatten`).  Eager calls run them on their
+        own anyway.  If not given, the active setting stays (``True`` outside any override).
+
+    Yields
+    ------
+    params : VariableCollection
+        The parameters of *graph*, with the settings applied.
     """
     from .base import get_params
     params = get_params(graph)
-    requested = {'value': value or {}, 'prior': prior or {}, 'ref': ref or {}}
+    requested = {'value': value or {}, 'prior': prior or {}, 'ref': ref or {}, 'fixed': fixed or {}, 'solved': solved or {}}
     for field, entries in requested.items():
         unknown = [name for name in entries if name not in params]
         if unknown:
             raise ValueError(f'override {field}: unknown parameters {unknown}')
-        if field in _PRIOR_LIKE:
-            for name, update in entries.items():
-                if not isinstance(update, dict):
-                    raise TypeError(f'override {field}[{name!r}] must be a dict of distribution fields, not {type(update).__name__}')
-                if not hasattr(params[name], field):
-                    raise ValueError(f'override {field}: {name!r} is a {type(params[name]).__name__}, which has no {field}')
-    saved = []
-    try:
-        for name, new in requested['value'].items():
+        for name, setting in entries.items():
             param = params[name]
-            saved.append((param, '_value', param._value))
-            param.value = new
-        for field in _PRIOR_LIKE:
-            for name, update in requested[field].items():
-                param = params[name]
-                saved.append((param, field, getattr(param, field)))
-                setattr(param, field, _merged_distribution(getattr(param, field), update))
-        settings_context = use_constraints(constraints if constraints is not _UNSET else (current_constraints() or 'hard'))
-        with settings_context:
-            _bump()
-            yield params
-    finally:
-        for param, attribute, old in reversed(saved):
-            setattr(param, attribute, old)
-        _bump()
+            if field != 'value' and not hasattr(param, 'fixed'):
+                raise ValueError(f'override {field}: {name!r} is a {type(param).__name__}, which has no {field}')
+            if field in _PRIOR_LIKE and not isinstance(setting, dict):
+                raise TypeError(f'override {field}[{name!r}] must be a dict of distribution fields, not {type(setting).__name__}')
+            if field == 'fixed' and not isinstance(setting, (bool, np.bool_)):
+                raise TypeError(f'override fixed[{name!r}] must be True or False, not {setting!r}')
+            if field == 'solved':
+                if setting not in param._solved_values:
+                    raise ValueError(f"override solved[{name!r}] must be one of {sorted(param._solved_values)}, not {setting!r}")
+                if param.derived not in param._solved_values:
+                    raise ValueError(f"override solved: {name!r} was not solved at the build; solving it changes the graph: "
+                                     "param.update(derived='marg') then build again")
+    edits = []
+    for name, new in requested['value'].items():
+        param = params[name]
+        old = param._value
+        param.value = new   # the setter checks the shape, and refuses a parameter computed from an expression
+        edits.append((param, '_value', param._value))
+        param._value = old
+    from .parameter import ParameterPrior
+    for field in _PRIOR_LIKE:
+        for name, update in requested[field].items():
+            # The new distribution replaces the current one when it names a ``dist``, else is merged into it.
+            current = getattr(params[name], field)
+            if 'dist' in update:
+                state = {'shape': current.shape, **update}
+            else:
+                state = current.__getstate__()
+                attrs = state.pop('attrs', {}) if isinstance(state.get('attrs', None), dict) else {}
+                state = {**state, **attrs, **update}
+            edits.append((params[name], field, ParameterPrior(**state)))
+    edits += [(params[name], 'fixed', bool(flag)) for name, flag in requested['fixed'].items()]
+    edits += [(params[name], '_derived', mode) for name, mode in requested['solved'].items()]
+    with use_settings(Settings(edits, constraints, snap)):
+        yield params

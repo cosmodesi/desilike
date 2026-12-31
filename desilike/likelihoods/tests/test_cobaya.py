@@ -225,7 +225,7 @@ def _write_camspec_lite_sacc_fixture(path):
     """Write a small synthetic CamSpec-NPIPE-lite-format SACC file: TT/TE/EE at a handful of
     ell's within the default ell_cuts, with a diagonal (hence positive-definite) covariance.
 
-    Matches the SACC layout both :meth:`CamspecNPIPELiteLikelihood._load_data` and cobaya's
+    Matches the SACC layout both :class:`CamspecNPIPELiteLikelihood` and cobaya's
     ``planck_Camspec_NPIPE_lite.initialize()`` read (same ``pol -> cl_XX`` tracer-combination
     convention), so the same file can be fed to both implementations.
     """

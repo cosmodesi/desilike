@@ -94,22 +94,30 @@ def test_modes():
 
 
 def test_jit_cache_follows_settings():
-    """A graph's own jitted function retraces under new settings instead of reusing the old mode."""
+    """A graph's own jitted function (`differentiate(..., jit=True)`) retraces under new settings instead of reusing the old mode."""
+    from desilike.differentiation import differentiate
     posterior = make_posterior()
     outside = {'x': CUT + 0.02, 'y': MU_Y}
-    hard_fn = posterior._jit_call_fn
+
+    def jitted_function():
+        # differentiate jits the graph's function once per active settings, cached on the graph
+        differentiate(posterior, 1, jit=True)
+        return posterior.__dict__['_jit_call_fn_cache'][version()]
+
+    hard_fn = jitted_function()
     with override(posterior, constraints='soft'):
-        soft_fn = posterior._jit_call_fn
-        assert posterior._jit_call_fn is soft_fn   # cached within one settings version
-    assert soft_fn is not hard_fn and posterior._jit_call_fn is not soft_fn
+        soft_fn = jitted_function()
+        assert jitted_function() is soft_fn   # cached within one settings version
+    assert soft_fn is not hard_fn and jitted_function() is not soft_fn
     # a jax.jit the caller wraps around the graph is traced once and keeps the settings of that
     # trace (documented in desilike.context): the kernels enter their own settings inside it
     with override(posterior, constraints='soft'):
         assert np.isfinite(float(jax.jit(lambda params: posterior(params))(outside)))
+    # the key is the active settings: an exited override's are not active again, and the graph finds what it traced before
     start = version()
     with override(posterior, constraints='soft'):
-        assert version() == start + 1
-    assert version() == start + 2
+        assert version() != start
+    assert version() == start and jitted_function() is hard_fn
 
 
 def test_gradient_of_jit_keeps_settings():
@@ -269,6 +277,96 @@ def test_prior_declared_constraint_kernels():
         total = np.asarray(chain['w0_fld']) + np.asarray(chain['wa_fld'])
         assert np.all(total <= 0.)
         assert np.all(np.asarray(chain['w0_plus_wa']) == 0.)
+
+
+NDATA = 8
+B_ALPHA = np.linspace(0.5, 1.5, NDATA)
+B_BETA = np.cos(np.arange(NDATA))
+LINEAR_DATA = 0.3 + 1.2 * B_ALPHA - 0.4 * B_BETA + np.random.default_rng(3).normal(0., 0.1, NDATA)
+
+
+def make_linear_posterior(alpha=None, beta=None):
+    """A Gaussian likelihood linear in *alpha* and *beta* (solved, ``derived='marg'``, unless given), plus a sampled offset."""
+
+    class Likelihood(BaseGaussianLikelihood):
+
+        def __init__(self, offset, alpha, beta):
+            self.offset, self.alpha, self.beta = offset, alpha, beta
+            self.flatdata = jnp.asarray(LINEAR_DATA)
+            self.precision = jnp.eye(NDATA) / 0.1**2
+
+        def __call__(self):
+            self.flattheory = self.offset + self.alpha * B_ALPHA + self.beta * B_BETA
+            return super().__call__()
+
+    offset = Parameter('offset', value=0.3, prior=dict(limits=[-1., 1.]), ref=dict(dist='norm', loc=0.3, scale=0.01))
+    alpha = alpha or Parameter('alpha', derived='marg', prior=dict(dist='norm', loc=1., scale=0.5))
+    beta = beta or Parameter('beta', derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
+    return build(Posterior(Likelihood(offset, alpha, beta)))
+
+
+def test_override_fixed_and_solved():
+    """A solved parameter's mode, prior and whether it is solved at all are read when the posterior is traced: under `override`,
+    the posterior is the one a build with those settings gives."""
+    posterior = make_linear_posterior()
+    point = {'offset': 0.25}
+    base = float(posterior(point))
+    references = {
+        'fixed': (dict(fixed={'beta': True}, value={'beta': -0.4}), dict(beta=Parameter('beta', value=-0.4))),
+        'solved': (dict(solved={'alpha': 'best'}), dict(alpha=Parameter('alpha', derived='best', prior=dict(dist='norm', loc=1., scale=0.5)))),
+        'prior': (dict(prior={'alpha': {'scale': 0.2}}), dict(alpha=Parameter('alpha', derived='marg', prior=dict(dist='norm', loc=1., scale=0.2)))),
+    }
+    for name, (settings, parameters) in references.items():
+        expected = float(make_linear_posterior(**parameters)(point))
+        assert not np.allclose(expected, base), name
+        with override(posterior, **settings):
+            assert np.allclose(float(posterior(point)), expected, rtol=1e-10), name
+            assert np.allclose(float(jax.jit(lambda params: posterior(params))(point)), expected, rtol=1e-10), name
+        assert np.allclose(float(posterior(point)), base, rtol=1e-10), name
+    with pytest.raises(ValueError, match='not solved at the build'), override(posterior, solved={'offset': 'marg'}):
+        pass
+    with pytest.raises(TypeError, match='True or False'), override(posterior, fixed={'offset': 0.2}):
+        pass
+
+
+def test_user_jit_follows_override():
+    """A ``jax.jit`` of the posterior traced outside an override retraces inside it, and finds its first trace again after. That needs
+    ``jax.make_user_context`` and the global value of its config, which this JAX must provide."""
+    from desilike import context
+    assert context._set_jit_key_global is not None, f'JAX {jax.__version__} lacks make_user_context or the set_global of its config'
+    posterior = make_linear_posterior()
+    point = {'offset': 0.25}
+    jitted = jax.jit(posterior)
+    base = float(jitted(point))
+    with override(posterior, prior={'alpha': {'scale': 0.2}}):
+        expected = float(posterior(point))
+        assert not np.allclose(expected, base)
+        assert np.allclose(float(jitted(point)), expected, rtol=1e-10)
+        assert np.allclose(float(jax.jit(posterior)(point)), expected, rtol=1e-10)
+    assert np.allclose(float(jitted(point)), base, rtol=1e-10)
+
+
+@pytest.mark.mpi_skip
+def test_kernels_keep_overrides():
+    """A profiler or sampler constructed under `override` keeps its settings once the override has exited: it varies the
+    parameters varied then, within the priors then."""
+    pytest.importorskip('iminuit')
+    pytest.importorskip('emcee')
+    posterior = make_posterior()
+    with override(posterior, fixed={'y': True}, value={'y': -0.5}, prior={'x': {'limits': [0., 0.2]}}, ref={'x': {'loc': 0.1}}):
+        profiler = profilers.Profiler(posterior, kernel=profilers.Minuit(), rng=42)
+        sampler = samplers.Sampler(posterior, kernel=samplers.Emcee(nwalkers=8), rng=42)
+    assert posterior.params['x'].prior.limits == (-1., 1.) and not posterior.params['y'].fixed
+    for kernel in (profiler, sampler):
+        assert kernel.varied_params.names() == ['x'] and kernel.params['x'].prior.limits == (0., 0.2)
+    # the likelihood peaks at x = 0.35: within the narrower prior, the best fit is at its upper limit
+    best = profiler.maximize(niterations=2).choice(index='argmax', squeeze=True).best
+    assert 0.19 < best['x'] <= 0.2 + 1e-8
+    chain = sampler.run(max_steps=200, check_every=200)
+    if sampler.mpicomm.rank == 0:
+        assert np.all((np.asarray(chain['x']) >= 0.) & (np.asarray(chain['x']) <= 0.2))
+        expected = [float(posterior({'x': x, 'y': -0.5})) for x in np.ravel(chain['x'])[:5]]
+        assert np.allclose(np.ravel(chain['logposterior'])[:5], expected, rtol=1e-8)
 
 
 def test_exports():

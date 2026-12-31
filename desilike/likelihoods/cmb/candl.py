@@ -92,6 +92,15 @@ class _BaseCandlLikelihood(Likelihood):
     cosmo_params : dict, default=None
         Maps a candl prior-only parameter name to the corresponding cosmoprimo
         parameter name (see Note above).
+    ell_cuts : dict, default=None
+        Per-spectrum ell cuts, applied to the full (uncropped) candl likelihood: maps a spectrum
+        type (e.g. ``'TT'``) to ``[lmin, lmax]``, either bound being ``None`` to leave that edge open.
+    clear_internal_priors : bool, str, list, default=None
+        Gaussian priors candl would otherwise apply inside its own ``log_like`` to drop.
+        ``None`` / ``False`` keeps every prior (candl's own behaviour). ``True`` drops all
+        of them, rarely what you want, since the nuisance priors are per-arm and
+        legitimate. A name or list of names drops only the priors on those parameters,
+        which is how you de-duplicate one shared parameter while keeping the rest.
     **kwargs
         Forwarded to the underlying candl object (e.g. additional data-set overrides).
     """
@@ -111,17 +120,95 @@ class _BaseCandlLikelihood(Likelihood):
             data_selection = kwargs.pop('data_selection', None)
             # Create with full data first (no selection) to access bin structure.
             self.like = getattr(candl, self._candl_attr)(data_set_file, **kwargs)
-            mask = self._build_ell_cuts_mask(ell_cuts)
+            # The mask of the per-spectrum ell cuts on the full (uncropped) candl likelihood.
+            nbins = int(self.like.N_bins_total)
+            effective_ells = np.array(self.like.effective_ells)
+            spec_type_per_bin = []
+            for spec_idx, spec_type in enumerate(self.like.spec_types):
+                spec_type_per_bin.extend([spec_type] * int(self.like.N_bins[spec_idx]))
+            mask = np.ones(nbins, dtype=bool)
+            for bin_idx in range(nbins):
+                cut = ell_cuts.get(spec_type_per_bin[bin_idx])
+                if cut is not None:
+                    lmin, lmax = cut
+                    ell = effective_ells[bin_idx]
+                    if lmin is not None and ell < lmin:
+                        mask[bin_idx] = False
+                    if lmax is not None and ell > lmax:
+                        mask[bin_idx] = False
             if data_selection is not None:
                 self.like.data_set_dict['data_selection'] = data_selection
                 mask = mask & self.like.generate_crop_mask()
             self.like.crop_mask = mask
             self.like.crop_for_data_selection()
-            self._recompute_covariance_chol_dec()
+            # Recompute ``self.like.covariance_chol_dec`` (and ``_logdet_cov`` / ``_norm_const``, if used) from the just-cropped
+            # ``self.like.covariance``. ``candl.Like`` / ``LensLike.__init__`` computes ``covariance_chol_dec`` once, from whatever
+            # ``self.covariance`` looks like at that point in ``__init__``, before the ``crop_for_data_selection()`` call above.
+            # ``crop_for_data_selection()`` itself only crops ``covariance`` / ``_data_bandpowers`` / ``window_functions``, not the
+            # already-cached Cholesky factor, so without this, ``covariance_chol_dec`` silently stays at its original (uncropped)
+            # shape while everything else shrinks, surfacing later as a shape mismatch inside candl's own ``gaussian_logl``
+            # (``jnp.linalg.solve(covariance_chol_dec, delta_bdp)``).
+            import candl.likelihood as candl_likelihood
+            like = self.like
+            if 'hartlap_correction' in like.data_set_dict:
+                like.covariance_chol_dec = candl_likelihood.cholesky_decomposition(
+                    like.covariance, N_sims=like.data_set_dict['hartlap_correction']['N_sims'],
+                    N_bins=like.N_bins_total)
+            else:
+                like.covariance_chol_dec = candl_likelihood.cholesky_decomposition(like.covariance)
+            if like.data_set_dict.get('likelihood_form') == 'gaussian' and getattr(like, 'add_logdet', False):
+                like._logdet_cov = 2. * jnp.sum(jnp.log(jnp.diag(like.covariance_chol_dec)))
+                like._norm_const = 0.5 * (like._logdet_cov + like.N_data * jnp.log(2. * jnp.pi))
         else:
             self.like = getattr(candl, self._candl_attr)(data_set_file, **kwargs)
 
-        self._clear_internal_priors(clear_internal_priors)
+        # Dropping the Gaussian priors candl would otherwise apply inside its own ``log_like`` is needed when several candl
+        # likelihoods are summed and more than one declares a prior on the same parameter: each applies its own, and the parameter
+        # is constrained twice. Measured on CMB-SP4A, where ACT DR6 declares tau ~ N(0.0566, 0.00580) and SPT-3G D1 declares
+        # tau ~ N(0.0510, 0.00600): the combination gives tau = 0.0539 +- 0.00417 against 0.0549 +- 0.00549 for a single prior,
+        # tighter by ~sqrt(2) and pulled to a weighted mean of two different centres. The official SPT-3G cobaya setup avoids this
+        # with the same option name.
+        priors = list(getattr(self.like, 'priors', None) or []) if clear_internal_priors else []
+        if priors:
+            names = None if clear_internal_priors is True else set([clear_internal_priors] if isinstance(clear_internal_priors, str) else list(clear_internal_priors))
+
+            def parameters_of(prior):
+                found = getattr(prior, 'par_names', None)
+                if found is None:
+                    found = getattr(prior, 'par_name', None)
+                if found is None:
+                    return []
+                return [found] if isinstance(found, str) else list(found)
+
+            kept, dropped = [], []
+            for prior in priors:
+                parameters = parameters_of(prior)
+                if names is None or any(parameter in names for parameter in parameters):
+                    dropped.extend(parameters)
+                else:
+                    kept.append(prior)
+            if not dropped:
+                raise ValueError(f'clear_internal_priors={clear_internal_priors!r} matched none of the priors this '
+                                 f'likelihood declares, on '
+                                 f'{sorted({parameter for prior in priors for parameter in parameters_of(prior)})}; '
+                                 f'a silently ineffective clear would leave the prior double-counted')
+            self.like.priors = kept
+            # `required_prior_parameters` must follow the priors: `_cosmo_prior_names` is built from
+            # it, so a stale entry would keep this likelihood asking the cosmology for a parameter
+            # whose prior no longer exists here.
+            if hasattr(self.like, 'required_prior_parameters'):
+                remaining, seen = [], set()
+                for prior in kept:
+                    for parameter in parameters_of(prior):
+                        if parameter not in seen:
+                            seen.add(parameter)
+                            remaining.append(parameter)
+                self.like.required_prior_parameters = remaining
+            # not self.log_info: at __init__ time the Calculator machinery has not attached the
+            # logging mixin's methods to this instance yet
+            import logging
+            logging.getLogger(type(self).__name__).info(
+                f'cleared candl-internal priors on {sorted(set(dropped))}')
 
         dl_requirements = self.like.requirements_dict.get('Dl', {})
         self._ellmax_standard = max([ellmax for name, ellmax in dl_requirements.items() if name.lower() != 'kk'], default=0)
@@ -133,141 +220,14 @@ class _BaseCandlLikelihood(Likelihood):
         self.cosmo = cosmo
         self._cosmo_params = dict(cosmo_params or {})
         self._cosmo_prior_names = [name for name in self.like.required_prior_parameters if name not in self.like.required_nuisance_parameters]
-        vc, self._split_param_names = self.propose_params(split_diag_priors=split_diag_priors)
+        variable_collection, self._split_param_names = self.propose_params(split_diag_priors=split_diag_priors)
         if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
         # After the ell_cuts crop: `crop_for_data_selection()` shortens `_data_bandpowers`, and it
         # is the cropped vector the likelihood compares against.  (`like.effective_ells` is *not*
         # cropped -- use `N_bins` for per-bin bookkeeping.)
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(self.like._data_bandpowers))
-
-    def _clear_internal_priors(self, clear):
-        """Drop Gaussian priors candl would otherwise apply inside its own ``log_like``.
-
-        Needed when several candl likelihoods are summed and more than one declares a prior on
-        the SAME parameter: each applies its own, and the parameter is constrained twice.
-        Measured on CMB-SP4A, where ACT DR6 declares tau ~ N(0.0566, 0.00580) and SPT-3G D1
-        declares tau ~ N(0.0510, 0.00600): the combination gives tau = 0.0539 +- 0.00417
-        against 0.0549 +- 0.00549 for a single prior -- tighter by ~sqrt(2) and pulled to a
-        weighted mean of two different centres. The official SPT-3G cobaya setup avoids this
-        with the same option name.
-
-        Parameters
-        ----------
-        clear : bool, str, list, default=None
-            ``None`` / ``False`` keeps every prior (candl's own behaviour). ``True`` drops all
-            of them -- rarely what you want, since the NUISANCE priors are per-arm and
-            legitimate. A name or list of names drops only the priors on those parameters,
-            which is how you de-duplicate one shared parameter while keeping the rest.
-        """
-        if not clear:
-            return
-        priors = list(getattr(self.like, 'priors', None) or [])
-        if not priors:
-            return
-        names = None if clear is True else set([clear] if isinstance(clear, str) else list(clear))
-
-        def parameters_of(prior):
-            found = getattr(prior, 'par_names', None)
-            if found is None:
-                found = getattr(prior, 'par_name', None)
-            if found is None:
-                return []
-            return [found] if isinstance(found, str) else list(found)
-
-        kept, dropped = [], []
-        for prior in priors:
-            parameters = parameters_of(prior)
-            if names is None or any(parameter in names for parameter in parameters):
-                dropped.extend(parameters)
-            else:
-                kept.append(prior)
-        if not dropped:
-            raise ValueError(f'clear_internal_priors={clear!r} matched none of the priors this '
-                             f'likelihood declares, on '
-                             f'{sorted({p for prior in priors for p in parameters_of(prior)})}; '
-                             f'a silently ineffective clear would leave the prior double-counted')
-        self.like.priors = kept
-        # `required_prior_parameters` must follow the priors: `_cosmo_prior_names` is built from
-        # it, so a stale entry would keep this likelihood asking the cosmology for a parameter
-        # whose prior no longer exists here.
-        if hasattr(self.like, 'required_prior_parameters'):
-            remaining, seen = [], set()
-            for prior in kept:
-                for parameter in parameters_of(prior):
-                    if parameter not in seen:
-                        seen.add(parameter)
-                        remaining.append(parameter)
-            self.like.required_prior_parameters = remaining
-        # not self.log_info: at __init__ time the Calculator machinery has not attached the
-        # logging mixin's methods to this instance yet
-        import logging
-        logging.getLogger(type(self).__name__).info(
-            f'cleared candl-internal priors on {sorted(set(dropped))}')
-
-    def _build_ell_cuts_mask(self, ell_cuts):
-        """Boolean mask for per-spectrum ell cuts on the FULL (uncropped) candl likelihood.
-
-        Parameters
-        ----------
-        ell_cuts : dict
-            Maps spectrum type (e.g. ``'TT'``) to ``[lmin, lmax]``.  Either bound
-            may be ``None`` to leave that edge open.
-
-        Returns
-        -------
-        mask : np.ndarray of bool, shape (N_bins_total,)
-        """
-        N = int(self.like.N_bins_total)
-        effective_ells = np.array(self.like.effective_ells)
-        spec_type_per_bin = []
-        for spec_idx, spec_type in enumerate(self.like.spec_types):
-            spec_type_per_bin.extend([spec_type] * int(self.like.N_bins[spec_idx]))
-        mask = np.ones(N, dtype=bool)
-        for bin_idx in range(N):
-            cut = ell_cuts.get(spec_type_per_bin[bin_idx])
-            if cut is not None:
-                lmin, lmax = cut
-                ell = effective_ells[bin_idx]
-                if lmin is not None and ell < lmin:
-                    mask[bin_idx] = False
-                if lmax is not None and ell > lmax:
-                    mask[bin_idx] = False
-        return mask
-
-    def _recompute_covariance_chol_dec(self):
-        """Recompute ``self.like.covariance_chol_dec`` (and ``_logdet_cov``/``_norm_const``,
-        if used) from the just-cropped ``self.like.covariance``.
-
-        ``candl.Like``/``LensLike.__init__`` computes ``covariance_chol_dec`` once, from
-        whatever ``self.covariance`` looks like at that point in ``__init__`` -- *before*
-        the ``crop_for_data_selection()`` call our ``ell_cuts`` masking triggers above runs.
-        ``crop_for_data_selection()`` itself only crops ``covariance``/``_data_bandpowers``/
-        ``window_functions``, not the already-cached Cholesky factor, so without this,
-        ``covariance_chol_dec`` silently stays at its original (uncropped) shape while
-        everything else shrinks -- surfacing later as a shape mismatch inside candl's own
-        ``gaussian_logl`` (``jnp.linalg.solve(covariance_chol_dec, delta_bdp)``).
-        """
-        import candl.likelihood as candl_likelihood
-        like = self.like
-        if 'hartlap_correction' in like.data_set_dict:
-            like.covariance_chol_dec = candl_likelihood.cholesky_decomposition(
-                like.covariance, N_sims=like.data_set_dict['hartlap_correction']['N_sims'],
-                N_bins=like.N_bins_total)
-        else:
-            like.covariance_chol_dec = candl_likelihood.cholesky_decomposition(like.covariance)
-        if like.data_set_dict.get('likelihood_form') == 'gaussian' and getattr(like, 'add_logdet', False):
-            like._logdet_cov = 2. * jnp.sum(jnp.log(jnp.diag(like.covariance_chol_dec)))
-            like._norm_const = 0.5 * (like._logdet_cov + like.N_data * jnp.log(2. * jnp.pi))
-
-    def __post_init__(self, *args, **kwargs):
-        if self._ellmax_standard:
-            self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self._ellmax_standard}]})
-        if self._ellmax_potential:
-            self.cosmo.add_requirements({'harmonic.lens_potential_cl': [{'ellmax': self._ellmax_potential}]})
-        for name in self._cosmo_prior_names:
-            self.cosmo.add_requirements({f'params.{self._cosmo_params.get(name, name)}': None})
 
     def propose_params(self, split_diag_priors=False):
         """Build one free desilike Parameter per ``self.like.required_nuisance_parameters``,
@@ -276,10 +236,10 @@ class _BaseCandlLikelihood(Likelihood):
         (diagonal-only; see the class Note). Returns ``(VariableCollection, split_names)``."""
         prior_info = {}
         for prior in self.like.priors:
-            variance = np.diag(np.atleast_2d(np.asarray(prior.prior_covariance)))
-            central_value = np.atleast_1d(np.asarray(prior.central_value))
-            for name, center, var in zip(prior.par_names, central_value, variance):
-                prior_info[name] = (float(center), float(var) ** 0.5)
+            variance = np.diag(np.atleast_2d(prior.prior_covariance))
+            central_value = np.atleast_1d(prior.central_value)
+            for name, center, param_variance in zip(prior.par_names, central_value, variance):
+                prior_info[name] = (float(center), float(param_variance) ** 0.5)
 
         params, split_names = [], set()
         for name in self.like.required_nuisance_parameters:
@@ -295,13 +255,16 @@ class _BaseCandlLikelihood(Likelihood):
     def ndata(self):
         return self.like.N_bins_total
 
-    def _build_Dl(self):
-        """Return the ``Dl`` dict candl expects: one array per ``requirements_dict['Dl']``
-        spectrum type, covering ell = 2 to that spectrum's own ell_max."""
+    def _params_dict(self):
+        """Nuisance values, the cosmological parameters candl applies its own priors to, and Dl."""
+        params_dict = {name: param.value for name, param in self.params.items()}
+        for name in self._cosmo_prior_names:
+            params_dict[name] = self.cosmo[self._cosmo_params.get(name, name)]
+        # The ``Dl`` dict candl expects: one array per ``requirements_dict['Dl']`` spectrum type, covering ell = 2 to that spectrum's
+        # own ell_max.
         dl_requirements = self.like.requirements_dict.get('Dl', {})
         cl_lensed = self.cosmo.get_harmonic().lensed_cl(ellmax=self._ellmax_standard) if self._ellmax_standard else {}
         cl_potential = self.cosmo.get_harmonic().lens_potential_cl(ellmax=self._ellmax_potential) if self._ellmax_potential else None
-
         Dl = {}
         for spec_type, ellmax in dl_requirements.items():
             key = spec_type.lower()
@@ -318,14 +281,7 @@ class _BaseCandlLikelihood(Likelihood):
             else:  # e.g. 'bb' from an emulated cosmology whose Cl set has no BB network
                 raise ValueError(f'{type(self).__name__} needs the {spec_type} spectrum, which the cosmology does not serve')
             Dl[spec_type] = dl_full[2:ellmax + 1]
-        return Dl
-
-    def _params_dict(self):
-        """Nuisance values, the cosmological parameters candl applies its own priors to, and Dl."""
-        params_dict = {name: param.value for name, param in self.params.items()}
-        for name in self._cosmo_prior_names:
-            params_dict[name] = self.cosmo[self._cosmo_params.get(name, name)]
-        params_dict['Dl'] = self._build_Dl()
+        params_dict['Dl'] = Dl
         return params_dict
 
     @property
@@ -530,18 +486,18 @@ class _BaseClikCandlLikelihood(Likelihood):
         # Per-spectrum ell_max from the clik file's lmax array.
         self._spec_ellmax = {spec: int(self.like.lmax[self.like._dr.index(spec)])
                              for spec in self.like.unique_spec_types}
-        self._ellmax_standard = max((e for s, e in self._spec_ellmax.items() if s.lower() != 'pp'), default=0)
-        self._ellmax_potential = max((e for s, e in self._spec_ellmax.items() if s.lower() == 'pp'), default=0)
+        self._ellmax_standard = max((ellmax for spec, ellmax in self._spec_ellmax.items() if spec.lower() != 'pp'), default=0)
+        self._ellmax_potential = max((ellmax for spec, ellmax in self._spec_ellmax.items() if spec.lower() == 'pp'), default=0)
 
         if cosmo is None:
             from desilike.theories.primordial_cosmology import CosmoprimoCosmology
             cosmo = CosmoprimoCosmology(engine='camb')
         self.cosmo = cosmo
 
-        vc = self.propose_params()
+        variable_collection = self.propose_params()
         if params is not None:
-            vc = vc + VariableCollection(params)
-        self.params = {param.basename: param for param in vc}
+            variable_collection = variable_collection + VariableCollection(params)
+        self.params = {param.basename: param for param in variable_collection}
         # Only the Gaussian clik arms have a data vector to register.  plik-lite goes through
         # clipy's `cmbonly`, which is `-0.5 (X_data - X_model)^T C^-1 (X_data - X_model)`, so the
         # vector is `X_data` and `__call__` evaluates that form here (see there for why it is not
@@ -551,12 +507,6 @@ class _BaseClikCandlLikelihood(Likelihood):
         # data vector can tell that this arm cannot take one.
         self._is_gaussian_clik = hasattr(self.like, 'X_data') and hasattr(self.like, 'inv_cov')
         self.flatdata = Variable(f'{type(self).__name__}.flatdata', value=jnp.asarray(self.like.X_data)) if self._is_gaussian_clik else None
-
-    def __post_init__(self, *args, **kwargs):
-        if self._ellmax_standard:
-            self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self._ellmax_standard}]})
-        if self._ellmax_potential:
-            self.cosmo.add_requirements({'harmonic.lens_potential_cl': [{'ellmax': self._ellmax_potential}]})
 
     def propose_params(self):
         """Build one free desilike Parameter per required nuisance parameter.
@@ -569,8 +519,8 @@ class _BaseClikCandlLikelihood(Likelihood):
         prior_info = {}
         for key, value in self.like._prior.items():
             if isinstance(key, str) and isinstance(value, tuple) and len(value) == 2:
-                loc, var = float(value[0]), float(value[1])
-                prior_info[key] = (loc, var ** 0.5)
+                loc, variance = float(value[0]), float(value[1])
+                prior_info[key] = (loc, variance ** 0.5)
 
         params = []
         for name in self.like.required_nuisance_parameters:
@@ -684,10 +634,10 @@ def _install_clik(installer, installer_section, clik_basename):
         download(_PLA_BASELINE_URL, tar_path)
         # Extract only the requested .clik directory from the tarball.
         import tarfile
-        prefix = _CLIK_TAR_PATHS[clik_basename] + clik_basename + '/'
+        prefix = f'{_CLIK_TAR_PATHS[clik_basename]}{clik_basename}/'
         with tarfile.open(tar_path, 'r:gz') as tar:
-            members = [m for m in tar.getmembers()
-                       if m.name == prefix.rstrip('/') or m.name.startswith(prefix)]
+            members = [member for member in tar.getmembers()
+                       if member.name == prefix.rstrip('/') or member.name.startswith(prefix)]
             if not members:
                 raise ValueError(f'{prefix} not found in {tar_path}; check _CLIK_TAR_PATHS and the class _clik_basename')
             for member in members:
@@ -730,7 +680,7 @@ class PlanckPR3TTLikelihood(_BaseClikCandlLikelihood):
     def __init__(self, clik_file=None, cosmo=None, params=None, **kwargs):
         if clik_file is None:
             from desilike.install import Installer
-            clik_file = os.path.join(Installer().data_dir(self.installer_section, ro=True), self._clik_basename)
+            clik_file = os.path.join(Installer().data_dir(self, ro=True, files=[self._clik_basename]), self._clik_basename)
         super().__init__(clik_file, cosmo=cosmo, params=params, **kwargs)
 
     @classmethod
@@ -767,7 +717,7 @@ class PlanckPR3TTTEEELikelihood(_BaseClikCandlLikelihood):
     def __init__(self, clik_file=None, cosmo=None, params=None, **kwargs):
         if clik_file is None:
             from desilike.install import Installer
-            clik_file = os.path.join(Installer().data_dir(self.installer_section, ro=True), self._clik_basename)
+            clik_file = os.path.join(Installer().data_dir(self, ro=True, files=[self._clik_basename]), self._clik_basename)
         super().__init__(clik_file, cosmo=cosmo, params=params, **kwargs)
 
     @classmethod
@@ -807,7 +757,7 @@ class PlanckPR3TTTEEELiteLikelihood(_BaseClikCandlLikelihood):
     def __init__(self, clik_file=None, cosmo=None, params=None, **kwargs):
         if clik_file is None:
             from desilike.install import Installer
-            clik_file = os.path.join(Installer().data_dir(self.installer_section, ro=True), self._clik_basename)
+            clik_file = os.path.join(Installer().data_dir(self, ro=True, files=[self._clik_basename]), self._clik_basename)
         super().__init__(clik_file, cosmo=cosmo, params=params, **kwargs)
 
     @classmethod
@@ -844,7 +794,7 @@ class PlanckPR3LowlTTLikelihood(_BaseClikCandlLikelihood):
     def __init__(self, clik_file=None, cosmo=None, params=None, **kwargs):
         if clik_file is None:
             from desilike.install import Installer
-            clik_file = os.path.join(Installer().data_dir(self.installer_section, ro=True), self._clik_basename)
+            clik_file = os.path.join(Installer().data_dir(self, ro=True, files=[self._clik_basename]), self._clik_basename)
         super().__init__(clik_file, cosmo=cosmo, params=params, **kwargs)
 
     @classmethod
@@ -881,7 +831,7 @@ class PlanckPR3LowlEELikelihood(_BaseClikCandlLikelihood):
     def __init__(self, clik_file=None, cosmo=None, params=None, **kwargs):
         if clik_file is None:
             from desilike.install import Installer
-            clik_file = os.path.join(Installer().data_dir(self.installer_section, ro=True), self._clik_basename)
+            clik_file = os.path.join(Installer().data_dir(self, ro=True, files=[self._clik_basename]), self._clik_basename)
         super().__init__(clik_file, cosmo=cosmo, params=params, **kwargs)
 
     @classmethod
@@ -941,7 +891,7 @@ class PlanckPR3LowlEESroll2Likelihood(_BaseClikCandlLikelihood):
     def __init__(self, clik_file=None, cosmo=None, params=None, **kwargs):
         if clik_file is None:
             from desilike.install import Installer
-            clik_file = os.path.join(Installer().data_dir(self.installer_section, ro=True), self._clik_basename)
+            clik_file = os.path.join(Installer().data_dir(self, ro=True, files=[self._clik_basename]), self._clik_basename)
         super().__init__(clik_file, cosmo=cosmo, params=params, **kwargs)
 
     @classmethod
@@ -961,7 +911,7 @@ class PlanckPR3LowlEESroll2Likelihood(_BaseClikCandlLikelihood):
                     'source (see the class warning). Either pass clik_file= with your own copy, '
                     'or use PlanckPR3LowlEESroll2NativeLikelihood, the tabulated form of the same '
                     'likelihood, which installs from CobayaSampler/planck_native_data.')
-            tgz_fn = os.path.join(data_dir, cls._clik_basename + '.tgz')
+            tgz_fn = os.path.join(data_dir, f'{cls._clik_basename}.tgz')
             download(cls._tgz_url, tgz_fn)
             extract(tgz_fn, data_dir)
 

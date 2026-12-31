@@ -7,8 +7,8 @@ import jax.numpy as jnp
 
 jax.config.update('jax_enable_x64', True)
 
-from desilike.base import Calculator, Likelihood, GaussianLikelihood, SumLikelihood, Prior, Posterior, CompiledGraph, build, copy, pmap, differentiate, jacfwd, hessian
-from desilike.parameter import Parameter
+from desilike.base import Calculator, Likelihood, GaussianLikelihood, SumLikelihood, Prior, Posterior, CompiledGraph, build, copy, pmap, differentiate, jacfwd, hessian, get_params
+from desilike.parameter import Variable, Parameter
 
 
 # ── shared static data ────────────────────────────────────────────────────────
@@ -668,10 +668,118 @@ def test_no_tracer_leakage_after_jit(pipeline):
     for p in pipeline.params:
         assert not isinstance(p._value, jax.core.Tracer), f'{p.name}.value is a stale tracer'
         assert isinstance(np.asarray(p.value), np.ndarray)
-    assert not isinstance(cosmo.growth_factor, jax.core.Tracer)
-    assert not isinstance(spectrum.pk, jax.core.Tracer)
-    assert not isinstance(likelihood.loglikelihood, jax.core.Tracer)
+    # a build traces the graph abstractly: the outputs exist once an eager call has run, never as tracers
+    assert not isinstance(getattr(cosmo, 'growth_factor', None), jax.core.Tracer)
+    assert not isinstance(getattr(spectrum, 'pk', None), jax.core.Tracer)
+    assert not isinstance(getattr(likelihood, 'loglikelihood', None), jax.core.Tracer)
     assert np.isfinite(float(pipeline()))
+    assert not isinstance(spectrum.pk, jax.core.Tracer)
+
+
+def test_a_call_needing_concrete_values():
+    """A ``__call__`` that cannot run on abstract values (here, ``float`` of a parameter) is an error of the build, which says that such a
+    calculator declares ``_is_external = True``. Declared so (evaluated outside JAX, its derivatives by finite differences), it is run at
+    concrete values before the trace: the build stays abstract, and the graph runs under ``jax.jit`` too."""
+
+    class ConcreteSpectrum(PowerSpectrum):
+
+        def __call__(self):
+            self.pk = float(self.A) * K ** self.ns * self.cosmo.growth_factor ** 2
+            return self.pk
+
+    class ExternalConcreteSpectrum(ConcreteSpectrum):
+        _is_external = True
+
+    params = {'omega_m': 0.3, 'z': 0.5, 'A': 1.2, 'ns': 0.96}
+    _omega_m, _z, A, ns, cosmo, _, _ = _make_nodes()
+    with pytest.raises(jax.errors.ConcretizationTypeError) as info:
+        build(GaussianChi2(spectrum=ConcreteSpectrum(cosmo=cosmo, A=A, ns=ns), data=DATA))
+    assert any('ConcreteSpectrum cannot run on abstract values' in note and '_is_external = True' in note for note in info.value.__notes__)
+    _omega_m, _z, A, ns, cosmo, _, _ = _make_nodes()
+    pipe = build(GaussianChi2(spectrum=ExternalConcreteSpectrum(cosmo=cosmo, A=A, ns=ns), data=DATA))
+    assert pipe._records   # the abstract pass ran
+    reference = analytic_logL(**params)
+    assert abs(float(pipe(params)) - reference) < 1e-8
+    assert abs(float(jax.jit(pipe)(params)) - reference) < 1e-8
+
+
+def test_an_error_of_the_abstract_pass_itself_is_raised(monkeypatch):
+    """An error of the abstract pass's own code is raised, not taken for a graph to run eagerly: the eager pass would not meet it, and
+    every build would run eagerly, silently (measured: a missing helper of the pass made every build eager, the whole suite passing)."""
+    def broken_struct(*args, **kwargs):
+        raise NameError('broken bookkeeping')
+
+    # The abstract pass records the shape and dtype of every output leaf as a jax.ShapeDtypeStruct, which JAX's own code does not reach
+    # through the jax namespace.
+    monkeypatch.setattr(jax, 'ShapeDtypeStruct', broken_struct)
+    with pytest.raises(NameError, match='broken bookkeeping'):
+        build(_make_nodes()[-1])
+
+
+# ── values given to the build (derived=) ──────────────────────────────────────
+
+POINTS = [{'omega_m': 0.3, 'z': 0.5, 'A': 1.0, 'ns': 0.96}, {'omega_m': 0.32, 'z': 0.7, 'A': 1.1, 'ns': 0.98}]
+
+
+def _expected_values(omega_m, z, A, ns):
+    growth_factor = omega_m ** 0.55 / (1. + z)
+    return {'pk_mean': np.mean(A * np.array(K) ** ns * growth_factor ** 2), 'growth_squared': growth_factor ** 2}
+
+
+def test_values_given_to_the_build():
+    """`build(root, derived={name: function})`: each function runs after the root, in the same run, at the point evaluated (eager or
+    under jit), and its value is a derived parameter of the graph; the graph still returns the root's value."""
+    _omega_m, _z, _A, _ns, cosmo, spectrum, likelihood = _make_nodes()
+    graph = build(likelihood, derived={'pk_mean': lambda: jnp.mean(spectrum.pk), 'growth_squared': lambda: cosmo.growth_factor ** 2})
+    assert {'pk_mean', 'growth_squared'} <= set(get_params(graph).names())
+    jitted = jax.jit(lambda point: graph(point, return_derived=True))
+    for point in POINTS:
+        for call in [lambda point: graph(point, return_derived=True), jitted]:
+            logpdf, derived = call(point)
+            assert abs(float(logpdf) - analytic_logL(**point)) < 1e-8
+            for name, expected in _expected_values(**point).items():
+                np.testing.assert_allclose(derived[name], expected, rtol=1e-12, atol=0.)
+    assert abs(float(jax.grad(graph)(POINTS[0])['A']) - float(jax.grad(build(_make_nodes()[-1]))(POINTS[0])['A'])) < 1e-8
+    with pytest.raises(ValueError, match=r"\['A'\] name parameters of the tree already"):
+        build(likelihood, derived={'A': lambda: 0.})
+
+
+def test_values_given_to_the_build_over_a_posterior():
+    """Over a Posterior, which runs its likelihood through graphs of its own, the functions run in its likelihood's graph: under jit
+    they still read the calculators at the point evaluated, not at the one before; a prior given to a value in an override is
+    evaluated at it, in the log-prior."""
+    from desilike.context import override
+    _omega_m, _z, _A, _ns, _cosmo, spectrum, likelihood = _make_nodes()
+    graph = build(Posterior(likelihood), derived={'pk_mean': lambda: jnp.mean(spectrum.pk)})
+    assert 'pk_mean' in get_params(graph).names()
+    jitted = jax.jit(lambda point: graph(point, return_derived=True))
+    for point in POINTS + POINTS[::-1]:
+        for call in [lambda point: graph(point, return_derived=True), jitted]:
+            logpdf, derived = call(point)
+            assert abs(float(logpdf) - analytic_logL(**point)) < 1e-8
+            np.testing.assert_allclose(derived['pk_mean'], _expected_values(**point)['pk_mean'], rtol=1e-12, atol=0.)
+
+    def expected(point):
+        return analytic_logL(**point) - 0.5 * ((_expected_values(**point)['pk_mean'] - 1.) / 0.1) ** 2
+
+    with override(graph, prior={'pk_mean': dict(dist='norm', loc=1., scale=0.1)}):
+        for transform in [lambda function: function, jax.jit]:
+            first, second = (transform(graph)(point) for point in POINTS)
+            assert np.allclose(second - first, expected(POINTS[1]) - expected(POINTS[0]), rtol=1e-10, atol=0.)
+
+
+def test_values_given_to_the_build_at_the_solved_values():
+    """Over a Posterior solving a parameter analytically, the functions read the calculators at the solved values."""
+    sigma_d, sigma_alpha = 0.1, 2.0
+    A = Parameter('A', value=1.0)
+    alpha = Parameter('alpha', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=sigma_alpha))
+    theory = _LinearTheory(A=A, alpha=alpha, data=DATA, covariance=np.eye(len(K)) * sigma_d ** 2)
+    graph = build(Posterior(theory, Prior()), derived={'theory_mean': lambda: jnp.mean(theory.flattheory)})
+    jitted = jax.jit(lambda point: graph(point, return_derived=True))
+    for point in [{'A': 1.0}, {'A': 1.1}]:
+        for call in [lambda point: graph(point, return_derived=True), jitted]:
+            _, derived = call(point)
+            np.testing.assert_allclose(derived['theory_mean'], np.mean((point['A'] + derived['alpha']) * np.array(K)), rtol=1e-12, atol=0.)
 
 
 def test_inplace_mutation_after_compile():
@@ -1405,6 +1513,526 @@ def test_two_stage_marginalization_multi_tracer():
         assert float(pipe_full(p_down)) < logpdf_full_at_opt + 1e-10, f'{name}-eps improves logpdf_full'
 
 
+# ── several tracers: merged linearisation and snap ────────────────────────────
+
+class _Growth(Calculator):
+    """JAX-native: growth_factor = omega_m^0.55 / (1 + z), shared by the tracers."""
+
+    def __init__(self, omega_m, z):
+        self.omega_m = omega_m
+        self.z = z
+
+    def __call__(self):
+        self.growth_factor = self.omega_m ** 0.55 / (1.0 + self.z)
+        return self.growth_factor
+
+    def tree_flatten(self):
+        return [self.growth_factor], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.growth_factor = children[0]
+        return obj
+
+
+class _SnapPT(Calculator):
+    """One per tracer: table = A * D^2 * [k^ns, k^(ns + 0.5)]."""
+    _call_count = 0
+
+    def snap_flatten(self):
+        return (), ()
+
+    def __init__(self, growth, A, ns):
+        self.growth = growth
+        self.A = A
+        self.ns = ns
+
+    def __call__(self):
+        _SnapPT._call_count += 1
+        self.table = self.A * self.growth.growth_factor ** 2 * jnp.stack([K ** self.ns, K ** (self.ns + 0.5)])
+        return self.table
+
+    def tree_flatten(self):
+        return [self.table], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.table = children[0]
+        return obj
+
+
+class _SnapTracer(Calculator):
+    """power = alpha_0 * table[0] + alpha_1 * table[1] + shot (+ sn * k^2), linear in the alphas; the shot noise differs across tracers,
+    and the sn term is left out when sn is fixed."""
+    _call_count = 0
+
+    def snap_flatten(self):
+        return (self._shot,), ()
+
+    def snap_unflatten(self, children):
+        self._shot, = children
+
+    def __init__(self, pt, alpha_0, alpha_1, sn, shot=0.):
+        self.pt = pt
+        self.alpha_0 = alpha_0
+        self.alpha_1 = alpha_1
+        self.sn = sn
+
+    def __post_init__(self, pt, alpha_0, alpha_1, sn, shot=0.):
+        self._shot = float(shot)
+
+    def __call__(self):
+        _SnapTracer._call_count += 1
+        self.power = self.alpha_0 * self.pt.table[0] + self.alpha_1 * self.pt.table[1] + self._shot
+        if not self.sn.fixed:
+            self.power = self.power + self.sn * K**2
+        return self.power
+
+    def tree_flatten(self):
+        return [self.power], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.power = children[0]
+        return obj
+
+
+class _SnapObservable(GaussianLikelihood):
+    """Gaussian likelihood of one tracer's power."""
+
+    def __init__(self, theory, data, covariance):
+        self.theory = theory
+        self.flatdata = jnp.asarray(data)
+        self.precision = jnp.linalg.inv(jnp.asarray(covariance))
+
+    def __call__(self):
+        self.flattheory = self.theory.power
+        return super().__call__()
+
+
+_TRACER_DATA = [jnp.array(np.random.default_rng(seed).normal(mean, 0.1, len(K))) for seed, mean in [(11, 1.2), (12, 0.8)]]
+_TRACER_SHOTS = [0.05, 0.1]
+
+
+def _tracer_observables(growth, tracer_indices, alpha_kwargs, sn_kwargs=(dict(value=0.), dict(value=0.))):
+    """Return the pts, tracers and observables of the given tracers (indices 0, 1), all on one *growth*; sn fixed (off) by default."""
+    pts, tracers, observables = [], [], []
+    for tracer_idx in tracer_indices:
+        suffix = f'{tracer_idx + 1:d}'
+        pt = _SnapPT(growth=growth, A=Parameter(f'A{suffix}', value=1.0), ns=Parameter(f'ns{suffix}', value=0.96))
+        alphas = {f'alpha_{alpha_idx:d}': Parameter(f'alpha_{alpha_idx:d}{suffix}', **alpha_kwargs[tracer_idx][alpha_idx]) for alpha_idx in range(2)}
+        tracer = _SnapTracer(pt=pt, sn=Parameter(f'sn{suffix}', **sn_kwargs[tracer_idx]), shot=_TRACER_SHOTS[tracer_idx], **alphas)
+        pts.append(pt)
+        tracers.append(tracer)
+        observables.append(_SnapObservable(theory=tracer, data=_TRACER_DATA[tracer_idx], covariance=np.eye(len(K)) * 0.1 ** 2))
+    return pts, tracers, observables
+
+
+def _tracer_params(tracer_indices):
+    params = {'omega_m': 0.33, 'z': 0.5}
+    tracer_values = [(1.15, 0.96), (0.9, 0.98)]
+    for tracer_idx in tracer_indices:
+        A_value, ns_value = tracer_values[tracer_idx]
+        params.update({f'A{tracer_idx + 1:d}': A_value, f'ns{tracer_idx + 1:d}': ns_value})
+    return params
+
+
+def test_merged_linearisation_matches_separate_posteriors():
+    """Two tracers on one cosmology, solved parameters of different counts (2 and 1): the joint posterior, whose groups are linearised
+    in one pass, equals the sum of the two single-tracer posteriors -- value, derived (solved) values and gradient, eager and jitted."""
+    alpha_kwargs = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))],
+                    [dict(value=0., derived='best', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0.3, derived='marg', fixed=True, prior=dict(dist='norm', loc=0., scale=1.))]]
+
+    def make_posterior(tracer_indices):
+        growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+        observables = _tracer_observables(growth, tracer_indices, alpha_kwargs)[-1]
+        return build(Posterior(SumLikelihood(observables)))
+
+    joint = make_posterior([0, 1])
+    separate = [make_posterior([tracer_idx]) for tracer_idx in range(2)]
+    # the joint posterior linearises its two groups in one pass, over one view of both tracers' components
+    assert len(joint.root._groups) == 2 and len(joint.root._merged[0].root) == 2
+    assert all(len(posterior.root._groups) == 1 for posterior in separate)
+
+    params = _tracer_params([0, 1])
+    separate_params = [_tracer_params([tracer_idx]) for tracer_idx in range(2)]
+
+    for transform in [lambda function: function, jax.jit]:
+        joint_value, joint_derived = transform(lambda values: joint(values, return_derived=True))(params)
+        expected_value, expected_derived = 0., {}
+        for posterior, values in zip(separate, separate_params):
+            value, derived = transform(lambda values, posterior=posterior: posterior(values, return_derived=True))(values)
+            expected_value += value
+            expected_derived.update(derived)
+        assert np.allclose(joint_value, expected_value, rtol=1e-12, atol=1e-10)
+        for name in ['alpha_01', 'alpha_11', 'alpha_02']:
+            assert np.allclose(joint_derived[name], expected_derived[name], rtol=1e-10, atol=1e-12), name
+        assert np.allclose(joint_derived['alpha_12'], 0.3)
+
+    joint_gradient = jax.jit(jax.grad(joint))(params)
+    expected_gradient = dict.fromkeys(params, 0.)
+    for posterior, values in zip(separate, separate_params):
+        for name, value in jax.jit(jax.grad(posterior))(values).items():
+            expected_gradient[name] += value
+    for name in params:
+        assert np.allclose(joint_gradient[name], expected_gradient[name], rtol=1e-10, atol=1e-10), name
+
+
+def test_derived_values_at_the_solved_values_come_from_the_solve():
+    """With solved parameters, a traced call takes the derived values from the runs of the solve: an output of a calculator depending
+    on no solved parameter from the pre-pass (sigma, which has a prior) or from the view of its component (shift), and one written
+    downstream of a solved parameter (each tracer's norm) from a view over its writers alone, run at the solved values with the pre-pass
+    outputs injected. They equal those of an eager call, which runs the whole likelihood at the solved values and leaves its calculators
+    there; so do the value and the gradient (against finite differences)."""
+
+    class _GrowthSigma(_Growth):
+
+        def __init__(self, omega_m, z):
+            super().__init__(omega_m, z)
+            self.sigma = Parameter('sigma', value=0.8, derived=True)
+
+        def __call__(self):
+            super().__call__()
+            self.sigma.value = 0.8 * self.growth_factor
+
+    class _NormTracer(_SnapTracer):
+
+        def __init__(self, pt, alpha_0, alpha_1, sn, shot=0., norm=None):
+            super().__init__(pt, alpha_0, alpha_1, sn, shot=shot)
+            self.norm = norm
+
+        def __post_init__(self, pt, alpha_0, alpha_1, sn, shot=0., norm=None):
+            super().__post_init__(pt, alpha_0, alpha_1, sn, shot=shot)
+
+        def __call__(self):
+            super().__call__()
+            self.norm.value = jnp.sum(self.power)
+
+    class _ShiftTheory(Calculator):
+
+        def __init__(self, growth, amplitude):
+            self.growth = growth
+            self.amplitude = amplitude
+            self.shift = Parameter('shift', value=0., derived=True)
+
+        def __call__(self):
+            self.shift.value = self.amplitude * self.growth.growth_factor
+            self.power = self.shift.value * jnp.ones_like(K)
+
+        def tree_flatten(self):
+            return [self.power], None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            obj = object.__new__(cls)
+            obj.power = children[0]
+            return obj
+
+    growth = _GrowthSigma(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    growth.sigma.update(prior=dict(dist='norm', loc=0.3, scale=0.1))
+    alpha_kwargs = dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.))
+    tracers, observables = [], []
+    for tracer_idx in range(2):
+        suffix = f'{tracer_idx + 1:d}'
+        pt = _SnapPT(growth=growth, A=Parameter(f'A{suffix}', value=1.0), ns=Parameter(f'ns{suffix}', value=0.96))
+        tracer = _NormTracer(pt=pt, alpha_0=Parameter(f'alpha_0{suffix}', **alpha_kwargs), alpha_1=Parameter(f'alpha_1{suffix}', **alpha_kwargs),
+                             sn=Parameter(f'sn{suffix}', value=0., fixed=True), shot=_TRACER_SHOTS[tracer_idx],
+                             norm=Parameter(f'norm{suffix}', value=0., derived=True))
+        tracers.append(tracer)
+        observables.append(_SnapObservable(theory=tracer, data=_TRACER_DATA[tracer_idx], covariance=np.eye(len(K)) * 0.1 ** 2))
+    shift_theory = _ShiftTheory(growth, Parameter('amplitude', value=1., prior=dict(dist='norm', loc=1., scale=1.)))
+    observables.append(_SnapObservable(theory=shift_theory, data=_TRACER_DATA[0], covariance=np.eye(len(K)) * 0.1 ** 2))
+    posterior = build(Posterior(SumLikelihood(observables)))
+
+    root = posterior.root
+    assert root._derived_from_global == ['sigma'] and root._derived_from_views == [['shift']]
+    _rest_pipe, rest_global, rest_names = root._derived_rest
+    assert sorted(rest_names) == ['norm1', 'norm2']
+    assert sorted(type(node).__name__ for node in rest_global) == ['_GrowthSigma', '_SnapPT', '_SnapPT']
+
+    params = _tracer_params([0, 1]) | {'amplitude': 1.3}
+    names = ['sigma', 'shift', 'norm1', 'norm2', 'alpha_01', 'alpha_11', 'alpha_02', 'alpha_12']
+    eager_value, eager_derived = posterior(params, return_derived=True)
+    for tracer_idx, tracer in enumerate(tracers):
+        assert np.allclose(eager_derived[f'norm{tracer_idx + 1:d}'], np.sum(tracer.power), rtol=1e-12)
+    growth_factor = 0.33 ** 0.55 / 1.5
+    assert np.allclose(eager_derived['sigma'], 0.8 * growth_factor, rtol=1e-12)
+    assert np.allclose(eager_derived['shift'], 1.3 * growth_factor, rtol=1e-12)
+    jitted_value, jitted_derived = jax.jit(lambda values: posterior(values, return_derived=True))(params)
+    assert np.allclose(jitted_value, eager_value, rtol=1e-12, atol=1e-10)
+    for name in names:
+        assert np.allclose(jitted_derived[name], eager_derived[name], rtol=1e-10, atol=1e-12), name
+
+    gradient = jax.jit(jax.grad(posterior))(params)
+    step = 1e-6
+    for name in ['omega_m', 'amplitude', 'A1']:
+        finite_difference = (posterior(params | {name: params[name] + step}) - posterior(params | {name: params[name] - step})) / (2 * step)
+        assert np.allclose(gradient[name], finite_difference, rtol=1e-6, atol=1e-6), name
+
+
+def test_snap_is_automatic_and_matches_unsnapped():
+    """The build snaps the pts and the tracers of two tracers (classes whose ``snap_flatten()`` gives what may differ and what must be the
+    same): one ``__call__`` each in traced graphs, the same value, derived values and gradient as with ``override(snap=False)``, fewer
+    traced calls, and the same on a copy. The tracers differ in their shot noise (batched) and in the value of sn. The observables, whose
+    class does not give it, are not snapped."""
+    from desilike.context import override
+    alpha_kwargs = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))]] * 2
+    sn_kwargs = [dict(value=0.7, prior=dict(dist='norm', loc=0., scale=1.)), dict(value=0.1, prior=dict(dist='norm', loc=0., scale=1.))]
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    posterior = Posterior(SumLikelihood(_tracer_observables(growth, [0, 1], alpha_kwargs, sn_kwargs=sn_kwargs)[-1]))
+    params = _tracer_params([0, 1]) | {'sn1': 0.3, 'sn2': 0.2}
+    alpha_names = ['alpha_01', 'alpha_11', 'alpha_02', 'alpha_12']
+
+    def traced(pipe, snapped):
+        """Value, derived values and gradient from jitted calls, and the number of pt and tracer calls their tracing made."""
+        with override(pipe, snap=snapped):
+            _SnapPT._call_count = _SnapTracer._call_count = 0
+            value, derived = jax.jit(lambda values: pipe(values, return_derived=True))(params)
+            gradient = jax.jit(jax.grad(pipe))(params)
+        return value, {name: derived[name] for name in alpha_names}, gradient, (_SnapPT._call_count, _SnapTracer._call_count)
+
+    pipe = build(posterior)
+    assert sorted(type(plan['members'][0]).__name__ for plan in pipe.root._likelihood._snap_plans) == ['_SnapPT', '_SnapTracer']
+    reference_value, reference_derived, reference_gradient, reference_counts = traced(pipe, snapped=False)
+    for snapped_pipe in [pipe, build(copy(posterior))]:
+        value, derived, gradient, counts = traced(snapped_pipe, snapped=True)
+        assert np.allclose(value, reference_value, rtol=1e-12, atol=1e-10)
+        for name in alpha_names:
+            assert np.allclose(derived[name], reference_derived[name], rtol=1e-10, atol=1e-12), name
+        for name in params:
+            assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-10), name
+        assert all(count < reference_count for count, reference_count in zip(counts, reference_counts)), (counts, reference_counts)
+    assert np.allclose(pipe(params), reference_value, rtol=1e-12, atol=1e-10)  # eager
+
+
+def test_snap_follows_override_of_fixed():
+    """``fixed`` changed by override() after the build is what a snapped graph traces, with the unsnapped graph's value and gradient
+    under the same override: members fixing different parameters run apart, those fixing the same run together. sn, free on both tracers
+    at the build and fixed on one of them, runs the tracers apart, and fixed on both runs them together; ns, fixed on both pts (without a
+    prior) and freed on one, runs the pts apart."""
+    from desilike.context import override
+    alpha_kwargs = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))]] * 2
+    sn_kwargs = [dict(value=0.7, prior=dict(dist='norm', loc=0., scale=1.)), dict(value=0.1, prior=dict(dist='norm', loc=0., scale=1.))]
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    pipe = build(Posterior(SumLikelihood(_tracer_observables(growth, [0, 1], alpha_kwargs, sn_kwargs=sn_kwargs)[-1])))
+    base_params = _tracer_params([0, 1])
+
+    def traced(transform=lambda function: function):
+        """The value (or its *transform*) traced again, with the number of pt and tracer calls the trace made: jax keys its trace
+        cache on the function, while override() changes what a trace reads."""
+        _SnapPT._call_count = _SnapTracer._call_count = 0
+        function = jax.jit(transform(lambda values: pipe(values)))
+        return lambda values: (function(values), (_SnapPT._call_count, _SnapTracer._call_count))
+
+    for fixed, params in [({'sn1': True}, base_params | {'sn2': 0.2}), ({'sn1': True, 'sn2': True}, base_params),
+                          ({'ns1': False}, base_params)]:
+        with override(pipe, fixed=fixed):
+            with override(pipe, snap=False):
+                reference_value, reference_counts = traced()(params)
+                reference_gradient = traced(jax.grad)(params)[0]
+            value, counts = traced()(params)
+            gradient = traced(jax.grad)(params)[0]
+        assert np.allclose(value, reference_value, rtol=1e-12, atol=1e-10), fixed
+        for name in params:
+            assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-10), (fixed, name)
+        # the tracers run together unless one fixes sn and not the other, and so do the pts with ns
+        assert (counts[1] == reference_counts[1]) if len(fixed) == 1 and 'sn1' in fixed else (counts[1] < reference_counts[1]), (fixed, counts, reference_counts)
+        assert (counts[0] == reference_counts[0]) if 'ns1' in fixed else (counts[0] < reference_counts[0]), (fixed, counts, reference_counts)
+    params = base_params | {'sn1': 0.3, 'sn2': 0.2}
+    with override(pipe, snap=False):
+        reference_value = traced()(params)[0]
+    assert np.allclose(traced()(params)[0], reference_value, rtol=1e-12, atol=1e-10)
+
+
+@pytest.mark.parametrize('snapped', [False, True])
+def test_checkpoint_matches_plain(snapped):
+    """Calculators tagged ``_checkpoint`` (rematerialised in the backward pass) give the same value and gradient, alone or snapped."""
+    from desilike.context import override
+    alpha_kwargs = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))]] * 2
+
+    def make_pipe(checkpointed):
+        growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+        pts, tracers, observables = _tracer_observables(growth, [0, 1], alpha_kwargs)
+        for calculator in pts + tracers:
+            calculator._checkpoint = checkpointed
+        return build(Posterior(SumLikelihood(observables)))
+
+    params = _tracer_params([0, 1])
+    reference, checkpointed = make_pipe(False), make_pipe(True)
+    with override(reference, snap=snapped), override(checkpointed, snap=snapped):
+        assert np.allclose(jax.jit(checkpointed)(params), jax.jit(reference)(params), rtol=1e-12, atol=1e-10)
+        reference_gradient, gradient = jax.jit(jax.grad(reference))(params), jax.jit(jax.grad(checkpointed))(params)
+        for name in params:
+            assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-10), name
+        # the remat is in the gradient's program
+        jaxpr = str(jax.make_jaxpr(jax.grad(checkpointed))(params))
+        assert 'remat' in jaxpr or 'checkpoint' in jaxpr
+
+
+def test_snap_groups_the_readers_of_emulated_calculators():
+    """Two pts deployed from two emulators (two deployed classes): their tracers, which read them through their outputs, run as one snap
+    group, with the unsnapped graph's value and gradient. The emulated pts run one by one."""
+    from desilike.context import override
+    from desilike.base import replace
+    from desilike.emulators import Emulator, Space
+    alpha_kwargs = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))]] * 2
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    pts, _tracers, observables = _tracer_observables(growth, [0, 1], alpha_kwargs)
+    posterior = Posterior(SumLikelihood(observables))
+    for tracer_idx, pt in enumerate(pts):
+        emulator = Emulator(pt, Space(bounds={f'A{tracer_idx + 1:d}': (0.8, 1.4), f'ns{tracer_idx + 1:d}': (0.9, 1.)}))
+        emulator.train(budget=3)
+        replace(posterior, pt, emulator.to_calculator())
+    pipe = build(posterior)
+    assert sorted(type(plan['members'][0]).__name__ for plan in pipe.root._likelihood._snap_plans) == ['_SnapTracer']
+    params = {'A1': 1.15, 'ns1': 0.96, 'A2': 0.9, 'ns2': 0.98}
+    with override(pipe, snap=False):
+        reference_value = jax.jit(pipe)(params)
+        reference_gradient = jax.jit(jax.grad(pipe))(params)
+    assert np.allclose(jax.jit(pipe)(params), reference_value, rtol=1e-12, atol=1e-10)
+    gradient = jax.jit(jax.grad(pipe))(params)
+    for name in params:
+        assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-10), name
+
+
+class _FactorPT(_SnapPT):
+    """A pt whose tracer reads a factor of its instance data through a method, besides its outputs, which it declares in its tree_flatten
+    aux."""
+
+    def tree_flatten(self):
+        return [self.table], (self._factor,)
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.table = children[0]
+        obj._factor, = aux
+        return obj
+
+    def __init__(self, growth, A, ns, factor=1.):
+        super().__init__(growth, A, ns)
+
+    def __post_init__(self, growth, A, ns, factor=1.):
+        self._factor = float(factor)
+
+    def scaled_table(self):
+        return self._factor * self.table
+
+
+class _FactorTracer(_SnapTracer):
+    """A tracer reading its pt's table through the pt's method."""
+
+    def __call__(self):
+        self.power = self.alpha_0 * self.pt.scaled_table()[0] + self.alpha_1 * self.pt.scaled_table()[1] + self._shot
+        return self.power
+
+
+def test_snap_refuses_dependencies_of_different_instance_data():
+    """Tracers whose pts differ in their tree_flatten aux (a factor the tracers read through a pt method) do not run as one snap group,
+    which would read the first pt's factor for both: the graph gives the unsnapped value."""
+    from desilike.context import override
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    observables = []
+    for tracer_idx, factor in enumerate([1., 2.]):
+        suffix = f'{tracer_idx + 1:d}'
+        pt = _FactorPT(growth=growth, A=Parameter(f'A{suffix}', value=1.), ns=Parameter(f'ns{suffix}', value=0.96), factor=factor)
+        alphas = {f'alpha_{alpha_idx:d}': Parameter(f'alpha_{alpha_idx:d}{suffix}', value=0.5, prior=dict(dist='norm', loc=0., scale=2.))
+                  for alpha_idx in range(2)}
+        tracer = _FactorTracer(pt=pt, sn=Parameter(f'sn{suffix}', value=0.), shot=_TRACER_SHOTS[tracer_idx], **alphas)
+        observables.append(_SnapObservable(theory=tracer, data=_TRACER_DATA[tracer_idx], covariance=np.eye(len(K)) * 0.1 ** 2))
+    pipe = build(Posterior(SumLikelihood(observables)))
+    assert not any(type(plan['members'][0]) is _FactorTracer for plan in pipe.root._likelihood._snap_plans)
+    params = _tracer_params([0, 1]) | {'alpha_01': 0.4, 'alpha_11': 0.6, 'alpha_02': 0.3, 'alpha_12': 0.7}
+    with override(pipe, snap=False):
+        reference_value = jax.jit(pipe)(params)
+    assert np.allclose(jax.jit(pipe)(params), reference_value, rtol=1e-12, atol=1e-10)
+
+
+def _tilted_emulated_posterior(bounds_per_tracer):
+    """A posterior of two tracers whose pts (tilts 0.5 and 0.7) on the same parameters (A, ns) are emulated over *bounds_per_tracer*, their
+    emulators differing in their trained coefficients (their snap children); the solved alphas analytically marginalized."""
+    from desilike.base import replace
+    from desilike.emulators import Emulator, Space
+
+    class _TiltPT(_SnapPT):
+        """table = A * D^2 * [k^ns, k^(ns + tilt)]: two pts of different tilts, trained apart, differ in their emulators' coefficients."""
+
+        def __init__(self, growth, A, ns, tilt=0.5):
+            super().__init__(growth, A, ns)
+
+        def __post_init__(self, growth, A, ns, tilt=0.5):
+            self._tilt = float(tilt)
+
+        def __call__(self):
+            self.table = self.A * self.growth.growth_factor ** 2 * jnp.stack([K ** self.ns, K ** (self.ns + self._tilt)])
+            return self.table
+
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    A, ns = Parameter('A', value=1.), Parameter('ns', value=0.96)
+    pts, observables = [], []
+    for tracer_idx, tilt in enumerate([0.5, 0.7]):
+        suffix = f'{tracer_idx + 1:d}'
+        pt = _TiltPT(growth=growth, A=A, ns=ns, tilt=tilt)
+        alphas = {f'alpha_{alpha_idx:d}': Parameter(f'alpha_{alpha_idx:d}{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.))
+                  for alpha_idx in range(2)}
+        tracer = _SnapTracer(pt=pt, sn=Parameter(f'sn{suffix}', value=0.), shot=_TRACER_SHOTS[tracer_idx], **alphas)
+        pts.append(pt)
+        observables.append(_SnapObservable(theory=tracer, data=_TRACER_DATA[tracer_idx], covariance=np.eye(len(K)) * 0.1 ** 2))
+    posterior = Posterior(SumLikelihood(observables))
+    for pt, bounds in zip(pts, bounds_per_tracer):
+        emulator = Emulator(pt, Space(bounds=bounds))
+        emulator.train(budget=3)
+        replace(posterior, pt, emulator.to_calculator())
+    return build(posterior)
+
+
+def test_snap_runs_calculators_deployed_from_emulators_of_one_class():
+    """Two pts deployed from two emulators of their class, trained over one box: they run as one snap group (the coefficients set to each
+    member's in one vmapped prediction), and so do their tracers, with the unsnapped graph's value, gradient and derived values (the
+    emulators' constraints, written by the members)."""
+    from desilike.context import override
+    bounds = {'A': (0.8, 1.4), 'ns': (0.9, 1.)}
+    pipe = _tilted_emulated_posterior([bounds, bounds])
+    groups = sorted((type(plan['members'][0]).__name__, len(plan['members'])) for plan in pipe.root._likelihood._snap_plans)
+    assert groups == [('Emulated_TiltPT', 2), ('_SnapTracer', 2)], groups
+    emulator_plan = next(plan for plan in pipe.root._likelihood._snap_plans if type(plan['members'][0]).__name__ == 'Emulated_TiltPT')
+    assert any(stacked is not None for stacked in emulator_plan['children_stacked']), 'the coefficients differ'
+    assert emulator_plan['outputs'], 'the emulators write their constraints'
+    params = {'A': 1.15, 'ns': 0.96}
+    with override(pipe, snap=False):
+        reference_value, reference_derived = jax.jit(lambda values: pipe(values, return_derived=True))(params)
+        reference_gradient = jax.jit(jax.grad(pipe))(params)
+    value, derived = jax.jit(lambda values: pipe(values, return_derived=True))(params)
+    assert np.allclose(value, reference_value, rtol=1e-12, atol=1e-10)
+    for name in reference_derived:
+        assert np.allclose(derived[name], reference_derived[name], rtol=1e-10, atol=1e-12), name
+    gradient = jax.jit(jax.grad(pipe))(params)
+    for name in params:
+        assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-10), name
+
+
+def test_snap_keeps_apart_emulators_differing_out_of_their_declared_leaves():
+    """Two emulators of their class, trained over two boxes: their pts do not run as one snap group (the box, in their snap aux, differs),
+    their tracers do, as they read the pts through their outputs only. The graph gives the unsnapped value."""
+    from desilike.context import override
+    pipe = _tilted_emulated_posterior([{'A': (0.8, 1.4), 'ns': (0.9, 1.)}, {'A': (0.7, 1.5), 'ns': (0.9, 1.)}])
+    groups = sorted(type(plan['members'][0]).__name__ for plan in pipe.root._likelihood._snap_plans)
+    assert groups == ['_SnapTracer'], groups
+    params = {'A': 1.15, 'ns': 0.96}
+    with override(pipe, snap=False):
+        reference_value = jax.jit(pipe)(params)
+    assert np.allclose(jax.jit(pipe)(params), reference_value, rtol=1e-12, atol=1e-10)
+
+
 def test_marginalization_nonzero_prior_center():
     """Analytic marginalization with a non-zero prior center (mu != 0).
 
@@ -1609,8 +2237,8 @@ def test_marginalization_with_non_gaussian_components(n_non_gaussian):
     """A non-Gaussian arm must contribute itself, not the whole likelihood.
 
     Two conditions together, and only together: a solved parameter, which is what routes a fit
-    through ``Posterior._marg_loglik`` at all, and an arm that is not a ``GaussianLikelihood``.
-    ``_marg_loglik`` builds one pipe per non-Gaussian component as a view over the shared context,
+    through the analytic marginalisation of ``Posterior.__call__`` at all, and an arm that is not a ``GaussianLikelihood``.
+    ``Posterior.__post_init__`` builds one pipe per non-Gaussian component as a view over the shared context,
     and a view spans that context in its RETURN VALUE too -- so without an explicit ``output`` each
     such pipe returned the whole likelihood and the total came out
     ``n_non_gaussian * logL + (the Gaussian parts, correctly)``.
@@ -2143,7 +2771,7 @@ def test_build_graph_auto_share_params():
     Two calculators constructed independently with a Parameter('omega_m', ...) should be
     compiled together without requiring an explicit share_params() call.
     """
-    from desilike.base import _trace_graph, build
+    from desilike.graph import _trace_graph, build
 
     omega_m_1 = Parameter('omega_m', value=0.3)
     z_1 = Parameter('z', value=0.5)
@@ -2419,7 +3047,7 @@ def test_jit_then_eager_does_not_leak_tracers(kind):
 
     This is the shape of a bug that recurred three times and was never covered: a profiler
     maximises the posterior under `jax.jit`, then calls it EAGERLY with `return_derived=True` to
-    fill in the derived parameters (`profilers/base.py:_add_derived`). If anything the traced
+    fill in the derived parameters (`BaseProfiler.maximize`, in `profilers/base.py`). If anything the traced
     call touched retains a Tracer -- a shared `Parameter._value`, a nested graph's memo, a node
     attribute -- the eager call picks it up and raises `UnexpectedTracerError`, from wherever the
     stale value is first USED rather than from where it came.
@@ -2581,17 +3209,11 @@ def test_copy_copies_arguments_before_the_calculator_that_receives_them():
     assert twin.pt.template is not template and twin.pt.template.k == 2.
 
 
-def test_a_build_restarts_the_tree_from_its_declaration_and_keeps_its_parameters():
-    """A build re-runs every `__init__`, so what another calculator wrote onto a node at an
-    earlier build is cleared and this graph's `__post_init__` pass registers exactly what this
-    graph needs -- two builds configure the tree identically instead of accumulating.
-
-    What a re-init keeps is the Parameters: the ones `__init__` creates are bound back by name to
-    the ones the tree held on entry, so a prior set through `get_params()` is the object the graph
-    reads.  That rebinding is only sound because no `__init__` builds a graph of its own (see
-    `Posterior.__post_init__`): one that did would be left holding the Parameters the re-init
-    created, which the rebinding cannot reach, and a traced call then stranded a tracer on them.
-    """
+def test_a_build_runs_no_constructor_and_keeps_its_parameters():
+    """A build takes the tree as it stands: no constructor runs, so the parameters a build reads are the objects held before it,
+    with the settings made on them, and what was set on a node by hand stays. What a `__post_init__` registers on another node
+    is per build: the node it registers on starts again from its own declaration in its `__post_init__`, which runs first (as
+    `PrimordialCosmology` does with requirements), so two builds configure the tree identically instead of accumulating."""
     from desilike.base import Calculator, build, copy, get_params
     from desilike.parameter import Parameter
 
@@ -2599,7 +3221,10 @@ def test_a_build_restarts_the_tree_from_its_declaration_and_keeps_its_parameters
 
         def __init__(self, requirements=()):
             self.h = Parameter('h', value=0.7)
-            self.requirements = list(requirements)
+            self._declared_requirements = list(requirements)
+
+        def __post_init__(self, requirements=()):
+            self.requirements = list(self._declared_requirements)
 
         def __call__(self):
             self.value = self.h * 1.
@@ -2636,19 +3261,75 @@ def test_a_build_restarts_the_tree_from_its_declaration_and_keeps_its_parameters
             return obj
 
     cosmo = Cosmo(requirements=['age'])
-    cosmo.requirements.append('by hand')     # not an input, so a build does not keep it
+    cosmo.note = 'by hand'
     template = Template(cosmo=cosmo)
     h = get_params(template)['h']
     h.update(prior={'limits': [0.6, 0.8]})
-
     for _ in range(2):
         graph = build(template)
         # the constructor's own requirement, plus exactly one registration from this build
         assert cosmo.requirements == ['age', 'pk']
         assert graph.params['h'] is h and graph.params['h'].prior.limits == (0.6, 0.8)
+        assert template.cosmo is cosmo and cosmo.note == 'by hand'
     # copy() binds to a clone of the original's `h`: same prior, distinct object
     h_copy = get_params(copy(template))['h']
     assert h_copy is not h and h_copy.prior.limits == (0.6, 0.8)
+
+
+@pytest.mark.parametrize('update_theory', [False, True])
+def test_a_posterior_build_keeps_parameters_customised_after_an_update(update_theory):
+    """After an ``update()`` of a theory under a built Posterior, the parameters it re-creates and the ones it creates anew are the
+    ones to customise; the next build keeps those settings, also when the observable updates its theory in its ``__init__``, as
+    desilike observables do. The build used to bind to the Posterior's list of its likelihood's parameters as of its last build,
+    which handed the updated theory its old ``b`` back and left its new ``extra`` at its class defaults."""
+    from desilike.base import get_params
+
+    class Theory(Calculator):
+
+        def __init__(self, with_extra=False, k=None):
+            self.b = Parameter('b', value=1., prior=dict(limits=[0., 2.]))
+            self.extra = Parameter('extra', value=0.5, prior=dict(limits=[0., 1.])) if with_extra else None
+            self.k = k
+
+        def __call__(self):
+            self.power = self.b * K + (self.extra * K**2 if self.extra is not None else 0.)
+            return self.power
+
+        def tree_flatten(self):
+            return [self.power], None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            obj = object.__new__(cls)
+            obj.power = children[0]
+            return obj
+
+    class Observable(GaussianLikelihood):
+
+        def __init__(self, theory):
+            self.theory = theory
+            if update_theory:
+                self.theory.update(k=K)
+            self.flatdata = DATA
+            self.precision = jnp.eye(len(K)) / 0.1**2
+
+        def __call__(self):
+            self.flattheory = self.theory.power
+            return super().__call__()
+
+    theory = Theory()
+    posterior = build(Posterior(Observable(theory)))
+    assert 'extra' not in get_params(posterior)
+    theory.update(with_extra=True)
+    get_params(theory)['extra'].update(value=0.25, fixed=True)
+    get_params(theory)['b'].update(prior=dict(limits=[0.5, 1.5]))
+    posterior = build(posterior.root)
+    params = get_params(posterior)
+    assert params['extra'].fixed and params['extra'].value == 0.25
+    assert params['b'].prior.limits == (0.5, 1.5)
+    assert params['b'] is get_params(theory)['b']
+    expected = -0.5 * np.sum(((1.2 * K + 0.25 * K**2 - DATA) / 0.1)**2)
+    assert np.allclose(posterior({'b': 1.2}), expected + params['b'].prior.logpdf(1.2), rtol=1e-12)
 
 
 def test_update_invalidates_the_graphs_built_over_the_node():
@@ -2781,3 +3462,1422 @@ def test_a_later_build_makes_the_earlier_graph_stale_and_copy_keeps_both():
     fourth = build(twin)
     build(Doubled(inner=copy(twin)))
     assert float(fourth(amplitude=1.)) == 2.
+
+
+def test_update_keeps_each_parameter_and_its_settings():
+    """``update()`` runs the constructor again, and each parameter it declares again under a name it held is the same object
+    afterwards (a reference kept, a ``share_params`` tie stay valid), with the settings made on it outside the constructor; the
+    fields nobody set follow the new declaration, and a name the constructor no longer declares is gone."""
+    from desilike.base import get_params
+
+    class Theory(Calculator):
+
+        def __init__(self, with_extra=False, center=1.):
+            self.b = Parameter('b', value=center, prior=dict(limits=[0., 2.]), latex=f'b_{{{center}}}')
+            self.c = Parameter('c', value=0.1, prior=dict(limits=[-1., 1.]))
+            self.extra = Parameter('extra', value=0.5, prior=dict(limits=[0., 1.])) if with_extra else None
+
+        def __call__(self):
+            self.power = self.b * K + self.c * K**2 + (self.extra * K**3 if self.extra is not None else 0.)
+            return self.power
+
+    theory = Theory()
+    b, c = get_params(theory)['b'], get_params(theory)['c']
+    b.update(prior=dict(limits=[0.5, 1.5]))
+    c.update(fixed=True, value=0.2)
+    theory.update(with_extra=True, center=1.2)
+    params = get_params(theory)
+    assert params['b'] is b and params['c'] is c and 'extra' in params
+    assert b.prior.limits == (0.5, 1.5) and b.value == 1.2 and b.latex() == 'b_{1.2}'
+    assert c.fixed and c.value == 0.2
+    theory.update(with_extra=False)
+    assert 'extra' not in get_params(theory) and get_params(theory)['b'] is b
+    # the parameters a constructor is handed are the caller's: they are taken as given
+    handed = Parameter('b', value=0.7, prior=dict(limits=[0., 1.]))
+
+    class Wrapper(Calculator):
+
+        def __init__(self, b):
+            self.b = b
+
+        def __call__(self):
+            return self.b
+
+    wrapper = Wrapper(b=b)
+    wrapper.update(b=handed)
+    assert get_params(wrapper)['b'] is handed and b.prior.limits == (0.5, 1.5)
+
+
+def test_update_and_copy_keep_a_namespace_set_outside_the_constructor():
+    """A namespace set with ``param.update(namespace=...)`` outside the constructor is the user's setting, as a prior is: the
+    calculator's ``update()`` and :func:`copy` recognise the parameter by the name its constructor declared, and keep the namespace with
+    the other settings. A namespace given replaces the current one, and the basename (so the name) cannot be updated."""
+
+    class Theory(Calculator):
+
+        def __init__(self, scale=1.):
+            self.scale = scale
+            self.b1 = Parameter('b1', value=1., prior=dict(limits=[0., 3.]))
+
+        def __call__(self):
+            return self.b1 * self.scale * K
+
+    theory = Theory()
+    b1 = get_params(theory)['b1']
+    b1.update(namespace='LRG1', prior=dict(limits=[0.5, 2.]))
+    b1.update(namespace='LRG2')
+    assert b1.name == 'LRG2.b1'
+    theory_copy = copy(theory)
+    theory.update(scale=2.)
+    assert get_params(theory)['LRG2.b1'] is b1 and get_params(theory_copy)['LRG2.b1'] is not b1
+    for calculator in [theory, theory_copy]:
+        params = get_params(calculator)
+        assert list(params.names()) == ['LRG2.b1'] and params['LRG2.b1'].prior.limits == (0.5, 2.)
+
+    # Two calculators of one class, renamed apart in a tree, stay apart in its copy.
+    class Pair(Calculator):
+
+        def __init__(self, first, second):
+            self.first, self.second = first, second
+
+        def __call__(self):
+            return self.first() + self.second()
+
+    first, second = Theory(), Theory()
+    get_params(first)['b1'].update(namespace='LRG')
+    get_params(second)['b1'].update(namespace='ELG')
+    assert sorted(get_params(copy(Pair(first, second))).names()) == ['ELG.b1', 'LRG.b1']
+
+    for field in ['basename', 'name']:
+        with pytest.raises(ValueError, match='fixed by the declaration'):
+            b1.update(**{field: 'b2'})
+
+
+def test_calculator_linked_after_construction_raises():
+    """A node's links to other calculators are declared in ``__init__``: one that ``__post_init__`` adds would run outside the
+    graph, which neither orders nor recomputes it, so a build refuses it."""
+
+    class Leaf(Calculator):
+
+        def __init__(self):
+            self.a = Parameter('a', value=1., prior=dict(limits=[0., 2.]))
+
+        def __call__(self):
+            self.result = self.a * 2.
+            return self.result
+
+    class Root(Calculator):
+
+        def __init__(self, leaf):
+            self.leaf = leaf
+
+        def __post_init__(self, leaf):
+            self.late = Leaf()
+
+        def __call__(self):
+            return self.leaf.result
+
+    with pytest.raises(RuntimeError, match='after its construction'):
+        build(Root(Leaf()))
+
+
+def test_a_traced_call_leaves_no_tracer_on_the_calculators():
+    """A traced call restores what it wrote onto the calculators (their outputs), not only the parameters: an eager call after it
+    reads concrete outputs, also when it finds its inputs unchanged and reuses what the last eager call left."""
+    graph = build(_make_nodes()[-1])
+    graph(omega_m=0.3, z=0.5, A=1.0, ns=0.96)
+    spectrum = next(node for node in graph.nodes if type(node).__name__ == 'PowerSpectrum')
+    eager_power = spectrum.pk
+    jax.jit(lambda amplitude: graph(omega_m=0.3, z=0.5, A=amplitude, ns=0.96))(1.1)
+    jax.grad(lambda amplitude: graph(omega_m=0.3, z=0.5, A=amplitude, ns=0.96))(1.1)
+    assert spectrum.pk is eager_power and not isinstance(spectrum.pk, jax.core.Tracer)
+    assert abs(float(graph(omega_m=0.3, z=0.5, A=1.0, ns=0.96)) - analytic_logL(0.3, 0.5, 1.0, 0.96)) < 1e-8
+
+
+# ── Parameters computed by calculators (reparameterization) ─────────────────────────────────────────────────────────────────────
+
+class _PhysicalAlphas(Calculator):
+    """Computes a tracer's alpha_0 and alpha_1 from alpha_0p = alpha_0 D and alpha_1p = alpha_1 D^2 (D the growth factor), writing them
+    in its ``__call__``: a calculator that computes parameters (``derived=self``)."""
+
+    def __init__(self, growth, alpha_0, alpha_1, suffix):
+        self.growth = growth
+        self.alpha_0p = Parameter(f'alpha_0p{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.))
+        self.alpha_1p = Parameter(f'alpha_1p{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))
+        self.alpha_0, self.alpha_1 = alpha_0.update(derived=self), alpha_1.update(derived=self)
+
+    def __call__(self):
+        growth_factor = self.growth.growth_factor
+        self.alpha_0.value = self.alpha_0p / growth_factor
+        self.alpha_1.value = self.alpha_1p / growth_factor ** 2
+
+    def tree_flatten(self):
+        return [], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return object.__new__(cls)
+
+
+class _PhysicalTracer(_SnapTracer):
+    """The same model as a _SnapTracer reparameterized with _PhysicalAlphas and sn = snp D, computed in the tracer itself."""
+
+    def snap_flatten(self):
+        return None
+
+    def __init__(self, pt, growth, alpha_0p, alpha_1p, snp, shot=0.):
+        self.pt = pt
+        self.growth = growth
+        self.alpha_0p, self.alpha_1p, self.snp = alpha_0p, alpha_1p, snp
+
+    def __post_init__(self, pt, growth, alpha_0p, alpha_1p, snp, shot=0.):
+        self._shot = float(shot)
+
+    def __call__(self):
+        growth_factor = self.growth.growth_factor
+        self.power = (self.alpha_0p / growth_factor * self.pt.table[0] + self.alpha_1p / growth_factor ** 2 * self.pt.table[1] + self._shot
+                      + self.snp * growth_factor * K**2)
+        return self.power
+
+
+def _snp(suffix):
+    return Parameter(f'snp{suffix}', value=0.1, prior=dict(dist='norm', loc=0., scale=1.))
+
+
+def _reparameterized_posterior(form):
+    """Two tracers whose alphas (solved) and sn are computed from alpha_0p, alpha_1p (solved) and snp (sampled): the alphas by a
+    calculator writing them (form 'writer') or by expressions reading the growth calculator (form 'expression'), sn with
+    :func:`reparameterize`."""
+    from desilike import reparameterize
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    alpha_kwargs = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                     dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))]] * 2
+    sn_kwargs = [dict(value=0., prior=dict(dist='norm', loc=0., scale=1.))] * 2
+    _pts, tracers, observables = _tracer_observables(growth, [0, 1], alpha_kwargs, sn_kwargs=sn_kwargs)
+    for tracer_idx, tracer in enumerate(tracers):
+        suffix = f'{tracer_idx + 1:d}'
+        if form == 'writer':
+            _PhysicalAlphas(growth, tracer.alpha_0, tracer.alpha_1, suffix)
+        else:
+            alpha_0p = Parameter(f'alpha_0p{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.))
+            alpha_1p = Parameter(f'alpha_1p{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))
+            tracer.alpha_0.update(derived='alpha_0p / growth.growth_factor', depends={'alpha_0p': alpha_0p, 'growth': growth})
+            tracer.alpha_1.update(derived='alpha_1p / growth.growth_factor**2', depends={'alpha_1p': alpha_1p, 'growth': growth})
+        reparameterize(tracer.sn, _snp(suffix), lambda snp, growth: snp * growth.growth_factor, depends={'growth': growth})
+    return Posterior(SumLikelihood(observables))
+
+
+def _physical_posterior():
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    observables = []
+    for tracer_idx in range(2):
+        suffix = f'{tracer_idx + 1:d}'
+        pt = _SnapPT(growth=growth, A=Parameter(f'A{suffix}', value=1.0), ns=Parameter(f'ns{suffix}', value=0.96))
+        tracer = _PhysicalTracer(pt, growth, Parameter(f'alpha_0p{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                                 Parameter(f'alpha_1p{suffix}', value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.)),
+                                 _snp(suffix), shot=_TRACER_SHOTS[tracer_idx])
+        observables.append(_SnapObservable(theory=tracer, data=_TRACER_DATA[tracer_idx], covariance=np.eye(len(K)) * 0.1 ** 2))
+    return Posterior(SumLikelihood(observables))
+
+
+@pytest.mark.parametrize('form', ['writer', 'expression'])
+def test_parameters_computed_by_a_calculator(form):
+    """Parameters computed by a calculator (one writing them, or expressions reading one) enter the graph through the calculators
+    holding them, with no argument to build(): the posterior, its gradient and its solved values are those of a theory computing the
+    same quantities itself -- eager and jitted, through the solve's injected stage i (sn's calculator depends on sampled parameters
+    only) and after copy(). The computed parameters are not sampled and have no prior; they are returned as derived values."""
+    reference = build(_physical_posterior())
+    original = _reparameterized_posterior(form)
+    params = _tracer_params([0, 1]) | {'snp1': 0.3, 'snp2': -0.2}
+    reference_value, reference_derived = jax.jit(lambda values: reference(values, return_derived=True))(params)
+    reference_gradient = jax.jit(jax.grad(reference))(params)
+    solved_names = ['alpha_0p1', 'alpha_1p1', 'alpha_0p2', 'alpha_1p2']
+    for posterior in [build(original), build(copy(original))]:
+        assert {param.name for param in posterior.params.select(varied=True, derived=False)} >= {'snp1', 'snp2'}
+        assert not {'sn1', 'sn2', 'alpha_01', 'alpha_02'} & set(posterior.root._prior_param_names)
+        for transform in [lambda function: function, jax.jit]:
+            value, derived = transform(lambda values: posterior(values, return_derived=True))(params)
+            assert np.allclose(value, reference_value, rtol=1e-12, atol=1e-10), form
+            for name in solved_names:
+                assert np.allclose(derived[name], reference_derived[name], rtol=1e-10, atol=1e-12), name
+            growth_factor = 0.33 ** 0.55 / 1.5
+            assert np.allclose(derived['alpha_01'], reference_derived['alpha_0p1'] / growth_factor, rtol=1e-10)
+            assert np.allclose(derived['sn2'], -0.2 * growth_factor, rtol=1e-10)
+        gradient = jax.jit(jax.grad(posterior))(params)
+        for name in params:
+            assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-10), name
+    # the copy computes its own parameters: the original's are still computed by the original's calculators
+    copied = copy(original)
+    original_sn, copied_sn = get_params(original)['sn1'], get_params(copied)['sn1']
+    assert copied_sn is not original_sn and copied_sn.writer is not original_sn.writer
+    assert get_params(original_sn.writer)['snp1'] is get_params(original)['snp1']
+    # a record (pickled, deep-copied, in samples) does not carry the calculators: a computed parameter is a derived output there
+    import pickle
+    import copy as copy_module
+    for record in [pickle.loads(pickle.dumps(original_sn)), copy_module.deepcopy(get_params(original))['sn1']]:
+        assert record.writer is None and record.derived is True and record.name == 'sn1'
+
+
+class _Biased(Calculator):
+    """power = b1 * D * K, declaring b1 itself (with a prior of width *scale*)."""
+
+    def __init__(self, growth, scale=1.):
+        self.growth = growth
+        self.b1 = Parameter('b1', value=1., prior=dict(dist='norm', loc=1., scale=scale))
+
+    def __call__(self):
+        self.power = self.b1 * self.growth.growth_factor * K
+        return self.power
+
+    def tree_flatten(self):
+        return [self.power], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.power = children[0]
+        return obj
+
+
+def test_update_keeps_a_computed_parameter():
+    """update() of the calculator declaring a parameter keeps it computed, without its prior: the link was made outside its
+    constructor, a setting of the user's."""
+    from desilike import reparameterize
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    theory = _Biased(growth)
+    b1 = theory.b1
+    writer = reparameterize(b1, Parameter('b1p', value=1., prior=dict(dist='norm', loc=1., scale=0.5)),
+                            lambda b1p, growth: b1p / growth.growth_factor, depends={'growth': growth})
+    posterior = Posterior(_SnapObservable(theory=theory, data=_TRACER_DATA[0], covariance=np.eye(len(K)) * 0.1 ** 2))
+    params = {'omega_m': 0.33, 'z': 0.5, 'b1p': 1.2}
+    expected = float(build(posterior)(params))
+    theory.update(scale=2.)
+    assert theory.b1 is b1 and b1.writer is writer and not b1.prior.is_proper()
+    assert np.allclose(float(build(posterior)(params)), expected, rtol=1e-12)
+
+
+def test_derived_drops_the_prior():
+    """A computed ``derived`` drops the prior the parameter was declared with (flat, adding nothing; fixed left alone), unless one is
+    given with it: the posterior then evaluates it at the computed value, on top of the prior of what it is computed from."""
+    from desilike import reparameterize
+    source = Parameter('source', value=1., prior=dict(dist='norm', loc=1., scale=1.))
+    target = Parameter('target', value=1., prior=dict(dist='norm', loc=0., scale=1.))
+    target.update(derived='2 * source', depends=[source])
+    assert not target.prior.is_proper() and not target.prior.is_limited() and not target.fixed
+    target.update(derived='3 * source', prior=dict(dist='norm', loc=0., scale=1.))
+    assert target.prior.is_proper()
+
+    def make_posterior(computed):
+        growth = _Growth(omega_m=Parameter('omega_m', value=0.3, prior=dict(limits=[0.1, 0.5])), z=Parameter('z', value=0.5))
+        alpha_kwargs = [[dict(value=0., prior=dict(dist='norm', loc=0., scale=2.)), dict(value=0., prior=dict(dist='norm', loc=0., scale=1.))]]
+        observables = _tracer_observables(growth, [0], alpha_kwargs)[-1]
+        if computed:
+            alpha_0 = observables[0].theory.alpha_0
+            reparameterize(alpha_0, Parameter('alpha_0p1', value=0., prior=dict(dist='norm', loc=0., scale=1.)),
+                           lambda alpha_0p, growth: alpha_0p / growth.growth_factor, depends={'growth': growth})
+            alpha_0.update(prior=dict(dist='norm', loc=0., scale=2.))
+        return build(Posterior(SumLikelihood(observables)))
+
+    reference, posterior = make_posterior(False), make_posterior(True)
+    alpha_0p, alpha_1, growth_factor = 0.4, 0.2, 0.33 ** 0.55 / 1.5
+    expected = float(reference({'omega_m': 0.33, 'alpha_01': alpha_0p / growth_factor, 'alpha_11': alpha_1})) - 0.5 * alpha_0p ** 2
+    assert np.allclose(float(posterior({'omega_m': 0.33, 'alpha_0p1': alpha_0p, 'alpha_11': alpha_1})), expected, rtol=1e-12)
+
+
+def test_an_expression_of_parameters_keeps_its_prior_once():
+    """An expression reading parameters only (no calculator) is computed too: a prior given with it is evaluated once, at the computed
+    value, on top of the prior of what it reads."""
+    class Half(GaussianLikelihood):
+        def __init__(self, bias):
+            self.bias = bias
+            self.flatdata = jnp.asarray([1.])
+            self.precision = jnp.eye(1)
+
+        def __call__(self):
+            self.flattheory = jnp.array([self.bias.value])
+            return super().__call__()
+
+    source = Parameter('source', value=1., prior=dict(dist='norm', loc=1., scale=1.))
+    target = Parameter('target', value=2.)
+    target.update(derived='2 * source', depends=[source], prior=dict(dist='norm', loc=2., scale=0.5))
+    posterior = build(Posterior(Half(target)))
+    value = 1.3
+    # the likelihood, the prior on source, the prior kept on target; at source = 1 they are -0.5, 0 and 0
+    expected = -0.5 * (2. * value - 1.)**2 - 0.5 * (value - 1.)**2 - 0.5 * ((2. * value - 2.) / 0.5)**2 + 0.5
+    assert 'target' not in posterior.root._prior_param_names
+    value_at_one = float(posterior({'source': 1.}))
+    for transform in [lambda function: function, jax.jit]:
+        logpdf, derived = transform(lambda values: posterior(values, return_derived=True))({'source': value})
+        assert np.allclose(float(logpdf) - value_at_one, expected, rtol=1e-12)
+        assert np.allclose(derived['target'], 2. * value, rtol=1e-12, atol=0.)
+
+
+def test_a_cycle_through_a_computed_parameter_raises():
+    """A calculator computing a parameter from the output of a calculator that reads it is a cycle."""
+    from desilike import reparameterize
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    alpha_kwargs = [[dict(value=0., prior=dict(dist='norm', loc=0., scale=2.)), dict(value=0., prior=dict(dist='norm', loc=0., scale=1.))]]
+    _pts, tracers, observables = _tracer_observables(growth, [0], alpha_kwargs)
+    reparameterize(tracers[0].alpha_0, Parameter('alpha_0p1', value=0., prior=dict(dist='norm', loc=0., scale=1.)),
+                   lambda alpha_0p, tracer: alpha_0p * tracer.power[0], depends={'tracer': tracers[0]})
+    with pytest.raises(ValueError, match='a cycle'):
+        build(SumLikelihood(observables))
+
+
+def test_update_in_another_constructor_is_a_setting():
+    """An update made in the constructor of the calculator that created a parameter is its declaration; one made in another
+    calculator's constructor is a setting, which an update() of the declaring calculator keeps."""
+
+    class Holder(Calculator):
+
+        def __init__(self, scale=1.):
+            self.b = Parameter('b', value=1., prior=dict(dist='norm', loc=0., scale=scale))
+            self.b.update(latex='b_{\\rm own}')
+
+        def __call__(self):
+            self.out = self.b * 2.
+
+    class Tweaker(Calculator):
+
+        def __init__(self, param):
+            self.param = param.update(latex='b_{\\rm tweaked}')
+
+    holder = Holder()
+    assert 'latex' not in holder.b._user_fields
+    Tweaker(holder.b)
+    assert 'latex' in holder.b._user_fields
+    param = holder.b
+    holder.update(scale=2.)
+    assert holder.b is param and holder.b.latex() == 'b_{\\rm tweaked}' and holder.b.prior.attrs['scale'] == 2.
+
+
+# ── Priors kept on computed parameters ───────────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_prior_kept_on_a_parameter_computed_from_a_solved_one_is_refused():
+    """A computed parameter keeping a prior is not computed from an analytically solved one: the solve reads the solved parameters'
+    own priors only, and would miss that prior."""
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3, prior=dict(limits=[0.1, 0.5])), z=Parameter('z', value=0.5))
+    alpha_kwargs = [[dict(value=0., prior=dict(dist='norm', loc=0., scale=2.)), dict(value=0., prior=dict(dist='norm', loc=0., scale=1.))]]
+    tracer, observable = (items[0] for items in _tracer_observables(growth, [0], alpha_kwargs)[1:])
+    solved = Parameter('s', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
+    tracer.alpha_0.update(derived='s / growth.growth_factor', depends={'s': solved, 'growth': growth}, prior=dict(dist='norm', loc=0., scale=2.))
+    with pytest.raises(ValueError, match='keeps a prior and is computed from'):
+        build(Posterior(observable))
+
+
+class _Amplitude(Calculator):
+    """sigma8 = 0.8 (omega_m / 0.3)^0.5 (+ offset): an output of the calculator, a parameter it sets (``derived=True``)."""
+
+    def __init__(self, omega_m, offset=None):
+        self.omega_m = omega_m
+        self.offset = offset
+        self.sigma8 = Parameter('sigma8', value=0.8, derived=True)
+
+    def __call__(self):
+        self.sigma8.value = 0.8 * (self.omega_m.value / 0.3) ** 0.5 + (0. if self.offset is None else self.offset.value)
+
+    def tree_flatten(self):
+        return [], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return object.__new__(cls)
+
+
+class _Sigma8Likelihood(GaussianLikelihood):
+    """A measurement of sigma8: 0.78 +/- 0.05."""
+
+    def __init__(self, amplitude):
+        self.amplitude = amplitude
+        self.flatdata = jnp.asarray([0.78])
+        self.precision = jnp.eye(1) / 0.05 ** 2
+
+    def __call__(self):
+        self.flattheory = jnp.asarray([self.amplitude.sigma8.value])
+        return super().__call__()
+
+
+@pytest.mark.parametrize('form', ['update', 'override'])
+def test_a_prior_on_a_calculator_output(form):
+    """A prior on a parameter a calculator computes (``derived=True``, as sigma8), given with ``update(prior=...)`` or in an override,
+    is evaluated at the value of the point evaluated, in the log-prior: eager after another point, jitted, and its gradient."""
+    import contextlib
+    from desilike.context import override
+    prior = dict(dist='norm', loc=0.8, scale=0.02)
+    amplitude = _Amplitude(Parameter('omega_m', value=0.3, prior=dict(limits=[0.1, 0.5])))
+    if form == 'update':
+        amplitude.sigma8.update(prior=prior)
+    posterior = build(Posterior(_Sigma8Likelihood(amplitude)))
+
+    def sigma8(values):
+        return 0.8 * (values['omega_m'] / 0.3) ** 0.5
+
+    def expected_logprior(values):
+        return -0.5 * ((sigma8(values) - 0.8) / 0.02) ** 2
+
+    def expected(values):
+        return -0.5 * ((sigma8(values) - 0.78) / 0.05) ** 2 + expected_logprior(values)
+
+    first, second = {'omega_m': 0.3}, {'omega_m': 0.36}
+    with (override(posterior, prior={'sigma8': prior}) if form == 'override' else contextlib.nullcontext()):
+        reference_value, reference_derived = posterior(first, return_derived=True)
+        for transform in [lambda function: function, jax.jit]:
+            value, derived = transform(lambda values: posterior(values, return_derived=True))(second)
+            assert np.allclose(value - reference_value, expected(second) - expected(first), rtol=1e-10, atol=0.)
+            assert np.allclose(derived['logprior'] - reference_derived['logprior'], expected_logprior(second) - expected_logprior(first),
+                               rtol=1e-10, atol=0.)
+            assert np.allclose(derived['sigma8'], sigma8(second), rtol=1e-12, atol=0.)
+        gradient = jax.jit(jax.grad(lambda values: posterior(values)))(second)
+        assert np.allclose(gradient['omega_m'], jax.grad(expected)(second)['omega_m'], rtol=1e-10, atol=0.)
+
+
+def test_a_prior_on_a_calculator_output_of_a_solved_parameter_raises():
+    """A prior on a calculator output computed from a parameter solved analytically is refused: the solve reads the solved parameters'
+    own priors only."""
+    offset = Parameter('offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
+    amplitude = _Amplitude(Parameter('omega_m', value=0.3, prior=dict(limits=[0.1, 0.5])), offset=offset)
+    amplitude.sigma8.update(prior=dict(dist='norm', loc=0.8, scale=0.02))
+    with pytest.raises(ValueError, match=r"sigma8 keeps a prior and is computed from \['offset'\]"):
+        build(Posterior(_Sigma8Likelihood(amplitude)))
+
+
+class _BiasLikelihood(GaussianLikelihood):
+    """A measurement of b1 (+ offset): 2 +/- 0.1, the likelihood holding *first* and *second* in this order (the order of the trace)."""
+
+    def __init__(self, first, second=None, offset=None):
+        self.first = first
+        self.second = second
+        self.offset = offset
+        self.flatdata = jnp.asarray([2.])
+        self.precision = jnp.eye(1) / 0.1 ** 2
+
+    def __call__(self):
+        b1 = self.first if isinstance(self.first, Parameter) else self.second
+        self.flattheory = jnp.asarray([b1.value + (0. if self.offset is None else self.offset.value)])
+        return super().__call__()
+
+
+@pytest.mark.parametrize('layout', ['calculator first', 'parameter first', 'solved'])
+def test_an_expression_reads_a_calculator_output(layout):
+    """An expression reading a calculator's output (``depends={'sigma8': amplitude.sigma8}``) is evaluated after that calculator, at the
+    point evaluated: eager after another point, jitted, its gradient; also with a parameter solved analytically, the calculator then
+    computed before the solve."""
+    amplitude = _Amplitude(Parameter('omega_m', value=0.3, prior=dict(limits=[0.1, 0.5])))
+    b1s8 = Parameter('b1s8', value=1.6, prior=dict(limits=[0., 3.]))
+    b1 = Parameter('b1', derived='b1s8 / sigma8', depends={'b1s8': b1s8, 'sigma8': amplitude.sigma8})
+    if layout == 'calculator first':
+        likelihood = _BiasLikelihood(amplitude, b1)
+    elif layout == 'parameter first':
+        likelihood = _BiasLikelihood(b1, amplitude)
+    else:
+        likelihood = _BiasLikelihood(b1, amplitude, offset=Parameter('offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=0.2)))
+    posterior = build(Posterior(likelihood))
+    # with offset marginalised: N(2; b1 + offset, 0.1^2) integrated over N(offset; 0, 0.2^2) is N(2; b1, 0.1^2 + 0.2^2)
+    variance = 0.1 ** 2 + (0.2 ** 2 if layout == 'solved' else 0.)
+
+    def expected_b1(values):
+        return values['b1s8'] / (0.8 * (values['omega_m'] / 0.3) ** 0.5)
+
+    def expected(values):
+        return -0.5 * (2. - expected_b1(values)) ** 2 / variance
+
+    first, second = {'omega_m': 0.3, 'b1s8': 1.6}, {'omega_m': 0.36, 'b1s8': 1.7}
+    reference = posterior(first)
+    for transform in [lambda function: function, jax.jit]:
+        value, derived = transform(lambda values: posterior(values, return_derived=True))(second)
+        assert np.allclose(value - reference, expected(second) - expected(first), rtol=1e-10, atol=0.)
+        assert np.allclose(derived['b1'], expected_b1(second), rtol=1e-12, atol=0.)
+    gradient = jax.jit(jax.grad(lambda values: posterior(values)))(second)
+    expected_gradient = jax.grad(expected)(second)
+    for name in second:
+        assert np.allclose(gradient[name], expected_gradient[name], rtol=1e-8, atol=0.), name
+
+
+def test_an_expression_reading_an_output_nothing_computes_raises():
+    """An expression reading a calculator's output, that calculator out of the graph: the output would never move, so the build raises."""
+    amplitude = _Amplitude(Parameter('omega_m', value=0.3, prior=dict(limits=[0.1, 0.5])))
+    b1 = Parameter('b1', derived='b1s8 / sigma8', depends={'b1s8': Parameter('b1s8', value=1.6, prior=dict(limits=[0., 3.])), 'sigma8': amplitude.sigma8})
+    with pytest.raises(ValueError, match="b1's expression reads sigma8, which no calculator of the graph computes"):
+        build(Posterior(_BiasLikelihood(b1)))
+
+
+@pytest.mark.parametrize('transform', ['eager', 'jit'])
+def test_a_parameter_updated_after_the_build_invalidates_the_graph(transform):
+    """A prior changed by ``param.update(prior=...)`` on a built posterior: the posterior refuses to run, eager and through a ``jax.jit``
+    traced before the change, rather than return the log-posterior of the old prior; built again, it reads the new prior."""
+    def make(prior):
+        omega_m = Parameter('omega_m', value=0.3, prior=prior)
+        return omega_m, build(Posterior(_Sigma8Likelihood(_Amplitude(omega_m))))
+
+    new_prior = dict(dist='norm', loc=0.3, scale=0.01)
+    omega_m, posterior = make(dict(limits=[0.1, 0.5]))
+    reference = make(new_prior)[1]
+    point = {'omega_m': 0.32}
+    function = posterior if transform == 'eager' else jax.jit(lambda values: posterior(values))
+    function(point)
+    omega_m.update(prior=new_prior)
+    with pytest.raises(RuntimeError, match=r'no longer valid: omega_m was updated at test_base\.py'):
+        function(point)
+    assert np.allclose(build(posterior.root)(point), reference(point), rtol=1e-12, atol=0.)
+
+
+class _Square(Calculator):
+    """Non-JAX: x^2, differentiated by finite differences."""
+    _is_external = True
+
+    def __init__(self, x):
+        self.x = x
+
+    def __call__(self):
+        self.square = np.array(self.x ** 2)
+        return self.square
+
+    def tree_flatten(self):
+        return [self.square], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.square, = children
+        return obj
+
+
+class _ExternalReadsThrough(Calculator):
+    """Non-JAX: power = D^2 * table[0], D read through the pt, or held as a dependency of its own with *hold_growth*, or read off a
+    calculator held privately (*aside*, not a dependency)."""
+    _is_external = True
+
+    def __init__(self, pt, hold_growth=False, aside=None):
+        self.pt = pt
+        if hold_growth:
+            self.growth = pt.growth
+        self._aside = aside
+
+    def __call__(self):
+        growth = self._aside if self._aside is not None else getattr(self, 'growth', self.pt.growth)
+        self.power = np.asarray(growth.growth_factor) ** 2 * np.asarray(self.pt.table[0])
+        return self.power
+
+    def tree_flatten(self):
+        return [self.power], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.power, = children
+        return obj
+
+
+def test_an_external_calculator_reads_through_its_dependencies():
+    """A calculator evaluated outside JAX reads the outputs of the calculators upstream of it, through its dependencies: the build records
+    them, and the jitted graph hands it their values, which are the eager ones away from the point of the build, as when it holds them as
+    dependencies of its own. Reading a calculator that is not upstream of it (it may run after it) is refused at build, naming both."""
+    def make(**kwargs):
+        growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+        pt = _SnapPT(growth=growth, A=Parameter('A', value=1.0), ns=Parameter('ns', value=0.96))
+        return _ExternalReadsThrough(pt=pt, **kwargs)
+
+    point = {'omega_m': 0.35, 'z': 0.5, 'A': 1.1, 'ns': 0.97}
+    graphs = [build(make(hold_growth=hold_growth)) for hold_growth in [False, True]]
+    for graph in graphs:
+        assert np.allclose(jax.jit(graph)(point), graph(point), rtol=1e-12, atol=0.)
+        assert np.allclose(jax.jit(graph)(point), graphs[1](point), rtol=1e-12, atol=0.)
+    assert not np.allclose(graphs[0](point), graphs[0]({'omega_m': 0.3, 'z': 0.5, 'A': 1.0, 'ns': 0.96}))
+
+    aside = _Growth(omega_m=Parameter('omega_m2', value=0.3), z=Parameter('z2', value=0.5))
+    with pytest.raises(ValueError, match=r"_ExternalReadsThrough\.__call__ read 'growth_factor' of _Growth, which is not upstream of "
+                                         "_ExternalReadsThrough"):
+        build([aside, make(aside=aside)])
+
+
+class _Leaky(Calculator):
+    """JAX: value = 2 x, and a scratch attribute its outputs do not carry."""
+
+    def __init__(self, x):
+        self.x = x
+
+    def __call__(self):
+        self.value = 2. * self.x
+        self._scratch = 3. * self.x
+        return self.value
+
+    def tree_flatten(self):
+        return [self.value], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.value, = children
+        return obj
+
+
+class _ReadsLeaky(Calculator):
+    """JAX: the value of its dependency, or its scratch attribute with *scratch*."""
+
+    def __init__(self, leaky, scratch=False):
+        self.leaky = leaky
+        self._read_scratch = scratch
+
+    def __call__(self):
+        self.total = self.leaky._scratch if self._read_scratch else self.leaky.value
+        return self.total
+
+    def tree_flatten(self):
+        return [self.total], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.total, = children
+        return obj
+
+
+def test_what_a_calculator_sets_beyond_its_outputs_is_not_read():
+    """What a calculator's __call__ sets beyond its outputs (tree_flatten / tree_unflatten) is dropped after it in the build's pass, as
+    the calculators reading it outside JAX or in a snap group would not find it: reading it fails at build, naming it; unread, it is
+    harmless."""
+    assert np.allclose(build(_ReadsLeaky(_Leaky(Parameter('x', value=1.))))({'x': 2.}), 4.)
+    with pytest.raises(AttributeError) as error:
+        build(_ReadsLeaky(_Leaky(Parameter('x', value=1.)), scratch=True))
+    assert "'_scratch' was set by _Leaky.__call__ but is not among its outputs" in '\n'.join(error.value.__notes__)
+
+
+class _ExternalLeaky(_Leaky):
+    """Non-JAX: value = 2 x, and a scratch attribute its outputs do not carry, left on it by its runs when the graph is called."""
+    _is_external = True
+
+
+class _Rescaled(Calculator):
+    """JAX: value = scale x, *scale* set in __post_init__ and assigned again by __call__, exported with *export*."""
+
+    def __init__(self, x, export=False):
+        self.x = x
+        self._export = export
+
+    def __post_init__(self, x, export=False):
+        self.scale = 2.
+
+    def __call__(self):
+        self.scale = 3.
+        self.value = self.scale * self.x
+        return self.value
+
+    def tree_flatten(self):
+        return ([self.value, self.scale] if self._export else [self.value]), self._export
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        if aux:
+            obj.value, obj.scale = children
+        else:
+            obj.value, = children
+        return obj
+
+
+def test_a_calculator_assigning_its_setup_raises():
+    """__call__ assigning an attribute set before it (in __init__ or __post_init__) that its outputs do not carry raises at build, as the
+    calculators reading it outside JAX or in a snap group would find the value from before the call; exported, it is an output. What
+    an external calculator's runs left on it beyond its outputs is not taken for setup by the next build."""
+    with pytest.raises(ValueError, match=r"_Rescaled\.__call__ assigns 'scale', set before it"):
+        build(_Rescaled(Parameter('x', value=1.)))
+    assert np.allclose(build(_Rescaled(Parameter('x', value=1.), export=True))({'x': 2.}), 6.)
+    leaky = _ExternalLeaky(Parameter('x', value=1.))
+    assert np.allclose(build(leaky)({'x': 2.}), 4.)
+    assert '_scratch' in vars(leaky)
+    assert np.allclose(build(leaky)({'x': 3.}), 6.)
+
+
+class _LabelledOutput(Calculator):
+    """JAX: value = 2 x, with a label put in its children, which are the outputs."""
+
+    def __init__(self, x):
+        self.x = x
+
+    def __call__(self):
+        self.value = 2. * self.x
+        self.label = 'doubled'
+        return self.value
+
+    def tree_flatten(self):
+        return [self.value, self.label], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.value, obj.label = children
+        return obj
+
+
+def test_tree_flatten_children_are_numbers_and_arrays():
+    """The tree_flatten children are the outputs, numbers and arrays: a build raises on any other leaf, which is static data, of the aux."""
+    with pytest.raises(TypeError, match=r'_LabelledOutput.tree_flatten children hold a str \(leaf 1\), not a number or an array'):
+        build(_LabelledOutput(Parameter('x', value=1.)))
+
+
+class _NumpyPeak(Calculator):
+    """Non-JAX: a numpy curve of K peaking at k = 0.1 x."""
+    _is_external = True
+
+    def __init__(self, x):
+        self.x = x
+
+    def __call__(self):
+        self.curve = np.exp(-np.log(np.asarray(K) / (0.1 * float(self.x.value))) ** 2)
+
+    def tree_flatten(self):
+        return [self.curve], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.curve, = children
+        return obj
+
+
+class _PeakValue(Calculator):
+    """JAX: the maximum of a curve, indexed by its argmax."""
+
+    def __init__(self, peak):
+        self.peak = peak
+
+    def __call__(self):
+        curve = self.peak.curve
+        self.value = curve[jnp.argmax(curve)]
+        return self.value
+
+    def tree_flatten(self):
+        return [self.value], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.value, = children
+        return obj
+
+
+class _NumpyPeakTree(_NumpyPeak):
+    """_NumpyPeak whose outputs are a dict holding a tuple: the children may be any pytree of arrays."""
+
+    def __call__(self):
+        super().__call__()
+        self.position = np.asarray(K)[np.argmax(self.curve)]
+
+    def tree_flatten(self):
+        return {'curve': self.curve, 'extra': (self.position,)}, None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.curve, (obj.position,) = children['curve'], children['extra']
+        return obj
+
+
+@pytest.mark.parametrize('peak_cls', [_NumpyPeak, _NumpyPeakTree])
+def test_a_build_hands_external_outputs_as_jax_arrays(peak_cls):
+    """A traced call hands the calculators reading an external one its outputs as JAX arrays (from jax.pure_callback), and so does the
+    build's abstract pass, whatever the structure of the outputs: a JAX calculator may index them with a traced value, rather than a numpy
+    array with a tracer."""
+    graph = build(_PeakValue(peak_cls(Parameter('x', value=1.))))
+    expected = np.max(np.exp(-np.log(np.asarray(K) / 0.12) ** 2))
+    assert np.allclose(graph({'x': 1.2}), expected)
+    assert np.allclose(jax.jit(graph)({'x': 1.2}), expected)
+
+
+class _NumpyChi2(Calculator):
+    """Non-JAX: GaussianChi2 of a spectrum, in numpy."""
+    _is_external = True
+
+    def __init__(self, spectrum):
+        self.spectrum = spectrum
+
+    def __call__(self):
+        self.loglikelihood = np.array(-0.5 * np.sum(((np.asarray(self.spectrum.pk) - np.asarray(DATA)) / 0.1) ** 2))
+        return self.loglikelihood
+
+    def tree_flatten(self):
+        return [self.loglikelihood], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.loglikelihood, = children
+        return obj
+
+
+def test_an_external_calculator_reading_a_jax_one():
+    """An external calculator reading a JAX one (the build then runs the graph eagerly) gives the value of the same pipeline in JAX,
+    eagerly, jitted and vmapped. The parameters upstream of it are differentiated by finite differences, to the JAX pipeline's gradient."""
+    def spectrum():
+        growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+        return PowerSpectrum(cosmo=growth, A=Parameter('A', value=1.), ns=Parameter('ns', value=0.96))
+
+    graph, reference = build(_NumpyChi2(spectrum())), build(GaussianChi2(spectrum=spectrum(), data=DATA))
+    point = {'omega_m': 0.32, 'z': 0.5, 'A': 1.1, 'ns': 0.95}
+    assert sorted(graph._fd_names) == sorted(point) and not reference._fd_names
+    expected = reference(point)
+    assert np.allclose(graph(point), expected, rtol=1e-12)
+    assert np.allclose(jax.jit(graph)(point), expected, rtol=1e-12)
+    batch = {name: jnp.array([value, 1.01 * value]) for name, value in point.items()}
+    assert np.allclose(jax.vmap(graph)(batch), jax.vmap(reference)(batch), rtol=1e-12)
+    gradient, expected_gradient = jax.grad(graph)(point), jax.grad(reference)(point)
+    for name in point:
+        assert np.allclose(gradient[name], expected_gradient[name], rtol=1e-4), name
+
+
+class _NumpyMoments(Calculator):
+    """Non-JAX: the mean and the variance of x K, which __call__ returns as a tuple, or not at all (None)."""
+    _is_external = True
+
+    def __init__(self, x, returns='tuple'):
+        self.x = x
+
+    def __post_init__(self, x, returns='tuple'):
+        self._returns = returns
+
+    def __call__(self):
+        values = float(self.x.value) * np.asarray(K)
+        self.mean, self.variance = np.array(values.mean()), np.array(values.var())
+        if self._returns == 'tuple':
+            return self.mean, self.variance
+        return None
+
+    def tree_flatten(self):
+        return [self.mean, self.variance], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.mean, obj.variance = children
+        return obj
+
+
+@pytest.mark.parametrize('returns', ['tuple', 'none'])
+def test_an_external_root_returns_a_tuple_or_none(returns):
+    """The graph of an external root returns what its __call__ returns, eagerly and jitted: a tuple of arrays, or, when it returns None,
+    what the output function reads off its outputs."""
+    moments = _NumpyMoments(Parameter('x', value=1.), returns=returns)
+    graph = build(moments, output=(lambda: moments.mean + moments.variance) if returns == 'none' else None)
+    values = 2. * np.asarray(K)
+    expected = (values.mean(), values.var()) if returns == 'tuple' else values.mean() + values.var()
+    for function in [graph, jax.jit(graph)]:
+        assert np.allclose(function({'x': 2.}), expected, rtol=1e-12)
+
+
+_MARGINALISED_ALPHAS = [[dict(value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=2.)),
+                         dict(value=0., derived='marg', prior=dict(dist='norm', loc=0.5, scale=1.))]] * 2
+
+
+def _marginalised_tracers_posterior(growth_cls):
+    """The posterior of two tracers on one cosmology of *growth_cls* (an external Cosmology, or the JAX _Growth), their alphas solved."""
+    growth = growth_cls(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    return build(Posterior(SumLikelihood(_tracer_observables(growth, [0, 1], _MARGINALISED_ALPHAS)[-1])))
+
+
+def test_a_snap_group_on_an_external_calculator():
+    """Two tracers on one external cosmology snap (pts and tracers), their alphas solved: the same value and solved values as with
+    override(snap=False) and as on a JAX cosmology, jitted, and the same value eagerly."""
+    from desilike.context import override
+    alpha_names = ['alpha_01', 'alpha_11', 'alpha_02', 'alpha_12']
+    params = _tracer_params([0, 1])
+
+    def traced(pipe, snapped=True):
+        with override(pipe, snap=snapped):
+            value, derived = jax.jit(lambda values: pipe(values, return_derived=True))(params)
+        return value, {name: derived[name] for name in alpha_names}
+
+    pipe, reference = _marginalised_tracers_posterior(Cosmology), _marginalised_tracers_posterior(_Growth)
+    assert sorted(type(plan['members'][0]).__name__ for plan in pipe.root._likelihood._snap_plans) == ['_SnapPT', '_SnapTracer']
+    value, derived = traced(pipe)
+    for other in [traced(pipe, snapped=False), traced(reference)]:
+        assert np.allclose(value, other[0], rtol=1e-12)
+        for name in alpha_names:
+            assert np.allclose(derived[name], other[1][name], rtol=1e-10, atol=1e-12), name
+    assert np.allclose(pipe(params), value, rtol=1e-12)
+
+
+def test_the_gradient_of_a_marginalised_posterior_on_an_external_calculator():
+    """The gradient of a posterior with solved parameters over an external cosmology is that over a JAX cosmology, to the precision of the
+    finite differences of omega_m and z, which feed the external one: the posterior runs the stage-i pre-pass of its likelihood graph
+    outside that graph's custom JVP, and its own graph differentiates them by finite differences."""
+    params = _tracer_params([0, 1])
+    gradient = jax.grad(_marginalised_tracers_posterior(Cosmology))(params)
+    expected = jax.grad(_marginalised_tracers_posterior(_Growth))(params)
+    for name in params:
+        assert np.allclose(gradient[name], expected[name], rtol=1e-4), name
+
+
+def test_an_external_calculator_reads_a_parameter_computed_by_an_expression():
+    """An external calculator reading a parameter computed by its expression (derived='2 * a') is handed its value, eagerly and jitted,
+    and the derivative through the expression is taken by finite differences."""
+    a = Parameter('a', value=1.)
+    graph = build(_Square(Parameter('x', derived='2 * a', depends={'a': a})))
+    assert np.allclose(graph({'a': 1.5}), 9.)
+    assert np.allclose(jax.jit(graph)({'a': 1.5}), 9.)
+    assert np.allclose(jax.grad(graph)({'a': 1.5})['a'], 12., rtol=1e-6)
+
+
+class _ExternalSquareWriter(_Square):
+    """_Square computing a parameter (derived=self), which a calculator evaluated outside JAX cannot write back."""
+
+    def __init__(self, x):
+        super().__init__(x)
+        self.square_param = Parameter('square_param', value=0., derived=self)
+
+
+def test_an_external_calculator_computing_a_parameter_raises():
+    with pytest.raises(ValueError, match='evaluated outside JAX, which cannot write'):
+        build(_ExternalSquareWriter(Parameter('x', value=1.)))
+
+
+def test_two_calculators_computing_one_output_raise():
+    """Two calculators holding one output (derived=True, as sigma8) would leave the value of whichever ran last: the build raises."""
+    omega_m = Parameter('omega_m', value=0.3)
+    with pytest.raises(ValueError, match='computed by several calculators'):
+        build(SumLikelihood([_Sigma8Likelihood(_Amplitude(omega_m)), _Sigma8Likelihood(_Amplitude(omega_m))]))
+
+
+def test_a_graph_nobody_refers_to_is_collected_at_once():
+    """A graph holds no reference cycle: once nobody refers to it, it is freed at once (without the garbage collector), after eager, jitted
+    and differentiated calls. It so leaves the sets owning its nodes, where the next build over them would supersede it and advance the
+    settings version for nothing."""
+    import gc
+    import weakref
+    gc.disable()
+    try:
+        for make in [lambda: _make_nodes()[-1], lambda: _PeakValue(_NumpyPeak(Parameter('x', value=1.)))]:
+            graph = build(make())
+            point = {param.name: param.value for param in graph.params}
+            graph(point)
+            jax.jit(graph)(point)
+            jax.grad(graph)(point)
+            reference = weakref.ref(graph)
+            del graph
+            assert reference() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize('point', [0.005, 0.995])
+def test_finite_differences_near_a_prior_bound(point):
+    """An external calculator is differentiated by finite differences. Within a step of a hard prior bound the stencil is moved inside
+    the limits; the derivative is still the one at the point evaluated (exact for a quadratic), not at the moved stencil's centre."""
+    x = Parameter('x', value=0.5, prior=dict(limits=[0., 1.]), fd=dict(eps=1e-2))
+    graph = build(_Square(x))
+    gradient = jax.grad(lambda values: graph(values))({'x': point})
+    assert np.allclose(gradient['x'], 2. * point, rtol=1e-8, atol=0.)
+
+
+class _CountedCosmology(Calculator):
+    """Non-JAX, as CAMB: h^2, counting its runs."""
+    _is_external = True
+    runs = 0
+
+    def __init__(self, h):
+        self.h = h
+
+    def __call__(self):
+        _CountedCosmology.runs += 1
+        self.square = np.array(self.h ** 2)
+
+    def tree_flatten(self):
+        return [self.square], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.square, = children
+        return obj
+
+
+class _NativeCosmology(_CountedCosmology):
+    """The same in JAX: the reference."""
+    _is_external = False
+
+    def __call__(self):
+        self.square = self.h ** 2
+
+
+class _SolvedOffset(GaussianLikelihood):
+    """h^2 plus an offset solved analytically, against five points."""
+
+    def __init__(self, cosmology):
+        self.cosmology = cosmology
+        self.offset = Parameter('offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
+        self.flatdata = jnp.linspace(0.4, 0.6, 5)
+        self.precision = jnp.eye(5) / 0.01
+
+    def __call__(self):
+        self.flattheory = self.cosmology.square + self.offset * jnp.ones(5)
+        return super().__call__()
+
+
+class _UnsolvedSquare(GaussianLikelihood):
+    """h^2 against one point, with no solved parameter."""
+
+    def __init__(self, cosmology):
+        self.cosmology = cosmology
+        self.flatdata = jnp.asarray([0.5])
+        self.precision = jnp.eye(1) / 0.01
+
+    def __call__(self):
+        self.flattheory = jnp.atleast_1d(self.cosmology.square)
+        return super().__call__()
+
+
+class _NonGaussianSquare(Likelihood):
+    """A Laplace log-density in h^2, and a derived parameter computed from it."""
+
+    def __init__(self, cosmology):
+        self.cosmology = cosmology
+        self.twice = Parameter('twice', derived=True)
+
+    def __call__(self):
+        self.twice.value = 2. * self.cosmology.square
+        self.logpdf = -jnp.abs(self.cosmology.square - 0.5) / 0.1
+        return self.logpdf
+
+
+@pytest.mark.parametrize('transform', ['eager', 'jit'])
+def test_an_external_provider_runs_once_per_marginalised_evaluation(transform):
+    """A non-JAX calculator (CAMB) read by a component with a parameter solved analytically and by components without: it runs once per
+    evaluation of the posterior, not once more per component without one; the posterior and the derived parameters are those of the
+    same calculator in JAX."""
+    def make(cosmology_cls):
+        cosmology = cosmology_cls(Parameter('h', value=0.7, prior=dict(limits=[0.5, 0.9])))
+        return build(Posterior(SumLikelihood(_SolvedOffset(cosmology), _UnsolvedSquare(cosmology), _NonGaussianSquare(cosmology))))
+
+    posterior, reference = make(_CountedCosmology), make(_NativeCosmology)
+    function = lambda values: posterior(values, return_derived=True)
+    if transform == 'jit':
+        function = jax.jit(function)
+    function({'h': 0.7})
+    for h in [0.71, 0.72]:
+        _CountedCosmology.runs = 0
+        value, derived = function({'h': h})
+        expected, expected_derived = reference({'h': h}, return_derived=True)
+        assert np.allclose(value, expected, rtol=1e-12, atol=0.)
+        assert np.allclose(derived['twice'], expected_derived['twice'], rtol=1e-12, atol=0.)
+        assert _CountedCosmology.runs == 1
+
+
+class _Exponential(Calculator):
+    """A cosmology: a spectrum, and a derived quantity computed with it, as sigma8."""
+
+    def __init__(self, h):
+        self.h = h
+        self.scale = Parameter('scale', derived=True)
+
+    def __call__(self):
+        self.pk = jnp.exp(10. * self.h) * jnp.ones(5)
+        self.scale.value = jnp.exp(10. * self.h)
+
+    def tree_flatten(self):
+        return [self.pk], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.pk, = children
+        return obj
+
+
+class _Doubled(Calculator):
+    """A pt reading the cosmology: emulated, it carries the cosmology's derived quantity."""
+
+    def __init__(self, cosmology):
+        self.cosmology = cosmology
+
+    def __call__(self):
+        self.pk = 2. * self.cosmology.pk
+
+    def tree_flatten(self):
+        return [self.pk], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.pk, = children
+        return obj
+
+
+class _OffsetOnDoubled(GaussianLikelihood):
+    """The pt's spectrum plus an offset solved analytically, against five points."""
+
+    def __init__(self, pt):
+        self.pt = pt
+        self.offset = Parameter('offset', value=0., derived='marg', prior=dict(dist='norm', loc=0., scale=1.))
+        self.flatdata = jnp.full(5, 2. * np.exp(7.))
+        self.precision = jnp.eye(5)
+
+    def __call__(self):
+        self.flattheory = self.pt.pk + self.offset * jnp.ones(5)
+        return super().__call__()
+
+
+class _ReadsExponential(Likelihood):
+    """Another probe of the cosmology, evaluated exactly (the CMB beside an emulated pt)."""
+
+    def __init__(self, cosmology):
+        self.cosmology = cosmology
+
+    def __call__(self):
+        self.logpdf = -1e-6 * jnp.sum(self.cosmology.pk)
+        return self.logpdf
+
+
+@pytest.mark.parametrize('transform', ['eager', 'jit'])
+def test_an_emulator_leaves_a_derived_quantity_to_its_calculator_in_every_view(transform):
+    """An emulated pt carries its cosmology's derived quantity (sigma8), and writes it only when the cosmology is not evaluated in the
+    graph. Beside the exact cosmology (a CMB likelihood), the posterior reports the cosmology's value, also with a parameter solved
+    analytically: the views the posterior builds over a part of the graph, without the cosmology, do not decide it for the whole."""
+    from desilike.emulators import Emulator, Space
+
+    h = Parameter('h', value=0.7, prior=dict(limits=[0.6, 0.8]))
+    emulator = Emulator(_Doubled(_Exponential(h)), Space(bounds={'h': (0.6, 0.8)}))
+    emulator.train(budget=3)
+    # the emulated quantity is not the cosmology's, which tells them apart
+    assert not np.allclose(emulator.predict(h=0.73)['derived.scale'], np.exp(7.3), rtol=1e-6, atol=0.)
+    pt = emulator.to_calculator()
+    posterior = build(Posterior(SumLikelihood(_ReadsExponential(_Exponential(h)), _OffsetOnDoubled(pt))))
+    function = lambda values: posterior(values, return_derived=True)
+    if transform == 'jit':
+        function = jax.jit(function)
+    for value in [0.73, 0.66]:
+        _, derived = function({'h': value})
+        assert np.allclose(derived['scale'], np.exp(10. * value), rtol=1e-10, atol=0.)
+
+
+class _CountedTheory(GaussianLikelihood):
+    """b h^2 against three points, counting its evaluations."""
+    calls = 0
+
+    def __init__(self, cosmology):
+        self.cosmology = cosmology
+        self.b = Parameter('b', value=1., prior=dict(limits=[0., 2.]))
+        self.flatdata = jnp.asarray([0.4, 0.5, 0.6])
+        self.precision = jnp.eye(3) / 0.01
+
+    def __call__(self):
+        _CountedTheory.calls += 1
+        self.flattheory = self.b * self.cosmology.square * jnp.ones(3)
+        return super().__call__()
+
+
+@pytest.mark.parametrize('cosmology_cls', [_NativeCosmology, _CountedCosmology], ids=['jax', 'external'])
+def test_a_gradient_traces_the_graph_once(cosmology_cls):
+    """The value and gradient of a built graph in JAX (what a sampler asks for) trace its calculators once: the value and the derivative
+    come out of one trace, not one each. With a parameter read by a non-JAX calculator (CAMB), the value comes from a trace of its own, which
+    a second derivative differentiates by finite differences."""
+    graph = build(_CountedTheory(cosmology_cls(Parameter('h', value=0.7, prior=dict(limits=[0.5, 0.9])))))
+    _CountedTheory.calls = 0
+    value, gradient = jax.value_and_grad(lambda b: graph({'h': 0.7, 'b': b}))(1.1)
+    assert _CountedTheory.calls == (2 if cosmology_cls._is_external else 1)
+    residual = np.array([0.4, 0.5, 0.6]) - 1.1 * 0.49
+    assert np.allclose(value, graph({'h': 0.7, 'b': 1.1}), rtol=1e-12, atol=0.)
+    assert np.allclose(gradient, np.sum(residual) * 0.49 / 0.01, rtol=1e-10, atol=0.)
+
+
+def test_explain_says_what_the_build_decided():
+    """explain() lists the sampled, fixed, solved and computed parameters, who computes each, and the calculators in the order they run,
+    the snapped ones as one call; inside override, the overridden state; and that a graph invalidated since its build is stale."""
+    from desilike import explain
+    from desilike.context import override
+
+    def sections(text):
+        """{first word of a heading line: the indented lines under it, joined}"""
+        blocks, heading = {}, None
+        for line in text.splitlines():
+            if line.startswith('    '):
+                blocks[heading] += line.strip() + '\n'
+            elif not line.startswith(' '):
+                heading = line.split(' ')[0].rstrip(':,')
+                blocks[heading] = ''
+        return blocks
+
+    posterior = _reparameterized_posterior('expression')
+    with pytest.raises(TypeError, match='build'):
+        explain(posterior)
+    pipe = build(posterior)
+    text = explain(pipe)
+    print(text)
+    blocks = sections(text)
+    assert text.splitlines()[0].endswith('snap on')
+    assert blocks['sampled'].split() == ['snp1,', 'snp2']
+    for name in ['alpha_0p1', 'alpha_1p1', 'alpha_0p2', 'alpha_1p2']:
+        assert f'{name} (marg)' in blocks['solved']
+    assert 'omega_m = 0.3' in blocks['fixed'] and 'snp1' not in blocks['fixed']
+    assert "alpha_01: expression 'alpha_0p / growth.growth_factor'" in blocks['computed']
+    assert 'sn1: by reparameterize' in blocks['computed'] and 'loglikelihood' in blocks['computed']
+    assert '2 x _SnapPT, as one vmapped call (snap)' in blocks['calculators']
+
+    with override(pipe, fixed={'snp1': True}, solved={'alpha_0p1': 'best'}, snap=False):
+        text = explain(pipe)
+    print(text)
+    blocks = sections(text)
+    assert text.splitlines()[0].endswith('snap off') and 'vmapped' not in text
+    assert blocks['sampled'].split() == ['snp2'] and 'snp1 = ' in blocks['fixed'] and 'alpha_0p1 (best)' in blocks['solved']
+
+    get_params(posterior)['snp2'].update(prior=dict(dist='norm', loc=0., scale=2.))
+    assert 'snp2 was updated' in explain(pipe).splitlines()[1]
+
+
+class _SnapAtRedshift(Calculator):
+    """power = A * k / (1 + z)^2, with the redshift in its tree_flatten aux, so that only those at one redshift run together."""
+
+    def snap_flatten(self):
+        return (), ()
+
+    def __init__(self, A, z):
+        self.A = A
+        self.z = z
+
+    def __call__(self):
+        self.power = self.A * K / (1. + self.z) ** 2
+        return self.power
+
+    def tree_flatten(self):
+        return [self.power], {'z': self.z}
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.power, obj.z = children[0], aux['z']
+        return obj
+
+
+class _SnapTotal(Calculator):
+    """total = sum of the powers of the terms."""
+
+    def __init__(self, terms):
+        self.terms = terms
+
+    def __call__(self):
+        self.total = sum(jnp.sum(term.power) for term in self.terms)
+        return self.total
+
+    def tree_flatten(self):
+        return [self.total], None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        obj = object.__new__(cls)
+        obj.total = children[0]
+        return obj
+
+
+def test_explain_says_why_calculators_of_one_kind_run_apart():
+    """explain() lists the calculators of one kind that snap but run in several calls, with where the aux data of each call first differs
+    from the first call's; and the snap errors name that place. Aux data compare as JAX compares them (``==``), arrays by their values:
+    a function or an object defining no ``==`` is equal to itself only."""
+    from desilike import explain
+    from desilike.context import override
+    from desilike.graph import _snap_difference
+
+    terms = [_SnapAtRedshift(A=Parameter(f'A{term_idx:d}', value=1.), z=z) for term_idx, z in enumerate([0.5, 0.5, 1.1])]
+    graph = build(_SnapTotal(terms=terms))
+    text = explain(graph)
+    print(text)
+    assert '2 x _SnapAtRedshift, as one vmapped call (snap)' in text
+    assert '_SnapAtRedshift: 3 in 2 calls (2 + 1)' in text
+    assert "_SnapAtRedshift members have different tree_flatten aux data (output grids, options), at aux['z']: 0.5 != 1.1" in text
+    with override(graph, snap=False):
+        assert 'snap apart' not in explain(graph)
+    assert 'snap apart' not in explain(build(_SnapTotal(terms=terms[:2])))
+
+    assert _snap_difference({'k': np.ones(3), 'ells': (0, 2)}, {'k': np.ones(3), 'ells': (0, 2)}) is None
+    assert _snap_difference({'k': np.ones(3)}, {'k': np.ones(4)}) == "['k']: shapes (3,) != (4,)"
+    assert _snap_difference({'k': np.ones(3)}, {'k': 2. * np.ones(3)}) == "['k']: arrays of shape (3,) with different values"
+    assert _snap_difference({'ells': (0, 2)}, {'ells': (0, 4)}) == "['ells'][1]: 2 != 4"
+    assert _snap_difference({'ells': (0, 2)}, {'mode': 'x'}) == ": keys ['ells'] != ['mode']"
+    assert _snap_difference(np.float64(0.5), 0.5) is None
+    assert _snap_difference((np.ones(3), 'x'), (np.ones(3), 'x')) is None
+    assert _snap_difference([object()], [object()]).startswith('[0]: <object objec')
+    assert _snap_difference(lambda: 1., lambda: 1.).startswith(': <function')
+
+
+def test_replace_and_share_params_make_the_graphs_built_before_stale():
+    """replace and share_params edit the tree under the graphs built over it: those refuse to run, as after an update, and say what
+    edited it and where. An edit that changes nothing, and a copy (the framework's own rebinding), leave them running."""
+    from desilike.base import replace, share_params
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    alpha_kwargs = [[dict(value=0.5, prior=dict(limits=[-2., 2.])), dict(value=0.1, prior=dict(limits=[-2., 2.]))]] * 2
+    pts, _tracers, observables = _tracer_observables(growth, [0, 1], alpha_kwargs)
+    observable = observables[0]
+    params = {'alpha_01': 0.5, 'alpha_11': 0.1}
+    graph = build(observable)
+    reference = graph(params)
+
+    replace(observable, lambda node: False, growth)     # matches nothing
+    share_params([observable])                          # every name is held by one object already
+    copy(observable)
+    assert np.allclose(graph(params), reference, rtol=1e-12, atol=0.)
+
+    other_pt = _SnapPT(growth=growth, A=Parameter('A1', value=2.), ns=Parameter('ns1', value=0.96))
+    share_params([other_pt, observable], names=['A1'])  # the pt of observable now reads other_pt's A1
+    with pytest.raises(RuntimeError, match=r'no longer valid: _SnapPT was edited by share_params at test_base\.py'):
+        graph(params)
+    graph = build(observable)
+    assert not np.allclose(graph(params), reference)
+
+    replace(observable, observable.theory.pt, pts[1])   # the tracer now reads the pt of the other tracer
+    with pytest.raises(RuntimeError, match=r'no longer valid: _SnapTracer was edited by replace at test_base\.py'):
+        graph(params)
+    assert np.isfinite(build(observable)(params))
+
+
+def test_numpy_arrays_combine_with_parameters_under_jit():
+    """numpy meeting a Variable (``k ** tilt``, k a numpy array, ``np.exp(tilt)``) applies the operation to its value, with jax.numpy
+    when traced, rather than converting the traced value to numpy: the same value eagerly, under jit, and its gradient; on numpy values
+    (a chain's columns), numpy results."""
+
+    class PowerLaw(Calculator):
+
+        def __init__(self, tilt):
+            self.tilt = tilt
+
+        def __post_init__(self, tilt):
+            self.k = np.linspace(1., 2., 3)
+
+        def __call__(self):
+            self.power = (self.k ** self.tilt + self.k * self.tilt - self.k / self.tilt + (self.k - self.tilt) + (self.k + self.tilt)
+                          + np.exp(self.tilt) + jnp.where(self.k < self.tilt, 0., 1.))
+            return jnp.sum(self.power)
+
+        def tree_flatten(self):
+            return [self.power], None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            obj = object.__new__(cls)
+            obj.power = children[0]
+            return obj
+
+    k, tilt = np.linspace(1., 2., 3), 0.5
+    graph = build(PowerLaw(Parameter('tilt', value=1., prior=dict(limits=[0., 2.]))))
+    expected = np.sum(k ** tilt + k * tilt - k / tilt + 2. * k + np.exp(tilt) + 1.)
+    assert np.allclose(graph({'tilt': tilt}), expected, rtol=1e-12, atol=0.)
+    assert np.allclose(jax.jit(graph)({'tilt': tilt}), expected, rtol=1e-12, atol=0.)
+    expected_gradient = np.sum(np.log(k) * k ** tilt + k + k / tilt**2 + np.exp(tilt))
+    assert np.allclose(jax.grad(graph)({'tilt': tilt})['tilt'], expected_gradient, rtol=1e-12, atol=0.)
+    for variable in [Parameter('tilt', value=1.), Variable('logposterior', value=np.array([0., -1.]))]:
+        assert np.allclose(np.ones(2) * variable, variable._value) and np.allclose(np.asarray(variable), variable._value)
+        assert np.allclose(np.exp(variable), np.exp(np.asarray(variable._value)))
+    column = Variable('logposterior', value=np.array([0., -np.inf]))   # a chain's column: numpy values, numpy results
+    assert isinstance(np.exp(column), np.ndarray) and np.isfinite(column).tolist() == [True, False]
+
+
+def test_a_posterior_graph_refuses_under_its_own_name_after_an_update_under_its_likelihood():
+    """An update of a calculator under the likelihood invalidates the likelihood's graph, which the Posterior runs: the Posterior's graph
+    refuses, under its own name, and explain() says it is stale."""
+    from desilike import explain
+    growth = _Growth(omega_m=Parameter('omega_m', value=0.3), z=Parameter('z', value=0.5))
+    alpha_kwargs = [[dict(value=0.5, prior=dict(limits=[-2., 2.])), dict(value=0.1, prior=dict(limits=[-2., 2.]))]] * 2
+    _pts, tracers, observables = _tracer_observables(growth, [0, 1], alpha_kwargs)
+    graph = build(Posterior(SumLikelihood(observables)))
+    params = {'alpha_01': 0.5, 'alpha_11': 0.1, 'alpha_02': 0.5, 'alpha_12': 0.1}
+    assert np.isfinite(graph(params))
+    tracers[0].update(shot=0.2)
+    with pytest.raises(RuntimeError, match=r'Posterior graph is no longer valid: _SnapTracer was reconfigured at test_base\.py'):
+        graph(params)
+    assert 'stale, refuses to run: _SnapTracer was reconfigured' in explain(graph)

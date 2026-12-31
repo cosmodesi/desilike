@@ -1,6 +1,8 @@
 Bindings
 ========
-.. automodule:: desilike.bindings.base
-  :members:
-  :inherited-members:
+
+cobaya
+------
+.. automodule:: desilike.bindings.cobaya
+  :members: CobayaLikelihoodFactory, CobayaCosmology
   :show-inheritance:

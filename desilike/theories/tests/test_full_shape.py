@@ -321,14 +321,14 @@ def test_fkptjax_tables_built_in_jax_match_the_eager_builder():
     from desilike.theories.galaxy_clustering import DirectSpectrum2Template, full_shape
 
     values = {}
-    for use_jax_tables in [None, False]:
+    for use_jax_tables in [True, False]:
         template = DirectSpectrum2Template(cosmo=CosmoprimoCosmology(engine='eisenstein_hu'), z=0.5)
         tracer = full_shape.FKPTJAXTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers='LRG1', use_jax_tables=use_jax_tables)
         graph = build(tracer)
-        assert tracer.pt._is_external is (use_jax_tables is False)
+        assert tracer.pt._is_external is not use_jax_tables
         values[use_jax_tables] = np.asarray(graph({'omega_cdm': 0.13, 'h': 0.65}))
     scale = np.max(np.abs(values[False]), axis=-1, keepdims=True)  # per multipole
-    assert np.all(np.abs(values[None] - values[False]) < 5e-4 * scale)  # 6e-5 measured
+    assert np.all(np.abs(values[True] - values[False]) < 5e-4 * scale)  # 6e-5 measured
 
 
 def test_fkptjax_without_modified_gravity():
@@ -362,6 +362,30 @@ def test_fkptjax_without_modified_gravity():
     for cls in [full_shape.FKPTJAXTracerSpectrum2Poles, full_shape.FKPTJAXTracerSpectrum3Poles]:
         tracer = cls(template=template, tracers='QSO1', redshift_smearing=lambda kmu: jax.numpy.exp(-kmu**2), kernel_mode='eds', nbar=2e-5)
         assert tracer.redshift_smearing is not None and tracer.pt._init[1]['kernel_mode'] == 'eds'
+
+
+def test_fkptjax_with_an_excess_near_the_horizon():
+    """The loops do not follow the slope of the linear spectrum at the smallest wavenumbers of the template. In this theory of gravity, the density contrast is
+    up to 40 times that of general relativity near the horizon, and P(k) decreases with k at 1e-3 h/Mpc."""
+    pytest.importorskip('fkptjax')
+    pytest.importorskip('ebax')
+    from desilike.base import build
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, FKPTJAXPTSpectrum2Poles
+
+    params = CosmoprimoCosmology.propose_params(engine='ebax', model='propto_omega')
+    for name in ['w0_fld', 'wa_fld']:
+        params[name].update(fixed=False)
+    template = DirectSpectrum2Template(z=0.5, cosmo=CosmoprimoCosmology(engine='ebax', model='propto_omega', params=params))
+    graph = build(FKPTJAXPTSpectrum2Poles(template=template))
+    graph({'h': 0.726, 'omega_cdm': 0.129, 'n_s': 0.951, 'logA': 2.28, 'w0_fld': -0.871, 'wa_fld': -1.405, 'c_B': -0.887, 'c_M': 4.623})
+    spectrum = np.asarray(graph.root.template.pk_dd)
+    assert spectrum[0] > 1.2 * spectrum[10]
+    k, linear, *columns = (np.asarray(column) for column in graph.root._table_w)
+    mask = (k > 0.01) & (k < 0.3)
+    for column in columns:
+        if column.shape == k.shape:
+            assert np.max(np.abs(column / linear)[mask]) < 5.  # up to 2000 with the slope of the template
 
 
 @pytest.mark.parametrize('cls_name', ['FKPTJAXTracerSpectrum2Poles', 'FKPTJAXTracerSpectrum3Poles'])

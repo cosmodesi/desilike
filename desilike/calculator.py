@@ -46,8 +46,8 @@ class Calculator(Node):
     # A calculator evaluated outside JAX (numpy, arbitrary Python) sets this to True, and its derivatives are then taken by finite
     # differences. The build reads it off the instance, so an instance may set it (a cosmology wrapper traceable with some engines only).
     _is_external = False
-    # A calculator evaluated in JAX with reverse-mode derivatives only (solvers called with their own gradient) sets this to False:
-    # `differentiate`, `jacfwd` and `hessian` then take the derivatives with respect to the parameters it depends on by finite differences.
+    # A calculator evaluated in JAX that forward mode cannot differentiate, or not twice (solvers called with their own first derivatives), sets
+    # this to False: `differentiate`, `jacfwd` and `hessian` then take the derivatives with respect to the parameters it depends on by finite differences.
     _has_forward_mode = True
     # A calculator computing the parameters it holds through graphs of its own (`Posterior`) sets this to True. The calculators computing
     # them (a writer, those an expression reads) then belong to those graphs, not to its dependencies.

@@ -17,11 +17,11 @@ TNSTracerCorrelation2Poles
     TNSTracerSpectrum2Poles Fourier-transformed to configuration space via FFTLog.
 """
 
-import os
-import warnings
-
+import dataclasses
 import functools
 import inspect
+import os
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from cosmoprimo.jax import interp1d
 
 from ...base import Calculator, get_params
+from cosmoprimo.emulators.tools.constraints import Constraint as EmulatorConstraint
 from cosmoprimo.emulators.tools.utils import lagrange_weights
 from ...parameter import Parameter, Constraint, VariableCollection, training_range_constraints, range_distance
 from ..primordial_cosmology import CosmoprimoCosmology, ACECosmology, _get_fiducial, _interp_loglog, _resample_dilated
@@ -38,11 +39,14 @@ from .bao import ProjectToPoles, SpectrumToCorrelation
 from .template import DirectSpectrum2Template, _ap_k_mu
 from ...emulators.api import CalculatorEmulator, DERIVED
 from ..angular.limber import cubic_spline
+from ._multitracer import propose_params_multitracer, assign_params
+
 
 #: Prefix of the per-node quantities `_ScaledEmulator.compute` adds for the h preconditioning (the node's h and sigma_mpc):
 #: training outputs that the transforms consume and never emit, so they are neither emulated nor pytree children of the pt.
 ANCHOR = 'anchor.'
-from ._multitracer import propose_params_multitracer, assign_params
+#: Prefix of the scalars interpolated over the grid of the tables, see :class:`_ScaledEmulator`.
+SCALAR = f'{DERIVED}scalar.'
 
 
 def _import_folps():
@@ -3900,13 +3904,59 @@ class FOLPSTracerSpectrum3Poles(Calculator):
         return obj
 
 
+#: The products of the constants of the kernels (see :func:`_get_kernel_letters`), as words of their letters, of which the loop columns of the tables
+#: of fkptjax are linear combinations, without and with an exchange with dark energy. The other columns do not depend on these constants.
+_FKPT_KERNEL_PRODUCTS = {
+    False: {3: ('1', 'A', 'AA', 'C'), 4: ('1', 'A', 'B', 'AA', 'AB', 'C', 'D'), 5: ('1', 'A', 'B', 'AA', 'AB', 'BB', 'D'),
+            **dict.fromkeys([6, 7], ('1', 'A')), **dict.fromkeys(range(12, 19), ('1', 'A', 'B'))},
+    True: {3: ('GG', 'GA', 'AA', 'C', 'L', 'GL'), 4: ('GG', 'GA', 'GB', 'AB', 'C', 'D', 'L', 'GL'), 5: ('GG', 'GB', 'BB', 'D', 'L'),
+           **dict.fromkeys([6, 7], ('G', 'A')), **dict.fromkeys([12, 13], ('G', 'B')), **dict.fromkeys(range(14, 19), ('G', 'A', 'B'))}}
+
+#: The power of the growth rate that multiplies each column of the tables of fkptjax in the power spectrum. They are divided by that of the growth rate f0.
+_FKPT_GROWTH_POWERS = {**dict.fromkeys([2, 4, 12, 13, 14], 1), **dict.fromkeys([5, 15, 16, 19, 20, 28], 2), **dict.fromkeys([17, 18, 21, 22], 3),
+                       **dict.fromkeys([23, 24, 25], 4)}
+
+
+def _get_kernel_letters(kernel_constants, rate):
+    """The constants of the kernels of fkptjax on large scales, as letters: A and B, those of second order, of the density and of the velocity,
+    C and D, those of third order. With an exchange with dark energy, G is the displacement per unit density and L another constant of third order.
+
+    Parameters
+    ----------
+    kernel_constants : tuple, fkptjax.ide.IDEKernelCoeffs
+        As returned by the table builders of fkptjax.
+    rate : float
+        Growth rate the velocity is divided by; with an exchange with dark energy, that of the constants.
+
+    Returns
+    -------
+    letters : dict
+    """
+    if not hasattr(kernel_constants, 'Gamma1'):
+        A, A_prime, C, D = kernel_constants
+        return {'1': 1., 'A': A, 'B': A_prime / rate, 'C': C, 'D': D}
+    constants = kernel_constants
+    ratio = constants.f / constants.fQ
+    return {'1': 1., 'G': constants.Gamma1, 'L': constants.L, 'A': 3. / 14. * (constants.L + constants.WL) - constants.Gamma1**2 / 2.,
+            'B': 3. / 7. * (ratio * constants.L + constants.Lp / (2. * constants.fQ)) - constants.Gamma1,
+            'C': constants.F + constants.WF, 'D': ratio * constants.F + constants.Fp / (3. * constants.fQ)}
+
+
+def _get_kernel_constants(letters, rate, exchange=None):
+    """The inverse of :func:`_get_kernel_letters`: *exchange* is an instance of fkptjax.ide.IDEKernelCoeffs, for its growth rates."""
+    if exchange is None:
+        return letters['A'], letters['B'] * rate, letters['C'], letters['D']
+    ratio, G, L = exchange.f / exchange.fQ, letters['G'], letters['L']
+    return exchange._replace(Gamma1=G, L=L, WL=14. / 3. * (letters['A'] + G**2 / 2.) - L, Lp=2. * exchange.fQ * (7. / 3. * (letters['B'] + G) - ratio * L),
+                             F=letters['C'], WF=jnp.zeros_like(letters['C']), Fp=3. * exchange.fQ * (letters['D'] - ratio * letters['C']))
+
+
 class FKPTJAXPTSpectrum2Poles(Calculator):
     r"""
     FKPT (beyond-EdS PT with optional modified-gravity kernels) matter power spectrum multipoles.
 
-    Wraps ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables`` to build FOLPS-format loop tables, then
-    reuses the FOLPS RSD machinery via ``fkptjax.pipelines.poles_from_tables`` to project to
-    multipoles. Modeled on :class:`FOLPSPTSpectrum2Poles`, and deliberately exposes the same
+    Loop tables in the format of FOLPS are built by :mod:`fkptjax.kfuncs_to_tables`, and turned into the
+    redshift-space power spectrum by ``fkptjax.pipelines.tables_to_pkmu``. Modeled on :class:`FOLPSPTSpectrum2Poles`, and deliberately exposes the same
     output attributes (``sigma8``, ``fsigma8``, ``sigma8_fid``, ``qpar``, ``qper``, ``f0``) and
     the same ``combine_bias_terms_spectrum2_poles(pars, bias_scheme, damping)`` /
     ``combine_bias_terms_spectrum3_poles(pars, k1k2, multipoles, **kwargs)`` signatures, so this
@@ -3942,9 +3992,9 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
     include_neutrino_corrections : bool, default=False
         Whether the source of the kernels includes the ratio of the matter to the cdm + baryon perturbations, from their power spectra in the
         cosmology. It matters for ``kernel_mode='full'``: the other kernels are those of large scales, where this ratio is 1.
-    use_jax_tables : bool, default=None
+    use_jax_tables : bool, default=True
         Build the loop tables in JAX (``fkptjax.kfuncs_to_tables.Kfuncs_to_tables_jax``, fixed-step RK4 ODEs), so that this calculator
-        is traced, differentiated and vmapped as the others, which is the default. ``False`` uses the eager ``Kfuncs_to_tables`` (adaptive ODE
+        is traced, differentiated and vmapped as the others. ``False`` uses the eager ``Kfuncs_to_tables`` (adaptive ODE
         solves on concrete values), evaluated outside JAX with finite-difference derivatives.
     ingredients_provider : fkptjax.ab_ingredients.IngredientsProvider, default=None
         Trained approximation of the full kernels, a function of parameters of the cosmology.
@@ -3967,10 +4017,11 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
     builders agree to the adaptive-step truncation of the eager one (about 1e-3, per fkptjax).
     """
     _xnow = -3.912023  #: ln(a) at which the integration of the kernels starts, deep in matter domination
+    _lna = np.linspace(_xnow, 0., 256)  #: ln(a) at which the strength of gravity or the exchange with dark energy is tabulated, for cubic interpolation
 
     def __init__(self, k=None, template=None, ells=(0, 2, 4), mu=6, beyond_eds=True, fkpt_approximation=True, kernel_mode=None,
                  include_neutrino_corrections=False, ingredients_provider=None, fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
-                 use_jax_tables=None):
+                 use_jax_tables=True):
         # Nodes (Calculator deps, Parameters) and their update() live in __init__.
         if k is None:
             k = np.linspace(0.01, 0.2, 101)
@@ -3983,7 +4034,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
 
     def __post_init__(self, k=None, template=None, ells=(0, 2, 4), mu=6, beyond_eds=True, fkpt_approximation=True, kernel_mode=None,
                       include_neutrino_corrections=False, ingredients_provider=None, fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
-                      use_jax_tables=None):
+                      use_jax_tables=True):
         # Non-node setup only.  fkptjax imports folps internally: assert the JAX backend now.
         _import_folps()
         self._beyond_eds = bool(beyond_eds)
@@ -4000,8 +4051,6 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         # The ratio of the perturbations of matter to those of cdm and baryons is constant beyond these wavenumbers.
         self._neutrino_k, self._neutrino_eta = np.geomspace(1e-4, 5., 60), np.linspace(self._xnow, -np.log1p(float(self.template.z)), 24)
         self._ingredients_provider = ingredients_provider
-        # ln(a) at which the strength of gravity or the exchange with dark energy is tabulated, for cubic interpolation.
-        self._lna = np.linspace(self._xnow, 0., 256)
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
         self._fkpt_kmin = min(1e-3, float(np.min(self.k)))
         self._fkpt_kmax = max(1.0, float(np.max(self.k)))
@@ -4011,19 +4060,22 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         self._fkpt_NQ = int(fkpt_nq)
         self._fkpt_NR = int(fkpt_nr)
 
-        self._use_jax_tables = use_jax_tables is None or bool(use_jax_tables)
+        self._use_jax_tables = bool(use_jax_tables)
+        # fkptjax continues the linear spectrum to small wavenumbers by a power law fitted to the first 5 wavenumbers. We add 5, where the spectrum has the
+        # slope of the primordial one: in modified gravity, that of the template may be very different near the horizon, and the loops diverge.
+        k = np.asarray(self.template.k)
+        self._table_k = np.concatenate([k[0] * (k[0] / k[1])**np.arange(5, 0, -1), k])
         # Wavenumbers of the linear spectrum of the tree-level bispectrum, that folps interpolates linearly: converged to 2e-5.
         self._linear_k = np.geomspace(self.template.k[0], self.template.k[-1], 1600)
         self._is_external = not self._use_jax_tables
         if self._use_jax_tables:
             # The kernel and BAO grids depend on k and the loop settings only; built on concrete values, they keep the builder traceable.
             from fkptjax.kfuncs_to_tables import build_jax_static_ctx
-            self._static_ctx = build_jax_static_ctx(self.template.k, kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
+            self._static_ctx = build_jax_static_ctx(self._table_k, kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
                                                     nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR)
 
     def __call__(self):
         from fkptjax.kfuncs_to_tables import Kfuncs_to_tables, Kfuncs_to_tables_jax
-        from fkptjax.mg_jax import pack_constants_jnp
         from fkptjax.pipelines import make_table_state
 
         qpar = self.template.qpar
@@ -4031,22 +4083,18 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         jac, kap, muap = self.template.ap_k_mu(self.k[:, None], self._to_poles.mu)
 
         cosmo = self.template.cosmo
-        self._ide, self._P, self._xstop = None, None, -jnp.log1p(self.template.z)
-        # The wavenumbers and redshifts of the tables, the linear spectra, and the quadrature.
-        inputs = dict(k=self.template.k, pk=self.template.pk_dd, pk_now=self.template.pknow_dd, z=float(self.template.z), Om=cosmo['Omega_m'],
-                      kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel, nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR,
-                      return_kernel_constants=True, **({'static_ctx': self._static_ctx} if self._use_jax_tables else {}))
+        neutrino_correction = None if self._exchange else self._get_neutrino_correction(cosmo)
+        # The background and gravity are outputs, so that emulated calculators evaluate the kernels of the triangles too.
+        background = cosmo.get_background()
+        coefficients = (background.exchange if self._exchange else background.gravity)(z=np.expm1(-self._lna)).T
+        self._ide, self._P = self._get_growth_equations(cosmo, self.template.z, coefficients, exchange=self._exchange, neutrino_correction=neutrino_correction)
+        self._xstop = -jnp.log1p(self.template.z)
         table_builder = Kfuncs_to_tables_jax if self._use_jax_tables else Kfuncs_to_tables
         if self._exchange:
-            from fkptjax.ide import TabulatedBackground, ide_kernel_coeffs
-            exchange = TabulatedBackground(jnp.asarray(self._lna), *cosmo.get_background().exchange(z=np.expm1(-self._lna)).T)
-            self._ide = ide_kernel_coeffs(self.template.z, exchange, z_ini=np.expm1(-self._xnow), ic='growing')
-            table_w, table_now, kernel_constants = table_builder(ide=self._ide, **inputs)
+            table_w, table_now, kernel_constants = table_builder(ide=self._ide, **self._get_table_inputs())
         else:
             dark_energy = {'w0': cosmo['w0_fld'], 'wa': cosmo['wa_fld']}
-            gravity = dict(zip(['h1', 'd0', 'n3', 'n5'], cosmo.get_background().gravity(z=np.expm1(-self._lna)).T))
-            gravity_tables = {'eftde_eta_grid': self._lna} | {f'eftde_{name}_grid': values for name, values in gravity.items()}
-            neutrino_correction = self._get_neutrino_correction(cosmo)
+            gravity_tables = {f'eftde_{name}_grid': getattr(self._P, f'eftde_{name}_grid') for name in ['eta', 'h1', 'd0', 'n3', 'n5']}
             # In EdS, the growth rate is constant: that of the large scales.
             fk = jnp.full_like(self.template.k, self.template.f0) if self._eds_constant_growth else self.template.fk
             ingredients_fn = None
@@ -4055,12 +4103,12 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             options = gravity_tables
             if not self._use_jax_tables:
                 from scipy.interpolate import CubicSpline
-                options = {'ode_method': 'RKQS', 'eftde_scale_dependent': True, **{f'eftde_{name}_interp': CubicSpline(self._lna, values) for name, values in gravity.items()}}
+                lna = gravity_tables.pop('eftde_eta_grid')
+                options = {'ode_method': 'RKQS', 'eftde_scale_dependent': True,
+                           **{name.replace('_grid', '_interp'): CubicSpline(lna, values) for name, values in gravity_tables.items()}}
             table_w, table_now, kernel_constants = table_builder(
-                fk=fk, f0=self.template.f0, xnow=self._xnow, beyond_eds=self._beyond_eds, fkpt_approximation=self._fkpt_approximation, model='HDKI', mg_variant='EFT_DE',
-                ingredients_fn=ingredients_fn, neutrino_correction=neutrino_correction, **inputs, **dark_energy, **options)
-            # The background and gravity are outputs, so that emulated calculators evaluate the kernels of the triangles too.
-            self._P = pack_constants_jnp(om=cosmo['Omega_m'], ol=1. - cosmo['Omega_m'], kind='eft_de', neutrino_correction=neutrino_correction, **dark_energy, **gravity_tables)
+                f0=self.template.f0, xnow=self._xnow, beyond_eds=self._beyond_eds, fkpt_approximation=self._fkpt_approximation, model='HDKI', mg_variant='EFT_DE',
+                ingredients_fn=ingredients_fn, neutrino_correction=neutrino_correction, **self._get_table_inputs(fk=fk), **dark_energy, **options)
         self._table_w = table_w
         self._table_now = table_now
         self._kernel_constants = kernel_constants
@@ -4178,6 +4226,69 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             **kwargs,
         )
 
+    def _get_table_inputs(self, fk=None):
+        """Arguments of the table builders: the wavenumbers and redshift of the tables, the linear spectra, the growth rate if provided, and the quadrature."""
+        nlow = self._table_k.size - self.template.k.size
+        tilt = (self._table_k[:nlow] / self.template.k[0])**self.template.cosmo['n_s']
+        spectra = {name: jnp.concatenate([spectrum[0] * tilt, spectrum]) for name, spectrum in [('pk', self.template.pk_dd), ('pk_now', self.template.pknow_dd)]}
+        if fk is not None:
+            spectra['fk'] = jnp.concatenate([jnp.full(nlow, fk[0]), fk])
+        return dict(k=self._table_k, **spectra, z=float(self.template.z), Om=self.template.cosmo['Omega_m'],
+                    kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel, nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR,
+                    return_kernel_constants=True, **({'static_ctx': self._static_ctx} if self._use_jax_tables else {}))
+
+    @classmethod
+    def _get_growth_equations(cls, cosmo, z, coefficients, exchange=False, neutrino_correction=None):
+        """What the kernels are integrated from, which only depends on the background: ``(constants, None)`` with an exchange with dark energy, with
+        *constants* the fkptjax.ide.IDEKernelCoeffs at redshift *z*, else ``(None, constants)``, with *constants* the fkptjax.mg_jax.MGConstants.
+
+        Parameters
+        ----------
+        cosmo : Cosmology
+            For its density of matter and its dark energy.
+        z : float
+        coefficients : array
+            Of shape (3, 256) with an exchange with dark energy, else (4, 256): ``background.exchange`` or ``background.gravity`` of cosmoprimo at the
+            ln(a) of ``_lna``.
+        exchange : bool, default=False
+        neutrino_correction : object, default=None
+            See :meth:`_get_neutrino_correction`.
+        """
+        if exchange:
+            from fkptjax.ide import TabulatedBackground, ide_kernel_coeffs
+            return ide_kernel_coeffs(z, TabulatedBackground(jnp.asarray(cls._lna), *coefficients), z_ini=np.expm1(-cls._xnow), ic='growing'), None
+        from fkptjax.mg_jax import pack_constants_jnp
+        gravity = {f'eftde_{name}_grid': values for name, values in zip(['h1', 'd0', 'n3', 'n5'], coefficients)}
+        return None, pack_constants_jnp(om=cosmo['Omega_m'], ol=1. - cosmo['Omega_m'], w0=cosmo['w0_fld'], wa=cosmo['wa_fld'], kind='eft_de',
+                                        neutrino_correction=neutrino_correction, eftde_eta_grid=cls._lna, **gravity)
+
+    def _get_kernel_expansion(self):
+        """The coefficients of the products of :data:`_FKPT_KERNEL_PRODUCTS` in the loop columns, which only depend on the linear spectra, as
+        ``{'table_w.{column}.{product}': array, 'table_now.{column}.{product}': array}``, with velocities divided by the growth rate ``f``."""
+        from fkptjax.kfuncs_to_tables import Kfuncs_to_tables_jax
+
+        products = _FKPT_KERNEL_PRODUCTS[self._exchange]
+        words = sorted({word for column_words in products.values() for word in column_words})
+        letters = sorted(set(''.join(words)) - {'1'})
+        # The tables for as many values of the constants as there are products, any for which the linear system is well-conditioned.
+        samples = np.random.default_rng(42).uniform(-1.5, 1.5, size=(len(words), len(letters)))
+        design = np.array([[np.prod([values.get(letter, 1.) for letter in word]) for word in words] for values in (dict(zip(letters, sample)) for sample in samples)])
+        inputs = self._get_table_inputs() if self._exchange else self._get_table_inputs(fk=self.template.fk) | {'f0': self.template.f}
+
+        def get_columns(sample):
+            constants = _get_kernel_constants(dict(zip(letters, sample)), self.template.f, exchange=self._ide)
+            tables = Kfuncs_to_tables_jax(**({'ide': constants} if self._exchange else {'kernel_constants': constants}), **inputs)[:2]
+            return jnp.array([[table[index] for index in products] for table in tables])
+
+        coefficients = jnp.tensordot(np.linalg.inv(design), jax.lax.map(get_columns, jnp.asarray(samples)), axes=1)
+        expansion = {}
+        for itable, table in enumerate(['table_w', 'table_now']):
+            for icolumn, (index, column_words) in enumerate(products.items()):
+                # with an exchange, the velocities are divided by the growth rate of the kernels
+                factor = (self._ide.fQ / self.template.f)**_FKPT_GROWTH_POWERS.get(index, 0) if self._exchange else 1.
+                expansion.update({f'{table}.{index}.{word}': factor * coefficients[words.index(word), itable, icolumn] for word in column_words})
+        return expansion
+
     def _get_neutrino_correction(self, cosmo):
         """Return the ratio of the perturbations of matter to those of cdm and baryons, a table of ``k`` and ``eta`` = ln(a), or None if it is not included."""
         if not self._include_neutrino_corrections:
@@ -4199,16 +4310,12 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         children = ([self.jac, self.kap, self.muap, self.qpar, self.qper, self.sigma8,
                      self.fsigma8, self.sigma8_fid, self.f, self.f0]
                     + list(self._table_w) + list(self._table_now) + list(kernel_constants or ()) + list(self._linear)
-                    # `_P` (a nested MGConstants pytree) and `_xstop`: see __call__'s own
-                    # comment -- needed so combine_bias_terms_spectrum3_poles's mg_kernel_fn
-                    # works on an EMULATED pt too, not just a live one.
+                    # for the full kernels of the bispectrum, which are computed for each triangle, also when this calculator is emulated
                     + [self._P, self._xstop])
         aux = {'k': self.k, 'ells': self.ells, 'mu': self._to_poles.mu, 'wmu': self._to_poles.wmu,
                'n_table_w': len(self._table_w), 'n_table_now': len(self._table_now),
                'n_kernel_constants': len(kernel_constants or ()), 'exchange': self._ide is not None,
-               # Static (non-MG-parameter-dependent) config the bispectrum's mg_kernel_fn
-               # needs and which is otherwise only ever set by __post_init__ -- never present
-               # on an emulated instance, which skips __init__/__post_init__ entirely.
+               # read by the bispectrum; an emulated calculator does not run __post_init__, which sets them otherwise
                'beyond_eds': self._beyond_eds, 'fkpt_approximation': self._fkpt_approximation}
         return children, aux
 
@@ -6051,6 +6158,22 @@ def _compile_scalars(provider):
     return jitted
 
 
+class _DomainConstraint(EmulatorConstraint):
+    """The domain where the perturbations of a theory of gravity or of the dark sector have a solution: see :meth:`_ScaledEmulator._run_background`."""
+
+    def __init__(self):
+        super().__init__('domain')
+
+    def violation(self, emulator, params, training):
+        return emulator._run_background(params)['violation']
+
+
+@jax.jit
+def _resample_columns(k, columns, query):
+    """Several columns sampled on *k*, stacked along the first axis, read at *query*: see :func:`_resample_dilated`."""
+    return jax.vmap(_resample_dilated, in_axes=(None, 0, None))(k, columns, query)
+
+
 class _ScaledEmulator(CalculatorEmulator):
     r"""Emulate a FOLPSD pt with the background scalars routed exactly.
 
@@ -6082,16 +6205,33 @@ class _ScaledEmulator(CalculatorEmulator):
           (``to_calculator(cosmology='pipeline')``: one cosmology, emulated, shared by every tracer), or off the cosmology emulator
           :meth:`train` embeds (``cosmology='embedded'``) -- left on an exact cosmology every prediction would pay for a Boltzmann
           call, which is the cost the pt emulator exists to remove.
-
+        - scalars of a theory of gravity or of the dark sector (``model`` of
+          :class:`~desilike.theories.primordial_cosmology.CosmoprimoCosmology`): the distances, the growth factor and the growth rate are computed
+          exactly at each prediction, by the background of ebax, with the expansion, the interactions and the gravity of the theory. What is left of the
+          scalars, and the derived parameters, are interpolated over the grid of the tables (``cosmology='grid'``).
     """
     #: Parameters kept on the grid but with an analytic baseline divided out first. Empty here:
     #: only the power-spectrum pt has one, and `compute` must stay usable by the others.
     precondition = ()
+    #: Whether the tables are shifted back to the wavenumbers of the calculator at prediction. If not, everything computed from the tables must account
+    #: for the shift: the Alcock-Paczynski effect, and the nuisance parameters (:meth:`emulator_namespace`).
+    shift_back = False
     #: Default budget of the cosmology emulator :meth:`train` embeds (``scalars_budget``).
     _scalars_budget = 2
     #: What the state of a routed emulator means, for a cache keyed on it: since 2026-12-05 the run-time scalars come from a cosmology
     #: (the pipeline's, or an embedded emulator of it), and no longer from a fitted ScalingScalarsEmulator, which a file may still carry.
     _emulator_cache_tag = 'scalars-from-cosmology-v1'
+    #: Largest w0 + wa of the training box, when both are expanded. Closer to 0, dark energy matters at recombination, and changes the shape of the spectra.
+    max_w0pwa = -0.2
+    #: Largest density of dark energy at recombination, relative to matter, of the training box, when w0 and wa are routed for a theory of gravity or of the
+    #: dark sector: w0 + wa close to 0, between -0.1 and -0.03 for w0 between -0.3 and -1.
+    max_dark_energy_early = 0.1
+    #: A regression leaves out the training points where the growth differs from that of the background, or depends on scale, by more than this factor.
+    max_growth_ratio = 3.
+    #: Wavenumber, in h/Mpc, of the exact growth of a theory of gravity: that of the scales in sigma8. Larger scales may grow differently, also when all scales
+    #: well inside the horizon grow at the same rate (Horndeski theories).
+    growth_k = 0.2
+
     def __init__(self, calculator, space, frozen=None, scalars=None, **options):
         template = calculator.template
         # The template is the only place that knows which parameters reach the tables through the
@@ -6100,6 +6240,13 @@ class _ScaledEmulator(CalculatorEmulator):
         # How the run-time scalars are obtained, which only the template can say: a class is the calculator carrying them, on the
         # cosmology; None means the template computes them in closed form, and is simply run.
         self._scalars_cls = template.get_emulator_cls(quantities='scaling')
+        # Whether the scalars are interpolated over the grid of the tables: with a theory of gravity or of the dark sector.
+        self._scalars_on_grid = scalars is None and self._scalars_cls is not None and 'ebax_domain' in getattr(template.cosmo, 'engine_constraints', {})
+        self._ebax_cosmo = None
+        # Which of w0 and wa is replaced by the density of dark energy at recombination, on the grid, when both are routed.
+        self._dark_energy_name = None
+        # Parameters that are routed, and their values where the theory has a solution, for the training points: it may have none at the center of the space.
+        self._reference_params = {}
         # What the caller supplied, kept so `train` knows not to build one of its own; the embedded cosmology emulator `train` builds
         # (its state), with what rebuilds the provider on it; how the last deployment reads the scalars (see `to_calculator`).
         self.input_scalars, self._state_cosmology, self._scalars_anchors, self._deployed_cosmology = scalars, None, None, None
@@ -6121,6 +6268,9 @@ class _ScaledEmulator(CalculatorEmulator):
         children = jax.tree_util.tree_leaves(self.calculator.tree_flatten()[0])
         self._sigma8_fid = {name: np.asarray(leaf) for name, leaf in zip(self.children_leafnames, children)}['sigma8_fid']
         self._h_fid = float(self.calculator.template._fiducial.h)
+        if self._scalars_on_grid:
+            # read by the training nodes
+            self._scalars_anchors = self._get_scalars_anchors(self.calculator.template)
         # Resolve the preconditioning against the space, shadowing the class attribute.  A
         # template that does not vary `h` has none to precondition, and leaving the class value
         # standing is not merely wasteful: `emulator_namespace` reads the parameter, which is a
@@ -6146,8 +6296,9 @@ class _ScaledEmulator(CalculatorEmulator):
             :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars` on the cosmology of *calculator*'s template, a node of
             the pipeline evaluated before the deployed object -- one cosmology for every tracer and every other likelihood, which the
             pipeline makes cheap (an emulator of it, or a jax-native engine); ``'embedded'``, off the cosmology emulator :meth:`train`
-            embeds. By default the embedded one if there is one, else the pipeline's (:meth:`train` embeds none for a cosmology already
-            emulated or jax-native). For closed-form scalars, the template itself is run either way.
+            embeds; ``'grid'``, interpolated over the grid of this emulator, for the theories of gravity and of the dark sector. By default
+            the grid for these theories, else the embedded emulator if there is one, else the pipeline's (:meth:`train` embeds none for a
+            cosmology already emulated or jax-native). For closed-form scalars, the template itself is run either way.
         """
         # the deployed-from calculator when the caller named one, this emulator's own otherwise
         # (a live emulator has one; a saved emulator is why `calculator` exists)
@@ -6161,9 +6312,11 @@ class _ScaledEmulator(CalculatorEmulator):
             self._deployed_cosmology = None
         else:
             if cosmology is None:
-                cosmology = 'embedded' if self._state_cosmology is not None else 'pipeline'
-            if cosmology not in ('embedded', 'pipeline'):
-                raise ValueError(f"cosmology must be 'embedded' or 'pipeline', got {cosmology!r}")
+                cosmology = 'grid' if self._scalars_on_grid else 'embedded' if self._state_cosmology is not None else 'pipeline'
+            if cosmology not in ('embedded', 'pipeline', 'grid'):
+                raise ValueError(f"cosmology must be 'embedded', 'pipeline' or 'grid', got {cosmology!r}")
+            if cosmology == 'grid' and not self._scalars_on_grid:
+                raise ValueError("cosmology='grid' is for the theories of gravity and of the dark sector")
             if cosmology == 'embedded' and self._state_cosmology is None:
                 raise ValueError("no embedded cosmology emulator (the cosmology was emulated or jax-native at training): deploy with "
                                  "cosmology='pipeline'")
@@ -6171,7 +6324,7 @@ class _ScaledEmulator(CalculatorEmulator):
                 raise ValueError("cosmology='pipeline' reads the scalars off the cosmology of the calculator deployed from: pass it")
             self._deployed_cosmology = cosmology
             self._scalars_template = template
-            if self.graph_scalars is None and self._state_cosmology is None:
+            if cosmology == 'pipeline' and self.graph_scalars is None and self._state_cosmology is None:
                 # the deployment's own prediction (at the centre) runs outside the pipeline: on a clone of its cosmology, once
                 self.graph_scalars = _compile_scalars(self._scalars_provider(template))
         return super().to_calculator(calculator=calculator, center=center)
@@ -6182,6 +6335,25 @@ class _ScaledEmulator(CalculatorEmulator):
             return {}
         template = self._scalars_template
         return {'scalars': self._scalars_provider(template, cosmo=template.cosmo)}
+
+    def constraints(self):
+        """Those of the base class, and the domain of the theory of gravity or of the dark sector when the scalars are read on the grid: this
+        emulator also predicts spectra where the perturbations have no solution."""
+        constraints = super().constraints()
+        if self._deployed_cosmology == 'grid':
+            constraints.append(_DomainConstraint())
+        return constraints
+
+    @staticmethod
+    def _get_scalars_anchors(template):
+        """What the scalars are computed from, besides the parameters: the redshift, the fiducial cosmology and, for a theory of gravity or of the
+        dark sector, its cosmology at the default values of the parameters."""
+        anchors = {'z': float(template.z), 'fiducial': template._fiducial.__getstate__()}
+        cosmo = template.cosmo
+        if 'ebax_domain' in getattr(cosmo, 'engine_constraints', {}):
+            params = {param.basename: float(param.value) for param in cosmo.params.select(derived=False)}
+            anchors['cosmology'] = cosmo._fiducial.clone(extra_params=cosmo._precision['extra_params'], **params).__getstate__()
+        return anchors
 
     def _scalars_provider(self, template, cosmo=None):
         """The calculator carrying the scalars of *template* (see ``get_emulator_cls(quantities='scaling')``), on *cosmo* (default: a
@@ -6210,6 +6382,108 @@ class _ScaledEmulator(CalculatorEmulator):
                 f'what you want rather than emulating it.')
         return expanded
 
+    def training_space(self):
+        """The box of the space, with w0 + wa (``w0pwa``) instead of wa if both w0 and wa are expanded, and the density of cold dark matter before
+        dark energy matters (``omega_cdm_early``) instead of that today if dark energy gives it energy: the shape of the spectra depends on the former,
+        whose limits are those of the space for ``omega_cdm``. Likewise, if w0 and wa are routed for a theory of gravity or of the dark sector, the
+        density of dark energy at recombination, relative to matter (``dark_energy_early``): it is negligible, unless w0 + wa is close to 0.
+        The other parameters that are routed for such a theory are not in the box: they keep their reference values at the training points."""
+        names = self._training_names(self.space.params)
+        if not names and (not self._reference_params or set(self.space.params) <= set(self._reference_params)):
+            return self.space
+        from cosmoprimo.emulators.tools.utils import TRANSFORMS
+
+        def mapping(params):
+            mapped = {name: value for name, value in params.items() if name not in names and name not in self._reference_params}
+            if 'w0pwa' in names.values():
+                mapped['w0pwa'] = params['w0_fld'] + params['wa_fld']
+            if 'omega_cdm' in names:
+                mapped['omega_cdm_early'] = params['omega_cdm']
+            if self._dark_energy_name in names:
+                # any values between the limits set below
+                low, high = self.space.limits[self._dark_energy_name]
+                mapped['dark_energy_early'] = self.max_dark_energy_early * (params[self._dark_energy_name] - low) / (high - low)
+            return mapped
+
+        # the spectra are nearly linear in the density of dark energy, hence quadratic in its square root
+        transforms = {name: transform for name, transform in {'w0pwa': 'logit_w0pwa', 'dark_energy_early': 'sqrt'}.items() if name in names.values()}
+        space = self.space.map(mapping, levels={new: self.space.levels[name] for name, new in names.items()}, transforms=transforms).uncorrelated()
+        if self._dark_energy_name in names:
+            limits = (0., np.sqrt(self.max_dark_energy_early))
+            space = space.widen(dark_energy_early=limits).bound(dark_energy_early=limits)
+        if 'w0pwa' in names.values():
+            space = space.bound(w0pwa=(space.limits['w0pwa'][0], TRANSFORMS['logit_w0pwa'][0](self.max_w0pwa)))
+        return space
+
+    @property
+    def center(self):
+        return super().center | self._reference_params
+
+    def _training_names(self, params):
+        """The names of *params* that the training space replaces, and by what."""
+        names = {self._dark_energy_name: 'dark_energy_early'} if self._dark_energy_name in params else {}
+        params = set(params) - set(self.frozen)
+        if {'w0_fld', 'wa_fld'} <= params:
+            names['wa_fld'] = 'w0pwa'
+        if self._scalars_on_grid and 'omega_cdm' in params and any(name.startswith('dark_exchange') for name in params):
+            names['omega_cdm'] = 'omega_cdm_early'
+        return names
+
+    def to_training(self, params):
+        # what is replaced is kept, for `from_training`: the fits select the parameters of the training space
+        params, names = dict(params), self._training_names(params)
+        if 'w0pwa' in names.values():
+            params['w0pwa'] = params['w0_fld'] + params['wa_fld']
+        early = [name for name in ['omega_cdm_early', 'dark_energy_early'] if name in names.values()]
+        if early:
+            background = self._run_background(params)
+            params.update({name: background[name] for name in early})
+        return params
+
+    def from_training(self, params):
+        shape = jnp.shape(next(iter(params.values())))
+        params = {name: jnp.full(shape, value) for name, value in self._reference_params.items() if name != self._dark_energy_name} | dict(params)
+        w0pwa = params.pop('w0pwa', None)
+        if w0pwa is not None and 'wa_fld' not in params:
+            params['wa_fld'] = w0pwa - params['w0_fld']
+        early = {name: params.pop(name) for name in ['omega_cdm_early', 'dark_energy_early'] if name in params}
+        early = {name: value for name, value in early.items() if self._early_names[name] not in params}
+        if early:
+            if getattr(self, '_solve_early_jitted', None) is None:
+                self._solve_early_jitted = jax.jit(jax.vmap(self._solve_early))
+            # a point, or arrays of the values of each parameter
+            values = dict(zip([*early, *params], jnp.broadcast_arrays(*early.values(), *params.values())))
+            solution = self._solve_early_jitted(*[{name: jnp.ravel(values[name]) for name in names} for names in [early, params]])
+            params.update({name: jnp.reshape(value, jnp.shape(values[next(iter(early))])) for name, value in solution.items()})
+        return params
+
+    @property
+    def _early_names(self):
+        """The parameters that the densities at early times replace in the training space."""
+        return {'omega_cdm_early': 'omega_cdm', 'dark_energy_early': self._dark_energy_name}
+
+    def _solve_early(self, early, params):
+        """The parameters that give the densities *early* (``omega_cdm_early``, before dark energy matters, and ``dark_energy_early``, at recombination), given
+        the other *params*."""
+        names = [self._early_names[name] for name in early]
+        # Newton's method: the energy that dark energy gives is nearly linear in its density, and the logarithm of its density at recombination in w0 and wa
+        functions = {'omega_cdm_early': lambda density: density, 'dark_energy_early': jnp.log}
+        initial = {'omega_cdm': early.get('omega_cdm_early'), 'w0_fld': -1., 'wa_fld': -1. - params.get('w0_fld', -1.)}  # that of a cosmological constant
+        if 'dark_energy_early' in early:
+            # Below that of a cosmological constant, the density of dark energy at recombination does not matter, while the scalar field of Horndeski theories may be unstable.
+            minimum = 1.01 * self._run_background(params | {name: initial[name] for name in names})['dark_energy_early']
+            early = early | {'dark_energy_early': jnp.maximum(early['dark_energy_early'], minimum)}
+        targets = jnp.stack([functions[name](jnp.asarray(value, dtype='f8')) for name, value in early.items()])
+
+        def get_difference(values):
+            background = self._run_background(params | dict(zip(names, values)))
+            return jnp.stack([functions[name](background[name]) for name in early]) - targets
+
+        values = jnp.stack([jnp.asarray(initial[name], dtype='f8') for name in names])
+        for _ in range(5):
+            values = values - jnp.linalg.solve(jax.jacfwd(get_difference)(values), get_difference(values))
+        return dict(zip(names, values))
+
     # ── the training nodes ────────────────────────────────────────────────────
     def training_values(self, outputs, derived, params):
         """The calculator's outputs at a training node, plus what the h preconditioning divides out there: the node's ``h`` and
@@ -6220,11 +6494,94 @@ class _ScaledEmulator(CalculatorEmulator):
         """
         values = super().training_values(outputs, derived, params)
         if self.precondition:
-            self.set_graph_scalars()
-            scalars = self.compute_scalars(params)
-            values[f'{ANCHOR}h'] = np.asarray(scalars['h'], dtype='f8')
-            values[f'{ANCHOR}sigma_mpc'] = np.asarray(scalars['sigma_mpc'], dtype='f8')
+            for name, value in self.training_anchors(values, params).items():
+                values[f'{ANCHOR}{name}'] = np.asarray(value, dtype='f8')
+        if self._scalars_on_grid:
+            # among the derived quantities, which the transforms carry through untouched
+            scalars = {name: values[name] for name in ('qpar', 'qper', 'f', 'sigma8')}
+            if self.precondition:
+                scalars.update(h=values[f'{ANCHOR}h'], sigma_mpc=values[f'{ANCHOR}sigma_mpc'])
+            scalars = {f'{SCALAR}{name}': value for name, value in scalars.items()}
+            scalars.update({f'{DERIVED}{name}': values[f'{DERIVED}{name}'] for name in self.derived_names})
+            if getattr(self, '_background_scalars_jitted', None) is None:
+                self._background_scalars_jitted = jax.jit(self._background_scalars)
+            factors = self._background_scalars_jitted(params)
+            values.update({name: np.asarray(value / factors.get(name, 1.), dtype='f8') for name, value in scalars.items()})
         return values
+
+    def training_anchors(self, values, params):
+        """``h`` and ``sigma_mpc`` (see :meth:`compute_scalars`) at a training node, where the outputs of the calculator are *values*."""
+        self.set_graph_scalars()
+        scalars = self.compute_scalars(params)
+        return {name: scalars[name] for name in ['h', 'sigma_mpc']}
+
+    def _run_background(self, params):
+        """What the background of ebax gives at *params*, for a theory of gravity or of the dark sector: the Hubble rate relative to today, the
+        distance, the growth factor (at the redshift of the tables and today), normalized in the matter era, and the growth rate, both at :attr:`growth_k`, the
+        density of cold dark matter before dark energy matters, that of dark energy at recombination relative to matter, and by how much the perturbations are
+        outside the domain where they have a solution."""
+        from cosmoprimo import Cosmology
+        from cosmoprimo.ebax import MODELS_WITH_EXCHANGE
+
+        if self._ebax_cosmo is None:
+            with jax.ensure_compile_time_eval():
+                self._ebax_cosmo = Cosmology.from_state(self._scalars_anchors['cosmology'])
+        cosmo = self._ebax_cosmo.clone(**{self.graph_params[name].basename: value for name, value in params.items() if name in self.graph_params})
+        background = cosmo.get_background()
+        z = jnp.array([self._scalars_anchors['z'], 0.])
+        rate = background.growth_rate(z, mass='cb', k=self.growth_k)
+        if cosmo['ebax_model'] in MODELS_WITH_EXCHANGE:
+            # relative to the density contrast, the divergence of the velocity is the growth rate and the dilution by the energy that matter receives
+            rate = rate + background.exchange(z)[2]
+        density = background.rho_cdm(jnp.array([1000., 0.]))
+        return {'cosmo': cosmo, 'efunc': background.efunc(z)[0], 'distance': background.comoving_transverse_distance(z)[0],
+                'growth': background.growth_factor(z, znorm=0., mass='cb', k=self.growth_k), 'rate': jnp.abs(rate[0]), 'omega_cdm_early': cosmo['omega_cdm'] * density[0] / density[1],
+                'dark_energy_early': background.rho_de(1100.) / (background.rho_cdm(1100.) + background.rho_b(1100.)), 'violation': cosmo._engine.violations['ebax_domain']}
+
+    def _background_scalars(self, params, background=None):
+        """What the scalars and the derived parameters interpolated over the grid are divided by: exact distances, growth factor and growth rate, see
+        :meth:`_run_background` (*background* is its result at *params*, if already computed), and the amplitude of an analytic linear spectrum in the
+        matter era, up to factors that do not depend on *params*."""
+        from cosmoprimo.emulators.analytic import sigma_r_analytic
+
+        if background is None:
+            background = self._run_background(params)
+        cosmo = background['cosmo']
+        shape = cosmo.clone(engine='eisenstein_hu', ebax_model=None, omega_cdm=background['omega_cdm_early'])
+        sigma8, sigma_mpc = sigma_r_analytic(8. * jnp.array([1., cosmo['h'] / self._h_fid]), shape)
+        growth, growth_today = background['growth']
+        factors = {'qpar': 1. / background['efunc'], 'qper': background['distance'], 'f': background['rate'], 'sigma8': growth * sigma8, 'sigma_mpc': growth * sigma_mpc}
+        factors = {f'{SCALAR}{name}': value for name, value in factors.items()}
+        factors.update({f'{DERIVED}{name}': growth_today * sigma8 for name in self.derived_names if name.startswith(('sigma8', 'sigma_', 'S8'))})
+        return factors
+
+    def _exclude_irregular_growth(self, transformed, spectra, growth_rates):
+        """The *transformed* outputs of a training node, not finite if a regression is to leave this node out: with a theory of gravity or of the dark
+        sector, where the growth is not regular (see :attr:`max_growth_ratio`) or the linear *spectra* are not positive. Close to the edge of the domain
+        where the perturbations have a solution, large scales may grow by orders of magnitude, and a few such nodes spoil the regression everywhere.
+
+        *growth_rates* are the growth rates as a function of wavenumber, relative to their large-scale limit.
+        """
+        if not self._scalars_on_grid or self.engine_name != 'polynomial':
+            return transformed
+        ratios = np.concatenate([np.ravel(value) for value in [transformed[f'{SCALAR}sigma8'], transformed[f'{SCALAR}f'], *growth_rates]])
+        if np.all((ratios > 1. / self.max_growth_ratio) & (ratios < self.max_growth_ratio)) and all(np.all(spectrum > 0.) for spectrum in spectra):
+            return transformed
+        return {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in transformed.items()}
+
+    def _domain_filter(self):
+        """Function of arrays of training parameters, ``True`` where the perturbations of the theory of gravity or of the dark sector have a
+        solution: the ``valid`` option of a regression, which then draws its training points there."""
+        def is_valid(params):
+            params = self.from_training(params)
+            return (self._run_background(params)['violation'] == 0.) & (params.get('omega_cdm', 1.) > 0.)
+
+        jitted = jax.jit(lambda params: jax.lax.map(is_valid, params, batch_size=512))
+
+        def valid(**params):
+            return np.asarray(jitted({name: np.asarray(value, dtype='f8') for name, value in params.items()}))
+
+        return valid
 
     def _preconditioning(self, values, params):
         """``(scale, amplitude)`` of the h preconditioning at a training node: ``s = h / h_fid`` and ``(sigma_mpc / sigma8_fid)^2``,
@@ -6233,14 +6590,25 @@ class _ScaledEmulator(CalculatorEmulator):
         if f'{ANCHOR}h' in values:
             h, sigma_mpc = values[f'{ANCHOR}h'], values[f'{ANCHOR}sigma_mpc']
         else:
-            self.set_graph_scalars()
-            scalars = self.compute_scalars(params)
-            h, sigma_mpc = scalars['h'], scalars['sigma_mpc']
+            h, sigma_mpc = self.training_anchors(values, params).values()
         return h / self._h_fid, (sigma_mpc / self._sigma8_fid)**2
 
+    def _shift_tables(self, values, factor):
+        """The columns of the tables of *values* that are functions of wavenumber, read at *factor* times their wavenumbers."""
+        columns = {}
+        for name, k_name in self._layout()['k'].items():
+            if name != k_name and name in values and np.ndim(values[name]):
+                columns.setdefault(k_name, []).append(name)
+        shifted = {}
+        for k_name, names in columns.items():
+            k = jnp.asarray(values[k_name])
+            shifted.update(zip(names, _resample_columns(k, jnp.stack([values[name] for name in names]), k * factor)))
+        return shifted
+
     # ── the run-time scalars ──────────────────────────────────────────────────
-    def compute_scalars(self, params):
-        r"""``(qpar, qper, f, sigma8, fsigma8, sigma_mpc)`` at ``params``.
+    def compute_scalars(self, params, values=None, background=None):
+        r"""``(qpar, qper, f, sigma8, fsigma8, sigma_mpc)`` at ``params``; *values* are the predictions of this emulator there, which carry the
+        scalars of a theory of gravity or of the dark sector, and *background* the result of :meth:`_run_background` there, if already computed.
 
         ``sigma_mpc`` is the fixed-Mpc amplitude :math:`\sigma_R(R = 8 h_\mathrm{fid} / h)`, which
         the ``h`` routing needs: the :math:`\sigma_8` window itself moves with :math:`h` and would
@@ -6256,6 +6624,12 @@ class _ScaledEmulator(CalculatorEmulator):
             provider = dependencies['scalars']
             return {'qpar': provider.qpar, 'qper': provider.qper, 'f': provider.f, 'sigma8': provider.sigma8,
                     'fsigma8': provider.fsigma8, 'sigma_mpc': provider.sigma_mpc, 'h': provider.h}
+        params = self.from_training(params)
+        if self._scalars_on_grid and self._deployed_cosmology != 'pipeline' and values is not None:
+            factors = self._background_scalars(params, background=background)
+            scalars = {name: value * factors.get(name, 1.) for name, value in values.items() if name.startswith((SCALAR, DERIVED))}
+            scalars = {name.removeprefix(SCALAR): value for name, value in scalars.items()}
+            return scalars | {'fsigma8': scalars['f'] * scalars['sigma8']}
         graph_scalars = self.get_graph_scalars()
         names = graph_scalars.params.names(derived=False)
         known = {name: value for name, value in params.items() if name in names}
@@ -6293,10 +6667,13 @@ class _ScaledEmulator(CalculatorEmulator):
         Not those interpolated over this emulator's grid: the routing takes parameters off it (``w0_fld``, ``wa_fld``, ``logA``), and a
         derived parameter depending on them (``sigma8_m``, ``age``) would be frozen along them. A closed-form provider computes them
         exactly, the embedded cosmology emulator emulates them over the full space; deployed with ``cosmology='pipeline'``, none: the
-        pipeline's cosmology computes them.
+        pipeline's cosmology computes them. With the scalars on the grid, all of them but the amplitude of the primordial spectrum.
         """
         if self._deployed_cosmology == 'pipeline':
             return []
+        if self._scalars_on_grid:
+            from cosmoprimo.emulators.analytic import AMPLITUDES
+            return [name for name in self.derived_names if name not in AMPLITUDES]
         provider_derived = [param.name for param in self.get_graph_scalars().params if param.derived is True and not isinstance(param, Constraint)]
         return [name for name in self.derived_names if name in provider_derived]
 
@@ -6309,8 +6686,9 @@ class _ScaledEmulator(CalculatorEmulator):
         emulator (the cosmology's own class, :meth:`~desilike.theories.primordial_cosmology.CosmoprimoCosmology.get_emulator_cls`, trained
         on the requirements of :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars`, over the full space) is what a
         deployment uses otherwise, and it emulates the derived cosmology parameters with them. None is embedded for a cosmology already
-        emulated or jax-native (``get_emulator_cls()`` None), which is cheap as it is. Pass ``scalars=`` to supply your own provider
-        instead, and ``scalars_budget`` to set the embedded emulator's resolution.
+        emulated or jax-native (``get_emulator_cls()`` None), which is cheap as it is, nor for a theory of gravity or of the dark sector, whose
+        scalars are on the grid of the tables. Pass ``scalars=`` to supply your own provider instead, and ``scalars_budget`` to set the
+        embedded emulator's resolution.
 
         A no-op when the template computes its scalars in closed form: there is no Boltzmann
         call to remove, and running the template exactly beats any fit of it.
@@ -6321,7 +6699,10 @@ class _ScaledEmulator(CalculatorEmulator):
         emulators = list(self) if isinstance(self, (list, tuple)) else [self]
         joint = isinstance(self, (list, tuple))
         for emulator in emulators:
-            emulator.set_graph_scalars()
+            if not emulator._scalars_on_grid:  # else only if the h preconditioning needs it, see `training_anchors`
+                emulator.set_graph_scalars()
+        if emulators[0]._scalars_on_grid and emulators[0].engine_name == 'polynomial':
+            kwargs = {'valid': emulators[0]._domain_filter(), 'max_non_finite': 0.2} | kwargs
         trained = CalculatorEmulator.train(self, *args, **kwargs)
         providers = [emulator for emulator in emulators if emulator.input_scalars is None and emulator._scalars_cls is not None]
         if providers:
@@ -6331,11 +6712,11 @@ class _ScaledEmulator(CalculatorEmulator):
             # each emulator's own calculator, built: the anchors (redshift, fiducial) are set at build, and a copy is not built
             calculators = [emulator.calculator for emulator in providers]
             for emulator, calculator in zip(providers, calculators):
-                emulator._scalars_anchors = {'z': float(calculator.template.z), 'fiducial': calculator.template._fiducial.__getstate__()}
+                emulator._scalars_anchors = emulator._get_scalars_anchors(calculator.template)
                 emulator._state_cosmology = None
             # one cosmology for all the providers of a joint training: a clone, shared below
             cosmo = calculators[0].template.cosmo.clone()
-            if getattr(cosmo, '_emulator', None) is None and cosmo.get_emulator_cls() is not None:
+            if not providers[0]._scalars_on_grid and getattr(cosmo, '_emulator', None) is None and cosmo.get_emulator_cls() is not None:
                 providers[0].logger.info('training the embedded cosmology emulator, over the full space'
                                          + (f', jointly for {len(providers)} emulators' if joint else ''))
                 scalar_providers = [emulator._scalars_cls.calculator_from_template(calculator.template, cosmo=cosmo)
@@ -6372,7 +6753,7 @@ class _ScaledEmulator(CalculatorEmulator):
                     emulator._state_cosmology = state
                     emulator.graph_scalars = _compile_scalars(emulator._embedded_provider())
             else:
-                # cheap as it is: read off the pipeline's at deployment (see `to_calculator`)
+                # on the grid of the tables, or cheap as it is: read off the pipeline's at deployment (see `to_calculator`)
                 for emulator in providers:
                     emulator.graph_scalars = None
         return trained
@@ -6393,7 +6774,8 @@ class _ScaledEmulator(CalculatorEmulator):
     # ── state ─────────────────────────────────────────────────────────────────
     def __getstate__(self):
         state = super().__getstate__()
-        state['frozen'] = list(self.frozen)
+        state['frozen'], state['dark_energy_name'] = list(self.frozen), self._dark_energy_name or ''
+        state['reference_names'], state['reference_values'] = list(self._reference_params), list(self._reference_params.values())
         # resolved against the space at construction, and a loaded emulator has no space to
         # re-derive it from -- while `transform` / `inverse_transform` key off it at every call
         state['precondition'] = list(self.precondition)
@@ -6404,15 +6786,17 @@ class _ScaledEmulator(CalculatorEmulator):
         # Calculator is not part of any state; None when they are read off the pipeline's cosmology (or are closed-form)
         state['emulator_cosmology'] = self._state_cosmology
         state['scalars_anchors'] = self._scalars_anchors
+        state['scalars_on_grid'] = self._scalars_on_grid
         return state
 
     def __setstate__(self, state):
         super().__setstate__(state)
-        self.frozen = tuple(state['frozen'])
+        self.frozen, self._dark_energy_name = tuple(state['frozen']), str(state.get('dark_energy_name', '')) or None
+        self._reference_params = {str(name): float(value) for name, value in zip(state.get('reference_names', []), state.get('reference_values', []))}
         self.precondition = tuple(state['precondition'])
         self._sigma8_fid = state['sigma8_fid']
         self._h_fid = state['h_fid']
-        self._layout_cache = self.graph_scalars = self.input_scalars = self._deployed_cosmology = None
+        self._layout_cache = self.graph_scalars = self._ebax_cosmo = self.input_scalars = self._deployed_cosmology = None
         if state.get('emulator_scalars', None) is not None:
             raise ValueError('this emulator embeds a ScalingScalarsEmulator, which no longer exists (its scalars now come from a cosmology, '
                              'the pipeline\'s or an embedded emulator of it): re-train it')
@@ -6422,6 +6806,7 @@ class _ScaledEmulator(CalculatorEmulator):
         self._scalars_cls = None
         self._state_cosmology = state.get('emulator_cosmology', None)
         self._scalars_anchors = state.get('scalars_anchors', None)
+        self._scalars_on_grid = state.get('scalars_on_grid', False)
 
     def snap_flatten(self):
         """Return the trained arrays of the engines, the fiducial amplitude (sigma8 at the tracer's redshift) and the h the scalars are divided
@@ -6460,15 +6845,14 @@ class _ScaledEmulator(CalculatorEmulator):
     def transform(self, values, params):
         raise NotImplementedError
 
-    def inverse_transform(self, values, params):
-        """Put the true background scalars back, at the parameters actually asked for.
+    def inverse_transform(self, values, params, scalars=None):
+        """Put the true background scalars back, at the parameters actually asked for (*scalars*, from :meth:`compute_scalars`, if already computed).
 
-        Shared by the power-spectrum and fkpt routings.  fkpt declares no ``precondition``, so its
-        dilation scale is 1 and the q's go in undistorted, and its layout has no ``f`` -- those
-        two facts are what the branches below key off, rather than a per-class copy.
+        Shared by the power-spectrum and fkpt routings. fkpt's tables are shifted back (:attr:`shift_back`), so that the q's go in undistorted.
         """
         layout = self._layout()
-        scalars = self.compute_scalars(params)
+        if scalars is None:
+            scalars = self.compute_scalars(params, values)
         scale = scalars['h'] / self._h_fid if self.precondition else 1.
         # The same function of the parameters as the fit-time divisor, both normalised by the
         # constant sigma8_fid, so the two cancel node by node.  With the h preconditioning that is
@@ -6477,6 +6861,11 @@ class _ScaledEmulator(CalculatorEmulator):
         # amplitude degree at h = 0.75, i.e. the whole error the routing had.
         anchor = scalars['sigma_mpc'] if self.precondition else scalars['sigma8']
         amplitude = (anchor / self._sigma8_fid)**2
+        shifted, powers = {}, {}
+        if self.precondition and self.shift_back:
+            shifted = self._shift_tables(values, scale)
+            # the units of the spectra, (Mpc / h)^3, and of the variances of the displacements
+            powers = {name: 3 if name in shifted else 2 for name, degree in layout['degrees'].items() if degree}
         # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
         out = {}
         children = set(self.children_leafnames)
@@ -6484,12 +6873,15 @@ class _ScaledEmulator(CalculatorEmulator):
             if name not in children:     # derived entries, and carried scalars (f0_over_f, ...)
                 continue
             degree = layout['degrees'].get(name, 0)
-            out[name] = value * amplitude**degree if degree else value
+            value = shifted.get(name, value)
+            out[name] = value * amplitude**degree * scale**powers.get(name, 0) if degree else value
         for name in layout.get('f0_entries', ()):
             out[name] = out[name] * scalars['f']
         # The grid q's carry the dilation; the exposed qpar / qper stay at the engine values --
         # the physical_aap normalization reads those, and feeding it dilated q's injects a
         # spurious s^3.
+        if self.shift_back:
+            scale = 1.
         jac, kap, muap = _ap_k_mu(np.asarray(self.aux['k'])[:, None], np.asarray(self.aux['mu']), scalars['qpar'] / scale, scalars['qper'] / scale)
         placed = {'kap': kap, 'muap': muap, 'jac': jac,
                   'qpar': scalars['qpar'], 'qper': scalars['qper'],
@@ -6622,10 +7014,13 @@ class FOLPSDEmulator(_ScaledEmulator):
             # the node's own h and sigma_mpc, added by `compute` (not read off the live template, which at transform time holds
             # the last-evaluated node's value)
             scale, amplitude = self._preconditioning(values, params)
+            shifted = {name: np.asarray(column) for name, column in self._shift_tables(values, 1. / scale).items()}
         else:
             scale, amplitude = 1., (values['sigma8'] / values['sigma8_fid'])**2
         k_rows = layout['k']
         for name, degree in layout['degrees'].items():
+            if name not in values:  # computed at prediction
+                continue
             column = values[name]
             # a k row IS the k grid, and a child with no k row at all (fkpt's kernel constants)
             # is not on one: neither is dilated, and neither carries the amplitude
@@ -6641,8 +7036,7 @@ class FOLPSDEmulator(_ScaledEmulator):
                 # the resampling noise at ~1e-6 through the wiggles (linear costs ~0.2%).
                 # Off the ends of folps' output grid the tail is first order in ln k, not the
                 # continued cubic -- see :func:`_resample_dilated`.
-                k_row = np.asarray(values[k_rows[name]])
-                column = _resample_dilated(k_row, column, k_row / scale)
+                column = shifted[name]
                 out[name] = column / (amplitude**degree * scale**3) if degree else column
             elif degree:
                 # sigma^2-type scalars: the dilated run-time grid supplies the s^2 back
@@ -6655,7 +7049,9 @@ class FOLPSDEmulator(_ScaledEmulator):
         # f0 itself, normalised the same way, is the only scalar worth keeping: the run-time
         # provider gives f at data scales, and f0 = Fkoverf0-consistent k -> 0 rate is fitted
         out['f0_over_f'] = values['f0'] / growth
-        return out
+        # the third column of each table is f(k) / f0
+        return self._exclude_irregular_growth(out, spectra=[values[name] for name, degree in layout['degrees'].items() if degree == 1 and np.ndim(values.get(name, 0.))],
+                                              growth_rates=[values[f"{name.split('.')[0]}.2"] for name in layout['f0_entries']])
 
     def emulator_namespace(self):
         """Divide the run-time nuisance parameters by their dilation s-powers.
@@ -6792,7 +7188,7 @@ class REPTEmulator(_ScaledEmulator):
 
     def inverse_transform(self, values, params):
         """Put the amplitude (and the dilation) back with the run-time scalars, and the scalars themselves (f, AP, sigma8)."""
-        scalars = self.compute_scalars(params)
+        scalars = self.compute_scalars(params, values)
         if self.precondition:
             scale = scalars['h'] / self._h_fid
             amplitude = (scalars['sigma_mpc'] / self._sigma8_fid)**2
@@ -6857,7 +7253,7 @@ class LPTEmulator(_ScaledEmulator):
     def inverse_transform(self, values, params):
         """Multiply the amplitude back, dilate back onto the fixed q grid (T_h(q) = s^d T_ref(q / s)), and put the scalars."""
         from velocileptors.LPT.lpt_rsd_jax import QFUNC_DEGREES
-        scalars = self.compute_scalars(params)
+        scalars = self.compute_scalars(params, values)
         if self.precondition:
             scale = scalars['h'] / self._h_fid
             amplitude = (scalars['sigma_mpc'] / self._sigma8_fid)**2
@@ -7340,12 +7736,12 @@ class FOLPSD3PolesEmulator(_ScaledEmulator):
                 [k, rows[1] / amplitude, rows[2] / amplitude, rows[3] / growth])
         out['f0'] = values['f0'] / growth
         # qpar, qper, sigma8, fsigma8 are supplied live; sigma8_fid is a constant
-        return out
+        return self._exclude_irregular_growth(out, spectra=rows[1:3], growth_rates=[rows[3] / values['f0']])
 
     def inverse_transform(self, values, params):
         # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
         out = {}
-        scalars = self.compute_scalars(params)
+        scalars = self.compute_scalars(params, values)
         rows = jnp.asarray(values['k_pkl_pklnw_fk'])
         # The k row is the one `transform` left alone, so it is the same fixed grid at every
         # node -- which is what makes the `stop_gradient` in
@@ -7377,35 +7773,154 @@ class FOLPSD3PolesEmulator(_ScaledEmulator):
 
 
 class FKPTEmulator(FOLPSDEmulator):
-    r"""The FKPT pt: :class:`FOLPSDEmulator` with the ``h`` preconditioning off.
+    r"""The FKPT pt: :class:`FOLPSDEmulator`, with the tables shifted back to their own wavenumbers at prediction (:attr:`shift_back`).
 
     fkpt's tables are laid out like folps' -- a k row, a linear-pk row, loop columns, some
     :math:`\sigma^2` scalars, a trailing :math:`f_0` -- so the routing is the same one, and the
     theory side already says as much: ``FKPTJAXTracerSpectrum2Poles`` subclasses
     ``FOLPSTracerSpectrum2Poles`` and only swaps the pt.  What is fkpt's own is the column
     ordering (its own recipe below), the kernel constants it carries alongside the tables, and
-    the absence of preconditioning.
-
-    ``emulator_namespace`` comes with the inheritance and is inert: it returns ``{}`` when
-    nothing is preconditioned, so the folps-convention nuisance s-powers never fire here.
+    the linear spectra of the bispectrum, whose damping is computed at fixed wavenumbers: hence
+    the shift back, as in :class:`FOLPSD3PolesEmulator`.
 
     One caveat with no FOLPS analogue.  With ``beyond_eds=True`` the kernels depend on the growth
     history, which their ODE integrates; the residual is the (percent-of-loops) beyond-EdS kernel
     difference between the true and fiducial histories -- quantify it before relying on this far
-    from the fiducial.  With a theory of gravity or of the dark sector, ``w0`` and ``wa`` are not
-    routed by default: see :meth:`DirectSpectrum2Template.get_scaling_params`.
+    from the fiducial.
+
+    With a theory of gravity or of the dark sector (scalars on the grid), this does not apply: the constants of the kernels, which only depend on
+    the background, are computed exactly at each prediction, as are the tables of the strength of gravity for the full kernels. The loop columns are
+    polynomials in these constants (:data:`_FKPT_KERNEL_PRODUCTS`), whose coefficients, which only depend on the shape of the linear spectra, are what
+    the grid holds. ``w0`` and ``wa`` are then routed by default, as in general relativity, unless the growth depends on scale in the theory. So are the
+    parameters of the theory if they only change the strength of gravity, and not the content of the Universe, except for 'hill_valley'.
+
+    The velocity terms are stored relative to the growth rate at the scale of ``sigma8``, not to ``f0``, that at k = 1e-3 h/Mpc, close to the horizon,
+    where it may differ much from the former in theories of gravity.
     """
-    precondition = ()
+    shift_back = True
+    _emulator_cache_tag = 'kernel-products-v2'
     _SCALARS = ('jac', 'kap', 'muap', 'qpar', 'qper', 'sigma8', 'fsigma8', 'sigma8_fid',
                 'f', 'f0')
 
+    def __init__(self, calculator, space, frozen=None, **options):
+        self._default_frozen = frozen is None
+        super().__init__(calculator, space, frozen=frozen, **options)
+        if self._expand_kernels:
+            from desilike.base import build
+            self.graph = build(*self.training_graph(self.calculator))
+
+    def training_space(self):
+        """As the base class. By default, w0 and wa are routed if the kernels are exact and the growth does not depend on scale: only the density of dark
+        energy at recombination remains on the grid. So are the parameters of a theory that only changes the strength of gravity."""
+        from cosmoprimo.ebax import MODELS, MODELS_WITH_GRAVITY
+        from ..primordial_cosmology import _MODEL_SCALE_PARAMS
+
+        # whether the kernels are computed from the background at prediction, and whether the loop columns are expanded in their constants
+        self._exact_kernels = self._scalars_on_grid and self.aux['beyond_eds'] and self.calculator._use_jax_tables
+        self._expand_kernels = self._exact_kernels and self.aux['fkpt_approximation']
+        if self._expand_kernels and self._default_frozen:
+            cosmo = self.calculator.template.cosmo
+            params, model = cosmo.params, cosmo._fiducial['ebax_model']
+            changes = [param.basename for param in params if not (param.fixed and param.value == 0.)]
+            exchanges = [name for name in changes if name.startswith('dark_exchange')]
+            # with an exchange of energy, dark energy also changes the density of cold dark matter at early times: this one must be on the grid
+            if not any(name in changes for name in _MODEL_SCALE_PARAMS) and (not exchanges or {'omega_cdm', *exchanges} <= set(self.space.params)):
+                # The strength of gravity hardly changes the shape of the spectra. Expanding it would add training points where matter stops growing: the velocity
+                # terms, relative to the growth rate, are singular there. 'hill_valley' is the exception: matter always grows, but at a rate that depends on scale below
+                # k = 0.05 h/Mpc (P(k) changes by 3% at k = 0.02 h/Mpc for c_M = -0.4), which the background does not give.
+                names = ['w0_fld', 'wa_fld', *(MODELS[model] if model in MODELS_WITH_GRAVITY and model != 'hill_valley' else [])]
+                self.frozen += tuple(name for name in names if name in params and name not in self.frozen)
+                if model != 'interacting_thawing':  # dark energy that thaws never matters at recombination, whatever w0
+                    self._dark_energy_name = next((name for name in ['wa_fld', 'w0_fld'] if name in self.space.params), None)
+                self._reference_params = {name: float(params[name].value) for name in names if name in self.space.params}
+        return super().training_space()
+
+    def __getstate__(self):
+        return super().__getstate__() | {'exact_kernels': self._exact_kernels, 'expand_kernels': self._expand_kernels}
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._exact_kernels, self._expand_kernels = (bool(state[name]) for name in ['exact_kernels', 'expand_kernels'])
+
+    def training_graph(self, calculator):
+        """As the base class, plus the coefficients of the loop columns if these are expanded in the constants of the kernels."""
+        root, output = super().training_graph(calculator)
+        if not self._expand_kernels:
+            return root, output
+        return root, lambda: (*output(), calculator._get_kernel_expansion())
+
+    def training_values(self, outputs, derived, params):
+        """As the base class, without what is computed from the background at prediction, and with the coefficients of the loop columns."""
+        values = super().training_values(outputs, derived, params)
+        if self._exact_kernels:
+            values = {name: value for name, value in values.items() if not name.startswith(('kernel_constants.', 'P.')) or name.startswith('P.nu_')}
+        if self._expand_kernels:
+            expansion = {name: np.asarray(value) for name, value in outputs[-1].items()}
+            columns = {name.rpartition('.')[0] for name in expansion}
+            values = {name: value for name, value in values.items() if name not in columns} | expansion
+        return values
+
+    def transform(self, values, params):
+        # f0 is replaced by the growth rate at the scale of sigma8 in the velocity terms: the coefficients of the loop columns already are so
+        ratio = values['f0'] / values['f']
+        values = values | {name: values[name] * ratio**power for name, power in self._layout()['growth_powers'].items() if name in values}
+        out = super().transform(values, params)
+        if all(np.all(np.isfinite(value)) for value in out.values()):
+            # the difference is regular where growth stops, not the ratio
+            out.update(dict.fromkeys(['f0_over_f', *self._layout()['f0_entries']], values['f0'] - values['f']))
+        return out
+
+    def inverse_transform(self, values, params, scalars=None):
+        layout = self._layout()
+        background = self._run_background(self.from_training(params)) if self._exact_kernels else None
+        if scalars is None:
+            scalars = self.compute_scalars(params, values, background=background)
+        ratio = 1. + values['f0_over_f'] / scalars['f']
+        values, exact = values | dict.fromkeys(['f0_over_f', *layout['f0_entries']], ratio), {}
+        if self._exact_kernels:
+            from fkptjax.jax_ode import kernel_constants_jax
+
+            cls, cosmo, exchange = FKPTJAXPTSpectrum2Poles, background['cosmo'], self.aux['exchange']
+            coefficients = (cosmo.get_background().exchange if exchange else cosmo.get_background().gravity)(np.expm1(-cls._lna))
+            ide, constants = cls._get_growth_equations(cosmo, self._scalars_anchors['z'], coefficients, exchange=exchange)
+            if ide is None:
+                kernel_constants = kernel_constants_jax(scalars['f'], constants, cls._xnow, -jnp.log1p(self._scalars_anchors['z']))
+                exact = {f'P.{name}': getattr(constants, name) for name in vars(constants)}
+            else:
+                kernel_constants = ide
+            if self._expand_kernels:
+                letters = _get_kernel_letters(kernel_constants, scalars['f'])
+                columns = {}
+                for name in [name for name in values if name.startswith('table_') and name.count('.') == 2]:
+                    column, _, word = name.rpartition('.')
+                    columns[column] = columns.get(column, 0.) + functools.reduce(jnp.multiply, [letters[letter] for letter in word]) * values.pop(name)
+                values.update(columns)
+            if ide is None:
+                *kernel_constants, D = kernel_constants
+                kernel_constants = [*kernel_constants, D / ratio]
+            exact.update({f'kernel_constants.{index}': value for index, value in enumerate(kernel_constants)})
+        values.update({name: values[name] / ratio**power for name, power in layout['growth_powers'].items() if name in values})
+        out = super().inverse_transform(values, params, scalars=scalars)
+        out.update({name: value for name, value in exact.items() if name in self.children_leafnames and name not in out})
+        return out
+
+    def emulator_namespace(self):
+        # the tables are shifted back: the nuisance parameters are those of the calculator
+        return {}
+
+    def training_anchors(self, values, params):
+        """As the base class. If h is a parameter, from the linear spectrum of the bispectrum, without running the cosmology again."""
+        if 'h' not in params:
+            return super().training_anchors(values, params)
+        k, spectrum = (np.asarray(values[name]) for name in ['linear.0', 'linear.1'])
+        x = k * 8. * np.array([[1.], [params['h'] / self._h_fid]])
+        window = 3. * (np.sin(x) - x * np.cos(x)) / x**3
+        variance, variance_mpc = np.trapezoid(k**3 * spectrum * window**2, x=np.log(k), axis=-1)
+        return {'h': params['h'], 'sigma_mpc': values['sigma8'] * np.sqrt(variance_mpc / variance)}
+
     def set_children_leafnames(self):
-        """The scalars, then the two tables, the kernel constants if there are any, then the
-        bispectrum's own `_P` (MGConstants, flattened -- its leaf count varies by model, e.g.
-        HDKI/EFT_DE's eftde_*_grid fields are None -- hence sized dynamically here rather than
-        hardcoded) and `_xstop`. Both ride at degree 0 alongside kernel_constants (see
-        `_layout`): this is what lets `combine_bias_terms_spectrum3_poles`'s `mg_kernel_fn`
-        work on the emulated calculator too."""
+        """The scalars, the two tables, the kernel constants if there are any, the linear spectra of the bispectrum, and what its full kernels
+        are computed from: the constants of the growth equation (those that are set) and the time where the kernels are evaluated."""
         calculator = self.calculator
         self.children_leafnames = (
             list(self._SCALARS)
@@ -7414,7 +7929,8 @@ class FKPTEmulator(FOLPSDEmulator):
             + [f'kernel_constants.{index}'
                for index in range(len(calculator._kernel_constants or ()))]
             + [f'linear.{index}' for index in range(len(calculator._linear))]
-            + [f'P.{index}' for index in range(len(jax.tree_util.tree_leaves(calculator._P)))]
+            + [f'P.{field.name}' for field in ([] if calculator._P is None else dataclasses.fields(calculator._P))
+               if field.name not in ['kind', 'scale_bins', 'eftde_scale_dependent'] and getattr(calculator._P, field.name) is not None]
             + ['xstop'])
 
     def _layout(self):
@@ -7443,8 +7959,16 @@ class FKPTEmulator(FOLPSDEmulator):
         k_rows = dict.fromkeys(table_w, table_w[0])
         k_rows.update(dict.fromkeys(table_now, table_now[0]))
         k_rows.update(dict.fromkeys(linear, linear[0]))
+        if self._expand_kernels:
+            for table in ['table_w', 'table_now']:
+                products = [f'{table}.{index}.{word}' for index, words in _FKPT_KERNEL_PRODUCTS[self.aux['exchange']].items() for word in words]
+                degrees.update(dict.fromkeys(products, 2))
+                k_rows.update(dict.fromkeys(products, f'{table}.0'))
         layout = {name: name for name in self._SCALARS}
         layout.update(degrees=degrees, k=k_rows,
+                      # those of the columns that are relative to the growth rate f0
+                      growth_powers={f'{table}.{index}': power for table in ['table_w', 'table_now'] for index, power in _FKPT_GROWTH_POWERS.items()}
+                      | {'linear.3': 1, 'kernel_constants.3': 0 if self.aux['exchange'] else 1},
                       # the trailing column of each table is f0, degree 0 and rescaled by the
                       # growth ratio instead -- as in the folps recipe
                       f0_entries=(table_w[-1], table_now[-1]))

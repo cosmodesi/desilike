@@ -806,7 +806,7 @@ _MODEL_PARAMS = {
     'n_fR': dict(fixed=True, prior=dict(limits=[0.1, 10.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r'n_{f_R}'),
     'omega_rc': dict(prior=dict(limits=[1e-6, 10.]), ref=dict(limits=[0.01, 0.2]), latex=r'\omega_{r_c}'),
     'beta_1': dict(prior=dict(limits=[0., 3.]), ref=dict(dist='norm', loc=1., scale=0.05), latex=r'\beta_1'),
-    'lambda_1': dict(prior=dict(limits=[0., 1e4]), ref=dict(limits=[10., 100.]), latex=r'\lambda_1'),
+    'lambda_1': dict(prior=dict(limits=[0., 1e4]), ref=dict(limits=[1000., 5000.]), latex=r'\lambda_1'),
     'exp_s': dict(fixed=True, prior=dict(limits=[0., 4.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r's'),
     'mu_kinf_BZmass': dict(prior=dict(limits=[0., 3.]), ref=dict(dist='norm', loc=1., scale=0.05), latex=r'\mu_{k\to\infty}'),
     'lambda_a_BZmass': dict(fixed=True, prior=dict(limits=[-1e4, 1e4]), ref=dict(dist='norm', loc=20., scale=1.), latex=r'\lambda_a'),
@@ -831,6 +831,8 @@ _MODEL_PARAMS = {
     'theta_i': dict(prior=dict(limits=[0.1, 3.1]), ref=dict(dist='norm', loc=2.8, scale=0.05), latex=r'\theta_i'),
     'n_ede': dict(fixed=True, prior=dict(limits=[2., 5.]), ref=dict(dist='norm', loc=3., scale=0.1), latex=r'n_{\mathrm{EDE}}'),
 }
+# Of these, the parameters that set the scale where the strength of gravity changes. Without them, or if they are 0, matter grows at the same rate at all scales well inside the horizon.
+_MODEL_SCALE_PARAMS = ['fR0', 'lambda_1', 'lambda_a_BZmass', 't_k']
 
 
 class CosmoprimoCosmology(PrimordialCosmology):
@@ -1075,7 +1077,7 @@ class CosmoprimoCosmology(PrimordialCosmology):
         # finite-difference derivatives, which is both slower than the emulator it wraps and
         # no longer differentiable through.
         self._is_external = isinstance(self._engine, str) and self._engine not in _JAX_ENGINES and not is_emulator_path
-        self._has_forward_mode = self._engine != 'ebax'  # its solvers only have the reverse mode
+        self._has_forward_mode = self._engine != 'ebax'  # its solvers have first derivatives only: JAX cannot differentiate them twice
         # Build (or resolve) the fiducial once, forcing ``engine`` so that subsequent
         # per-call ``.clone(base='input', ...)`` use the requested engine (not the
         # fiducial's default, e.g. CLASS for the named 'DESI'/'Planck2018' fiducials).
@@ -1113,12 +1115,15 @@ class CosmoprimoCosmology(PrimordialCosmology):
             # Only ever raise ellmax_cl: an explicit (larger) fiducial setting is an accuracy
             # choice that must not be undercut by a smaller likelihood-requested ellmax.
             calc_params['ellmax_cl'] = max(requested_ellmax, self._fiducial['ellmax_cl'])
-        requested_z = max([0.] + [np.max(spec['z']) for spec_key, spec in self._requirements.items() if spec_key[0].startswith('fourier.') and 'z' in spec])
+        requested_z = np.concatenate([[0.]] + [np.ravel(spec['z']) for spec_key, spec in self._requirements.items() if spec_key[0].startswith('fourier.') and 'z' in spec])
         z_pk = np.asarray(self._fiducial['z_pk'])
-        if requested_z > z_pk[-1]:
+        if np.max(requested_z) > z_pk[-1]:
             # The redshifts where the engine tabulates its spectra are only ever extended, as above, by steps of 0.1 in ln(1 + z).
-            size = 2 + int(np.log((1. + requested_z) / (1. + z_pk[-1])) / 0.1)
-            calc_params['z_pk'] = np.append(z_pk, np.geomspace(1. + z_pk[-1], 1. + requested_z * (1. + 1e-12), size)[1:] - 1.)
+            size = 2 + int(np.log((1. + np.max(requested_z)) / (1. + z_pk[-1])) / 0.1)
+            calc_params['z_pk'] = np.append(z_pk, np.geomspace(1. + z_pk[-1], 1. + np.max(requested_z) * (1. + 1e-12), size)[1:] - 1.)
+        if self._engine == 'ebax' and self._fiducial['ebax_model'] == 'binned':
+            # Growth changes too fast between two bins to be interpolated in redshift.
+            calc_params['z_pk'] = np.union1d(calc_params.get('z_pk', z_pk), requested_z)
         if any(spec_key[0] == 'fourier.pk' and spec['static'].get('non_linear', False) for spec_key, spec in self._requirements.items()):
             if self._engine not in _NON_LINEAR_CALC_PARAMS:
                 raise NotImplementedError(f"non-linear 'fourier.pk' (HMCode2020) is served by engines {sorted(_NON_LINEAR_CALC_PARAMS)} "

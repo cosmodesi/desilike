@@ -134,6 +134,28 @@ class Space(BaseSpace):
 DERIVED = 'derived.'
 
 
+def _vmap_nodes(function):
+    """*function* of the parameters of a training node, also taking those of a batch of nodes: arrays, see ``batch_size`` in ``train``."""
+    def run(params):
+        import jax
+
+        return (jax.vmap(function) if any(np.ndim(value) for value in params.values()) else function)(params)
+
+    return run
+
+
+def _map_nodes(function, outputs, derived, params):
+    """The values ``function(outputs, derived, params)`` of a training node, or, stacked along a first axis, those of the nodes of a batch."""
+    size = max((np.size(value) for value in params.values() if np.ndim(value)), default=None)
+    if size is None:
+        return function(outputs, derived, params)
+    import jax
+
+    batch = jax.device_get((outputs, derived, params))
+    nodes = [function(*jax.tree_util.tree_map(lambda value, index=index: value[index], batch)) for index in range(size)]
+    return {name: np.stack([values[name] for values in nodes]) for name in nodes[0]}
+
+
 class CalculatorEmulator(_Emulator):
     """Emulate a desilike calculator's pytree state, and get a calculator back.
 
@@ -287,6 +309,11 @@ class CalculatorEmulator(_Emulator):
             values = {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in values.items()}
         return values
 
+    @property
+    def center(self):
+        """The parameters of the calculator at the center of the space, which is in the variables of its transforms."""
+        return dict(self.space.inverse(self.space.center))
+
     def compute(self, params):
         # The graph itself rejects a name the calculator does not expose (a typo would otherwise
         # train a perfectly good emulator of the wrong function).
@@ -304,9 +331,9 @@ class CalculatorEmulator(_Emulator):
         if self._graph_jitted is None:
             import jax
 
-            self._graph_jitted = jax.jit(lambda param_values: self.graph(param_values, return_derived=True))
+            self._graph_jitted = jax.jit(_vmap_nodes(lambda param_values: self.graph(param_values, return_derived=True)))
         children, derived = self._graph_jitted(params)
-        return self.training_values(children, derived, params)
+        return _map_nodes(self.training_values, children, derived, params)
 
     @classmethod
     def _joint_target(cls, emulators):
@@ -322,13 +349,11 @@ class CalculatorEmulator(_Emulator):
         # the graph's own inputs only: a parameter an emulator consumes in `training_values` and its graph never sees (the RSD
         # table's f) is left out, as that emulator's `compute` leaves it out of its own graph
         graph_names = set(graph.params.names())
+        run = _vmap_nodes(lambda params: graph(params, return_derived=True))
         if cls._jit_training_graph:
             import jax
 
-            run = jax.jit(lambda params: graph(params, return_derived=True))
-        else:
-            def run(params):
-                return graph(params, return_derived=True)
+            run = jax.jit(run)
 
         def target(params):
             # the calculator's parameters, from the node's training ones: one set for all, which the emulators must agree on
@@ -339,7 +364,7 @@ class CalculatorEmulator(_Emulator):
                                      f'{user_params[0]}, #{index} to {other}')
             outputs, derived = run({name: value for name, value in user_params[0].items() if name in graph_names})
             return {f'{index}:{name}': value for index, (emulator, emulator_outputs) in enumerate(zip(emulators, outputs))
-                    for name, value in emulator.training_values(emulator_outputs, derived, user_params[0]).items()}
+                    for name, value in _map_nodes(emulator.training_values, emulator_outputs, derived, user_params[0]).items()}
 
         return target
 
@@ -718,7 +743,7 @@ class CalculatorEmulator(_Emulator):
         # carries the configuration and one prediction at the deployment point carries the rest --
         # the same two ingredients `__call__` uses, so the object starts out exactly as a called
         # one looks.
-        centre = dict(self.space.center)
+        centre = self.center
         predicted = self.predict(**centre)
         leaves = [predicted[name] for name in self.children_leafnames]
         children = jax.tree_util.tree_unflatten(self.children_treedef, leaves)
@@ -728,14 +753,15 @@ class CalculatorEmulator(_Emulator):
         # Bind the deployed calculator to the emulator's own parameter objects.
         # `tree_unflatten` above restores whatever the aux carried, which can include same-named
         # Parameter objects alongside the ones this emulator holds.  `_trace_graph` would then
-        # unify the duplicates first-seen-wins.
+        # unify the duplicates first-seen-wins. The constraints of the dependencies are kept: an emulator read from a file
+        # holds those of its training graph as plain Variables, which are not enforced.
         by_name = {variable.name: variable for variable in self.graph_params}
-        replace(deployed, lambda other: isinstance(other, Variable) and by_name.get(other.name, other) is not other, lambda other: by_name[other.name], _through_variables=True, _reason=None)
+        replace(deployed, lambda other: isinstance(other, Variable) and not isinstance(other, Constraint) and by_name.get(other.name, other) is not other, lambda other: by_name[other.name], _through_variables=True, _reason=None)
         if center is not None and center is not False:
             # On the deployed object, not on the emulator's own nodes: `build` resolves a
             # parameter from the calculator it evaluates, so moving anything else is a no-op that
             # looks like it worked.
-            values = self.space.center if center is True else dict(center)
+            values = centre if center is True else dict(center)
             params = get_params(deployed)
             for name, value in values.items():
                 if name in params:

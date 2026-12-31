@@ -268,7 +268,7 @@ def test_differentiate_without_forward_mode():
     """The parameters feeding a calculator without forward-mode derivatives (_has_forward_mode=False) are differentiated by finite differences."""
 
     def forward(tangent):
-        if np.any(tangent):  # as ebax, whose solvers only have the reverse mode
+        if np.any(tangent):  # as a solver with the reverse mode only
             raise NotImplementedError('no forward mode')
         return np.zeros_like(tangent)
 

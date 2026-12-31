@@ -224,7 +224,8 @@ def test_every_routing_predicts(label):
         make = {'3poles': FOLPSPTSpectrum3Poles, 'fkpt': FKPTJAXPTSpectrum2Poles}[label]
         pt = make(template=template())
     emulator = Emulator(pt, Space(bounds=LIMITS))
-    assert ('w0_fld' in emulator.frozen) == (label != 'fkpt-exchange')
+    # with an exchange of energy, dark energy also changes the density of cold dark matter at early times, unless the exchange is a parameter of the grid
+    assert set(emulator.frozen) & set(LIMITS) == ({'logA'} if label == 'fkpt-exchange' else {'logA', 'w0_fld', 'wa_fld'})
     assert type(emulator) is not CalculatorEmulator, 'the pt should declare its own routing'
     emulator.train(budget=0)
 
@@ -234,11 +235,13 @@ def test_every_routing_predicts(label):
     for name, value in predicted.items():
         assert np.all(np.isfinite(np.asarray(value))), name
 
-    # the substituted scalars must be the provider's, exactly: they are computed, not fitted
-    scalars = emulator.compute_scalars(point)
-    for name in ('qpar', 'qper', 'sigma8', 'fsigma8'):
-        assert np.allclose(np.asarray(predicted[name]),
-                           np.asarray(scalars[name]), rtol=1e-12), name
+    # the substituted scalars must be the provider's, exactly: they are computed, not fitted, but for the theories of ebax, whose
+    # scalars are on the grid of the tables
+    if label != 'fkpt-exchange':
+        scalars = emulator.compute_scalars(point)
+        for name in ('qpar', 'qper', 'sigma8', 'fsigma8'):
+            assert np.allclose(np.asarray(predicted[name]),
+                               np.asarray(scalars[name]), rtol=1e-12), name
 
     # ... and it deploys
     from desilike.base import build
@@ -248,6 +251,115 @@ def test_every_routing_predicts(label):
     names = [param.name for param in graph.params if not param.derived]
     graph({name: value for name, value in point.items() if name in names})
     assert np.all(np.isfinite(np.asarray(fast.sigma8)))
+
+
+def test_theory_of_gravity(tmp_path):
+    """Distances, growth and growth rate are those of the background of ebax, so that the strength of gravity is not a parameter of the grid, and the domain of
+    the theory is checked at run time."""
+    pytest.importorskip('fkptjax')
+    pytest.importorskip('ebax')
+    from desilike.base import build, get_params
+    from desilike.parameter import Parameter
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, FKPTJAXPTSpectrum2Poles
+
+    params = CosmoprimoCosmology.propose_params(engine='ebax', model='mu_sigma')
+    for name in ['w0_fld', 'wa_fld', 'mu0']:
+        params[name].update(fixed=False)
+    derived_names = ['sigma8_m', 'Omega_m', 'rs_drag']
+    for name in derived_names:
+        params.set(Parameter(name, value=0., derived=True))
+    pt = FKPTJAXPTSpectrum2Poles(template=DirectSpectrum2Template(z=Z, cosmo=CosmoprimoCosmology(engine='ebax', model='mu_sigma', params=params)))
+    emulator = Emulator(pt, Space(bounds={'w0_fld': (-1.2, -0.8), 'wa_fld': (-0.6, 0.6), 'mu0': (-0.5, 0.9), 'logA': (2.5, 3.5)}))
+    # mu0, w0 and wa are routed, but for the density of dark energy at recombination, which changes the shape of the spectra if w0 + wa is close to 0
+    assert emulator.params == ['dark_energy_early']
+    emulator.train(budget=2)
+    emulator = emulator.read(emulator.write(str(tmp_path / 'pt.h5')))
+    center = {name: float(value) for name, value in emulator.from_training(emulator.training.inverse(emulator.training.center)).items()}
+
+    exact, emulated = build(pt), build(emulator.to_calculator(calculator=pt))
+    [domain] = [name for name in get_params(emulated, filter='constraint').names() if name.endswith('.domain')]
+    for point, tolerance in [(center | {'logA': 3.2}, 1e-4), (center | {'w0_fld': -1.05, 'wa_fld': 0.}, 1e-3), (center | {'w0_fld': -0.85, 'wa_fld': 0., 'mu0': 0.8}, 1e-3),
+                             (center | {'w0_fld': -0.8, 'wa_fld': 0.4}, 1e-3), (center | {'w0_fld': -1.9, 'wa_fld': -2., 'mu0': -2.3}, 2e-3)]:
+        (_, exact_derived), (_, derived) = [graph(point, return_derived=True) for graph in [exact, emulated]]
+        for name in derived_names:
+            assert np.allclose(derived[name], exact_derived[name], rtol=tolerance), name
+        predicted, state = emulated.root, exact.root
+        for name in ['qpar', 'qper', 'f', 'sigma8', 'fsigma8']:
+            assert np.allclose(getattr(predicted, name), getattr(state, name), rtol=tolerance), name
+        # the loop columns, relative to the linear spectrum, with the same reference for velocities: the constants of the kernels are exact
+        k, linear = np.asarray(state._table_w[0]), np.asarray(state._table_w[1])
+        for index in range(3, 26):
+            power = emulator._layout()['growth_powers'].get(f'table_w.{index}', 0)
+            difference = np.abs(np.asarray(predicted._table_w[index]) * predicted.f0**power - np.asarray(state._table_w[index]) * state.f0**power) / linear
+            assert np.max(difference[(k > 0.02) & (k < 0.3)]) < 5. * tolerance
+    # mu exceeds 2 Sigma: the perturbations have no solution
+    assert emulated(center | {'mu0': 1.15}, return_derived=True)[1][domain] > 0.
+    assert emulated(center, return_derived=True)[1][domain] == 0.
+    # deployed on the cosmology of the pipeline, whose constraint is kept
+    assert 'ebax_domain' in get_params(emulator.to_calculator(calculator=pt, cosmology='pipeline'), filter='constraint').names()
+
+
+def test_growth_that_depends_on_scale():
+    """Dark energy then changes the shape of the spectra: w0 and w0 + wa are expanded."""
+    pytest.importorskip('fkptjax')
+    pytest.importorskip('ebax')
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, FKPTJAXPTSpectrum2Poles
+
+    params = CosmoprimoCosmology.propose_params(engine='ebax', model='hu_sawicki')
+    for name in ['w0_fld', 'wa_fld']:
+        params[name].update(fixed=False)
+    pt = FKPTJAXPTSpectrum2Poles(template=DirectSpectrum2Template(z=Z, cosmo=CosmoprimoCosmology(engine='ebax', model='hu_sawicki', params=params)))
+    emulator = Emulator(pt, Space(bounds={'w0_fld': (-1.2, -0.8), 'wa_fld': (-0.6, 0.6), 'fR0': (1e-7, 1e-4), 'logA': (2.5, 3.5)}, transforms={'fR0': 'log'}))
+    assert emulator.params == ['w0_fld', 'fR0', 'w0pwa'] and 'logA' in emulator.frozen
+    training = emulator.to_training({'w0_fld': -0.9, 'wa_fld': 0.2, 'fR0': 1e-5})
+    assert np.allclose(emulator.from_training({name: training[name] for name in emulator.params})['wa_fld'], 0.2)
+
+
+def test_exchange_with_dark_energy():
+    """The tables are expanded in the density of cold dark matter at early times, which the energy given by dark energy does not change."""
+    pytest.importorskip('fkptjax')
+    pytest.importorskip('ebax')
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, FKPTJAXPTSpectrum2Poles
+
+    params = CosmoprimoCosmology.propose_params(engine='ebax', model='interacting')
+    for name in ['w0_fld', 'wa_fld']:
+        params[name].update(fixed=False)
+    pt = FKPTJAXPTSpectrum2Poles(template=DirectSpectrum2Template(z=Z, cosmo=CosmoprimoCosmology(engine='ebax', model='interacting', params=params)), kernel_mode='exchange')
+    emulator = Emulator(pt, Space(bounds={'h': (0.6, 0.8), 'omega_cdm': (0.1, 0.14), 'dark_exchange': (-0.3, 0.2), 'w0_fld': (-2., 0.), 'wa_fld': (-2., 2.)}))
+    assert emulator.params == ['h', 'dark_exchange', 'omega_cdm_early', 'dark_energy_early']
+    assert np.allclose(emulator.training.limits['omega_cdm_early'], (0.1, 0.14), rtol=1e-3)
+    point = {'h': 0.7, 'omega_cdm': 0.12, 'dark_exchange': 0.1, 'w0_fld': -1., 'wa_fld': 0.8}
+    training = emulator.to_training(point)
+    assert training['omega_cdm_early'] < 0.115
+    recovered = emulator.from_training({name: training[name] for name in emulator.params} | {'w0_fld': -1.})
+    assert np.allclose(recovered['omega_cdm'], 0.12, rtol=1e-8) and np.allclose(recovered['wa_fld'], 0.8, rtol=1e-8)
+    assert np.allclose(emulator.to_training(point | {'dark_exchange': 0.})['omega_cdm_early'], 0.12, rtol=1e-8)
+
+
+def test_exchange_with_thawing_dark_energy():
+    """Dark energy that thaws never matters at recombination: w0 is off the grid, and nothing replaces it."""
+    pytest.importorskip('fkptjax')
+    pytest.importorskip('ebax')
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, FKPTJAXPTSpectrum2Poles
+
+    params = CosmoprimoCosmology.propose_params(engine='ebax', model='interacting_thawing')
+    params['w0_fld'].update(fixed=False)
+    pt = FKPTJAXPTSpectrum2Poles(template=DirectSpectrum2Template(z=Z, cosmo=CosmoprimoCosmology(engine='ebax', model='interacting_thawing', params=params)), kernel_mode='exchange')
+    emulator = Emulator(pt, Space(bounds={'omega_cdm': (0.11, 0.13), 'dark_exchange': (-0.1, 0.1), 'w0_fld': (-1.5, -0.5)}))
+    assert emulator.params == ['dark_exchange', 'omega_cdm_early']
+    emulator.train(budget=2)
+    exact, emulated = build(pt), build(emulator.to_calculator(calculator=pt))
+    for point in [{'omega_cdm': 0.12, 'dark_exchange': 0., 'w0_fld': -1.}, {'omega_cdm': 0.123, 'dark_exchange': 0.05, 'w0_fld': -0.6}, {'omega_cdm': 0.117, 'dark_exchange': -0.08, 'w0_fld': -1.4}]:
+        exact(point), emulated(point)
+        state, predicted = exact.root, emulated.root
+        assert np.allclose([predicted.sigma8, predicted.f], [state.sigma8, state.f], rtol=1e-3)
+        linear = np.asarray(state._table_w[1])
+        for index in range(1, 26):
+            assert np.max(np.abs(np.asarray(predicted._table_w[index]) - np.asarray(state._table_w[index])) / (1. if index == 2 else linear)) < 5e-3, index
 
 
 def test_the_scalar_provider_is_emulated_automatically(tmp_path):

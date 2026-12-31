@@ -579,3 +579,28 @@ def test_a_bare_deploy_carries_the_trained_grid_not_the_default():
     build(deployed)(b1=2.)
     assert np.allclose(deployed.k, k_trained) and tuple(deployed.ells) == (0, 2)
     assert np.shape(deployed.poles) == (2, k_trained.size)
+
+
+def test_training_nodes_in_batches():
+    """`batch_size` evaluates the training nodes together, for one emulator (derived parameters included) or several trained jointly."""
+    point = {'h': 0.72, 'amplitude': 1.3}
+    with_derived = [Emulator(WithDerived(h=Variable('h', value=0.7), amplitude=Variable('amplitude', value=1.)), box()) for _ in range(2)]
+    joint = [Emulator(toy(), box()) for _ in range(2)]
+    reference = with_derived[0].train(budget=2).predict(**point)
+    with_derived[1].train(budget=2, batch_size=4)
+    type(joint[0]).train(joint, budget=2, batch_size=4)
+    for emulator in [with_derived[1], *joint]:
+        for name, value in emulator.predict(**point).items():
+            assert np.allclose(value, reference[name], rtol=1e-12), name
+    assert set(with_derived[1].predict(**point)) == set(reference)
+
+
+def test_deployed_at_the_centre_of_a_transformed_axis():
+    """The centre of a box with a logarithmic axis is given to the calculator in its own parameter."""
+    from desilike.base import get_params
+
+    emulator = Emulator(toy(), Space(bounds={'h': (0.6, 0.8), 'amplitude': (0.01, 1.)}, transforms={'amplitude': 'log'})).train(budget=2)
+    exact = emulator.compute({'h': 0.7, 'amplitude': 0.1})['0']
+    deployed = emulator.to_calculator()
+    assert np.allclose([get_params(deployed)[name].value for name in ['h', 'amplitude']], [0.7, 0.1])
+    assert np.allclose(deployed.pk, exact)

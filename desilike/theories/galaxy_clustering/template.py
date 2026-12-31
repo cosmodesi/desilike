@@ -811,12 +811,16 @@ class DirectSpectrum2Template(Spectrum2Template):
 
     def get_scaling_params(self):
         """The cosmological parameters, not template parameters: this template has none of its
-        own, and reads the cosmology node's instead."""
-        from ..primordial_cosmology import find_conflicts
+        own, and reads the cosmology node's instead. With a theory of gravity or of the dark sector (``model`` of :class:`CosmoprimoCosmology`),
+        growth may depend on scale, so that dark energy changes the shape of the power spectra: only the amplitude is declared."""
+        from ..primordial_cosmology import _MODEL_PARAMS, find_conflicts
 
+        names = self._cosmo_scaling_params
+        if any(name in _MODEL_PARAMS for name in self.cosmo.params.names()):
+            names = [name for name in names if name not in ['w0_fld', 'wa_fld']]
         # by QUANTITY: a pipeline sampling `A_s` routes the same amplitude that `logA` does,
         # and matching names would leave it on the grid for nothing
-        return tuple(conflict for name in self._cosmo_scaling_params
+        return tuple(conflict for name in names
                      for conflict in find_conflicts(name, self.cosmo.params.names()))
 
     def __init__(self, k=None, z=1., fiducial='DESI', engine='class', with_now=False, only_now=False, cosmo=None):

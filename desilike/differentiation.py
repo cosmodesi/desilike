@@ -288,7 +288,7 @@ def differentiate(graph, order, params=None, fd=None, fd_acc=None, fd_eps=None, 
       with *order*.
 
     The parameters that feed only JAX calculators are differentiated automatically (forward mode), and those that feed a calculator evaluated
-    outside JAX (``_is_external=True``) by finite differences.
+    outside JAX (``_is_external=True``), or without forward-mode derivatives (``_has_forward_mode=False``), by finite differences.
 
     Parameters
     ----------
@@ -437,9 +437,10 @@ def differentiate(graph, order, params=None, fd=None, fd_acc=None, fd_eps=None, 
 
     # The graph classifies a parameter as FD only when it reaches a non-traceable node. A caller may still need FD for a traceable one, as a
     # jax-traceable graph can be undifferentiable in *forward* mode: a custom_vjp (e.g. the ACE cosmology network) defines a reverse rule
-    # only, and jacfwd through it raises. An explicit fd_acc / fd_eps for such a parameter moves it to the FD set. FD is always valid for a
-    # traceable parameter, only slower, so this can never make a correct call wrong.
-    forced_fd = set()
+    # only, and jacfwd through it raises. The parameters feeding a calculator that says so (`_has_forward_mode = False`, e.g. a cosmology of
+    # engine 'ebax') are in the FD set, and an explicit fd_acc / fd_eps moves another one there. FD is always valid for a traceable
+    # parameter, only slower, so this can never make a correct call wrong.
+    forced_fd = set(graph._reverse_names)
     for override in (fd_acc, fd_eps):
         if isinstance(override, dict):
             forced_fd |= {name if isinstance(name, str) else getattr(name, 'name', None) for name in override}

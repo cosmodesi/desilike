@@ -283,6 +283,130 @@ class TestCosmoprimoCosmology:
         np.testing.assert_allclose(ratio, expected, rtol=1e-12)
         assert not np.allclose(ratio, 1.)
 
+    def test_gravity(self):
+        """'background.gravity' has four coefficients at each redshift; those of general relativity unless the cosmology has another theory, and an
+        error for the engines and parameters of other theories, which do not give it."""
+        from desilike.base import build
+        from desilike.parameter import Parameter
+        from desilike.theories import CosmoprimoCosmology
+        z = np.linspace(0., 2., 5)
+        cosmo = CosmoprimoCosmology(engine='eisenstein_hu')
+        several, single = build(cosmo, output=lambda: (cosmo.get_background().gravity(z=z), cosmo.get_background().gravity(z=0.5)))()
+        assert np.array_equal(several, np.tile([1., 1., 0., 0.], (5, 1))) and np.array_equal(single, [1., 1., 0., 0.])
+
+        with pytest.raises(ValueError, match='ebax'):
+            CosmoprimoCosmology(engine='class', model='hu_sawicki')
+        params = CosmoprimoCosmology.propose_params()
+        params.set(Parameter('mu1', value=1.))
+        from desilike.theories.primordial_cosmology import _get_gravity_in_general_relativity
+        for engine, names in [('isitgr', ['h']), ('ace', [param.name for param in params])]:
+            with pytest.raises(NotImplementedError, match='strength of gravity'):
+                _get_gravity_in_general_relativity(engine, names, z)
+        with pytest.raises(NotImplementedError, match='interacting'):
+            build(cosmo, output=lambda: cosmo.get_background().exchange(z=z))()
+
+    def test_exchange(self):
+        """The cosmology declares the parameters of the dark sector, and 'background.exchange' has the friction, attraction and dilution of the growth."""
+        pytest.importorskip('ebax')
+        from cosmoprimo.ebax import MODELS
+        from desilike.base import build
+        from desilike.theories import CosmoprimoCosmology
+        for model, values in MODELS.items():
+            names = CosmoprimoCosmology(engine='ebax', model=model).params.names()
+            assert set(values) < set(names) and 'Omega_k' not in names and ('wa_fld' in names) != ('wp' in values)
+        assert 'Omega_k' in CosmoprimoCosmology(engine='eisenstein_hu').params and 'Omega_k' not in CosmoprimoCosmology(engine='ebax').params
+
+        cosmo, z = CosmoprimoCosmology(engine='ebax', model='interacting'), np.linspace(0., 3., 4)
+        cosmo.add_requirements({f'background.{name}': [{'z': z}] for name in ['exchange', 'Omega_cdm', 'Omega_b', 'Omega_ncdm_tot']})
+
+        def output():
+            background = cosmo.get_background()
+            matter = background.Omega_cdm(z=z) + background.Omega_b(z=z)
+            return background.exchange(z=z), matter, 1. - matter - background.Omega_ncdm_tot(z=z)
+
+        exchange, matter, dark_energy = jax.jit(build(cosmo, output=output))({'dark_exchange': -0.3})
+        assert exchange.shape == (4, 3)
+        assert np.allclose(exchange[:, 1], 1.5 * matter, rtol=1e-4) and np.allclose(exchange[:, 2], -0.3 * dark_energy / matter, rtol=0., atol=1e-3)  # up to radiation
+
+    def test_several_redshifts_and_wavenumbers(self):
+        """A spectrum read at several redshifts and wavenumbers has one axis for each, and redshifts may be larger than those that engines tabulate by default."""
+        from desilike.base import build
+        from desilike.theories import CosmoprimoCosmology
+        cosmo, z, k = CosmoprimoCosmology(engine='class'), np.array([20., 0., 0.5]), np.geomspace(1e-3, 1., 5)
+
+        def output():
+            fourier = cosmo.get_fourier()
+            return fourier.pk(of='delta_cb', z=z, k=k), [fourier.pk(of='delta_cb', z=redshift, k=k) for redshift in z], fourier.pk(of='delta_cb', z=z, k=k[2])
+
+        several, separate, single = build(cosmo, output=output)()
+        assert several.shape == (3, 5) and np.array_equal(several, separate) and np.array_equal(single, several[:, 2]) and np.all(several > 0.)
+
+    def test_gravity_models(self):
+        """The cosmology declares the parameters of the theory of gravity, and gives its strength, also in compiled functions."""
+        pytest.importorskip('ebax')
+        from desilike.base import build
+        from desilike.theories import CosmoprimoCosmology
+        z, k2 = np.linspace(0., 2., 5), 0.1**2
+
+        def get_strength(model, **values):
+            cosmo = CosmoprimoCosmology(engine='ebax', model=model)
+            assert set(values) < set(cosmo.params.names()) and 'Omega_k' not in cosmo.params
+            cosmo.add_requirements({'background.gravity': [{'z': z}], 'background.efunc': [{'z': z}]})
+
+            def output():
+                h1, d0, n3, n5 = cosmo.get_background().gravity(z=z).T
+                return h1 * (d0 + n5 * k2) / (d0 + n3 * k2), cosmo.get_background().efunc(z=z)
+
+            return jax.jit(build(cosmo, output=output))(values)
+
+        strength, efunc = get_strength('mu_sigma', mu0=0.3)
+        assert np.allclose(strength[0], 1.3) and np.allclose(strength[1:], 1. + 0.3 / efunc[1:]**2, rtol=1e-3)
+        strength, efunc = get_strength('hu_sawicki', fR0=1e-5)
+        # square of the comoving Compton wavelength, with (c / H_0)^2 in (Mpc / h)^2 and n_fR = 1
+        Omega_m, Omega_de = 0.3151, 0.6849
+        wavelength2 = 2. * 1e-5 * 2997.92458**2 * (1. + z)**2 * (Omega_m + 4. * Omega_de)**2 / (Omega_m * (1. + z)**3 + 4. * Omega_de)**3
+        assert np.allclose(strength, 1. + k2 * wavelength2 / (1. + k2 * wavelength2) / 3., rtol=1e-3)
+        # beta = 1 + 2 r_c H (1 + H' / (3 H^2)), with r_c = c / H_0 and Omega_m(z) = (1 + z)^3 Omega_m / E^2
+        strength, efunc = get_strength('ndgp', omega_rc=0.6736**2 / 4.)
+        assert np.allclose(strength, 1. + 1. / (3. * (1. + 2. * efunc * (1. - 0.5 * 0.3151 * (1. + z)**3 / efunc**2))), rtol=1e-3)
+
+    def test_theories_without_solution(self):
+        """Where the perturbations have no solution, spectra are finite and the cosmology's constraint is positive: a hard wall in the posterior by default, or a finite penalty."""
+        pytest.importorskip('ebax')
+        from desilike.base import GaussianLikelihood, Posterior, Prior, build, get_params
+        from desilike.context import override
+        from desilike.theories import CosmoprimoCosmology
+        assert not get_params(CosmoprimoCosmology(engine='ebax'), filter='constraint')
+        z, k = 0.5, np.linspace(0.01, 0.1, 10)
+        for model, name, inside, outside in [('mu_sigma', 'mu0', 0.9, 1.5), ('growth_index', 'gamma_0', 0.5, 0.1), ('propto_omega', 'c_B', 0.5, -1.), ('interacting', 'dark_exchange', 0.5, 0.95)]:
+            cosmo = CosmoprimoCosmology(engine='ebax', model=model)
+            assert get_params(cosmo, filter='constraint').names() == ['ebax_domain']
+            for param in cosmo.params: param.update(fixed=param.name != name)
+            graph = build(cosmo, output=lambda cosmo=cosmo: cosmo.get_fourier().pk(of='delta_cb', z=z, k=k))
+            for run in [graph, jax.jit(graph)]:
+                assert all(np.all(np.isfinite(run({name: value}))) and np.all(run({name: value}) > 0.) for value in [inside, outside]), model
+            violations = [float(graph({name: value}, return_derived=True)[1]['ebax_domain']) for value in [inside, outside]]
+            assert violations[0] == 0. and violations[1] > 0., (model, violations)
+
+        class Likelihood(GaussianLikelihood):
+
+            def __init__(self, cosmo):
+                self.cosmo = cosmo
+                self.flatdata, self.precision = np.full(10, 1e4), np.eye(10) * 1e-8
+
+            def __call__(self):
+                self.flattheory = self.cosmo.get_fourier().pk(of='delta_cb', z=z, k=k)
+                return super().__call__()
+
+        cosmo = CosmoprimoCosmology(engine='ebax', model='mu_sigma')
+        for param in cosmo.params: param.update(fixed=param.name != 'mu0')
+        posterior = build(Posterior(Likelihood(cosmo), Prior(cosmo.params['mu0'])))
+        assert np.isfinite(posterior({'mu0': 0.9})) and posterior({'mu0': 1.05}) == -np.inf
+        with override(posterior, constraints=None): reference = posterior({'mu0': 1.05})
+        with override(posterior, constraints='soft'):
+            assert np.isclose(posterior({'mu0': 1.05}), reference - 0.5 * (0.06 / 0.01)**2)  # the limit is 0.99
+            assert jax.grad(lambda mu0: posterior({'mu0': mu0}))(1.05) < -500.
+
     def test_a_eq(self):
         """'background.a_eq' on a JAX-native engine: the closed form omega_r / (omega_b + omega_cdm), its derivative, and the root of
         rho_b + rho_cdm = rho_r where cold dark matter does not scale as a^-3."""
@@ -1319,9 +1443,9 @@ class TestEmulatedEngine:
         cosmo = self._cosmology(emulator_path)
         assert get_params(cosmo, filter='constraint').names() == ['cosmoprimo_emulator.box']   # a bounds-only space
         self._run(cosmo, h=0.673, omega_cdm=0.1201)
-        assert all(float(np.asarray(node.value)) == 0. for node in cosmo.emulator_constraints.values())
+        assert all(float(np.asarray(node.value)) == 0. for node in cosmo.engine_constraints.values())
         self._run(cosmo, h=0.76, omega_cdm=0.1201)                          # h above (0.64, 0.72)
-        assert float(np.asarray(cosmo.emulator_constraints['box'].value)) > 0.
+        assert float(np.asarray(cosmo.engine_constraints['box'].value)) > 0.
         assert all(np.all(np.isfinite(np.asarray(leaf))) for result in cosmo._results.values()
                    for leaf in jax.tree_util.tree_leaves(result))
         graph = build(self._cosmology(emulator_path))

@@ -199,9 +199,6 @@ def test_every_folps_pt_declares_a_routing():
     assert FOLPSPTSpectrum2Poles().get_emulator_cls() is FOLPSDEmulator
     assert FOLPSPTSpectrum3Poles().get_emulator_cls() is FOLPSD3PolesEmulator
     assert FKPTJAXPTSpectrum2Poles.get_emulator_cls() is FKPTEmulator
-    # fkpt routes the amplitude only: its growth comes from an internal ODE in (z, Omega_m),
-    # which is blind to w0/wa, so rescaling it would be wrong (measured: dchi2 ~ 14 worse)
-    assert 'growth' not in FKPTEmulator.transform.__doc__ if FKPTEmulator.transform.__doc__ else True
 
 
 # ── every routing must actually run ───────────────────────────────────────────
@@ -210,18 +207,24 @@ def test_every_folps_pt_declares_a_routing():
 # only one subclass had. Both are NameError/AttributeError on the first prediction, and both
 # were invisible because nothing executed those classes. One prediction each closes that.
 
-@pytest.mark.parametrize('label', ['3poles', 'fkpt'])
+@pytest.mark.parametrize('label', ['3poles', 'fkpt', 'fkpt-exchange'])
 def test_every_routing_predicts(label):
-    from desilike.theories.galaxy_clustering import (FOLPSPTSpectrum3Poles,
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import (DirectSpectrum2Template, FOLPSPTSpectrum3Poles,
                                                      FKPTJAXPTSpectrum2Poles)
 
-    if label == 'fkpt':
+    if 'fkpt' in label:
         # fkptjax is an optional backend: without it there is nothing to exercise, and a failure
         # here would say "the routing is broken" when the truth is "the package is not installed".
         pytest.importorskip('fkptjax')
-    make = {'3poles': FOLPSPTSpectrum3Poles, 'fkpt': FKPTJAXPTSpectrum2Poles}[label]
-    pt = make(template=template())
+    if label == 'fkpt-exchange':
+        pytest.importorskip('ebax')
+        pt = FKPTJAXPTSpectrum2Poles(template=DirectSpectrum2Template(z=Z, cosmo=CosmoprimoCosmology(engine='ebax', model='interacting')), kernel_mode='exchange')
+    else:
+        make = {'3poles': FOLPSPTSpectrum3Poles, 'fkpt': FKPTJAXPTSpectrum2Poles}[label]
+        pt = make(template=template())
     emulator = Emulator(pt, Space(bounds=LIMITS))
+    assert ('w0_fld' in emulator.frozen) == (label != 'fkpt-exchange')
     assert type(emulator) is not CalculatorEmulator, 'the pt should declare its own routing'
     emulator.train(budget=0)
 

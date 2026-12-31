@@ -264,6 +264,70 @@ def test_jacfwd_grad_external():
         assert abs(float(hess_jax[p.name][p.name]) - float(hess_jacfwd[p.name][p.name])) < 1e-10
 
 
+def test_differentiate_without_forward_mode():
+    """The parameters feeding a calculator without forward-mode derivatives (_has_forward_mode=False) are differentiated by finite differences."""
+
+    def forward(tangent):
+        if np.any(tangent):  # as ebax, whose solvers only have the reverse mode
+            raise NotImplementedError('no forward mode')
+        return np.zeros_like(tangent)
+
+    @jax.custom_jvp
+    def solver(omega_m):
+        return omega_m**2
+
+    @solver.defjvp
+    def solver_jvp(primals, tangents):
+        return solver(*primals), jax.pure_callback(forward, tangents[0], tangents[0], vmap_method='sequential')
+
+    class Solver(Calculator):
+        _has_forward_mode = False
+
+        def __init__(self, omega_m):
+            self.omega_m = omega_m
+
+        def __call__(self):
+            self.growth = solver(self.omega_m.value)
+            return self.growth
+
+        def tree_flatten(self):
+            return [self.growth], None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            obj = object.__new__(cls)
+            obj.growth, = children
+            return obj
+
+    class Power(Calculator):
+
+        def __init__(self, solver, amplitude):
+            self.solver, self.amplitude = solver, amplitude
+
+        def __call__(self):
+            self.power = self.amplitude.value**3 * self.solver.growth * jnp.ones(2)
+            return self.power
+
+        def tree_flatten(self):
+            return [self.power], None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            obj = object.__new__(cls)
+            obj.power, = children
+            return obj
+
+    graph = build(Power(Solver(Parameter('omega_m', value=0.3, fd=dict(eps=1e-3))), Parameter('amplitude', value=2.)))
+    assert graph._fd_names == [] and graph._reverse_names == {'omega_m'}
+    names = ['omega_m', 'amplitude']
+    derivatives = jacfwd(graph, params=names)()
+    assert np.allclose(derivatives['omega_m'], 8. * 0.6, rtol=1e-9)
+    assert np.allclose(derivatives['amplitude'], 12. * 0.09, rtol=1e-12)
+    second = hessian(graph, params=names)()
+    assert np.allclose(second['omega_m']['omega_m'], 16., rtol=1e-6)
+    assert np.allclose(second['omega_m']['amplitude'], 12. * 0.6, rtol=1e-9)
+
+
 # ── caching ───────────────────────────────────────────────────────────────────
 
 def test_external_cache():

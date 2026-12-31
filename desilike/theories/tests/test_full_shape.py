@@ -331,6 +331,64 @@ def test_fkptjax_tables_built_in_jax_match_the_eager_builder():
     assert np.all(np.abs(values[None] - values[False]) < 5e-4 * scale)  # 6e-5 measured
 
 
+def test_fkptjax_without_modified_gravity():
+    """With EdS kernels in general relativity, the multipoles of fkptjax are those of folps. The kernels depend on dark energy through the cosmology.
+    The calculator has no option about gravity."""
+    pytest.importorskip('folps')
+    pytest.importorskip('fkptjax')
+    from desilike.base import build
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, full_shape
+    template = DirectSpectrum2Template(cosmo=CosmoprimoCosmology(engine='eisenstein_hu'), z=0.5)
+    pts = [full_shape.FKPTJAXPTSpectrum2Poles(template=template, kernel_mode='eds_fk'), full_shape.FOLPSPTSpectrum2Poles(template=template)]
+    poles = [jax.jit(build(full_shape.FOLPSTracerSpectrum2Poles(k=_SNAP_K, pt=pt, damping_method='loop+ctr', use_GTNS=True)))() for pt in pts]
+    assert np.all(np.abs(poles[0] - poles[1]) < 3e-3 * np.max(np.abs(poles[1]), axis=-1, keepdims=True))  # 2e-4, 8e-4 and 1.4e-3 measured with the spectra of ebax
+    # the stochastic terms and the errors on redshifts have the same effect
+    options = dict(damping_method='loop+ctr', use_GTNS=True, redshift_smearing=lambda kmu: jax.numpy.exp(-(3. * kmu)**2))
+    others = [jax.jit(build(full_shape.FOLPSTracerSpectrum2Poles(k=_SNAP_K, pt=pt, **options)))({'sn1': 3., 'sn4': 5.}) for pt in pts]
+    changes = [np.asarray(others[index] - poles[index]) for index in range(2)]
+    assert np.all(np.abs(changes[0] - changes[1]) < 1e-2 * np.max(np.abs(changes[1]), axis=-1, keepdims=True))
+
+    pt = full_shape.FKPTJAXPTSpectrum2Poles(template=template)
+    get_kernel_constants = jax.jit(build(pt, output=lambda: pt._kernel_constants))
+    constants = [np.array(get_kernel_constants(values)) for values in [{}, {'w0_fld': -0.7, 'wa_fld': -1.}]]
+    assert np.max(np.abs(constants[1] / constants[0] - 1.)) > 1e-4
+    for cls in [full_shape.FKPTJAXPTSpectrum2Poles, full_shape.FKPTJAXTracerSpectrum2Poles, full_shape.FKPTJAXTracerSpectrum3Poles]:
+        with pytest.raises(TypeError):
+            cls(template=template, mg_variant='BZ')
+    # options go to the calculator that declares them
+    with pytest.raises(ValueError):
+        full_shape.FKPTJAXTracerSpectrum3Poles(template=template, model='HS')
+    for cls in [full_shape.FKPTJAXTracerSpectrum2Poles, full_shape.FKPTJAXTracerSpectrum3Poles]:
+        tracer = cls(template=template, tracers='QSO1', redshift_smearing=lambda kmu: jax.numpy.exp(-kmu**2), kernel_mode='eds', nbar=2e-5)
+        assert tracer.redshift_smearing is not None and tracer.pt._init[1]['kernel_mode'] == 'eds'
+
+
+@pytest.mark.parametrize('cls_name', ['FKPTJAXTracerSpectrum2Poles', 'FKPTJAXTracerSpectrum3Poles'])
+def test_fkptjax_with_exchange(cls_name):
+    """Without exchange of energy, and with light neutrinos, the kernels for interacting dark energy are the usual ones. An exchange changes the multipoles."""
+    pytest.importorskip('folps')
+    pytest.importorskip('fkptjax')
+    pytest.importorskip('ebax')
+    from desilike.base import build
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, full_shape
+    k = {'FKPTJAXTracerSpectrum2Poles': _SNAP_K, 'FKPTJAXTracerSpectrum3Poles': np.column_stack([[0.02, 0.06, 0.1]] * 2)}[cls_name]
+    graphs = []
+    for model, kernel_mode in [('interacting', 'exchange'), (None, 'fkpt')]:
+        template = DirectSpectrum2Template(cosmo=CosmoprimoCosmology(engine='ebax', model=model), z=0.5)
+        graphs.append(jax.jit(build(getattr(full_shape, cls_name)(k=k, template=template, kernel_mode=kernel_mode))))
+    usual = graphs[1]({'m_ncdm': 1e-3})
+    scale = np.max(np.abs(usual), axis=-1, keepdims=True)
+    assert np.all(np.abs(graphs[0]({'m_ncdm': 1e-3, 'dark_exchange': 0.}) - usual) < 3e-4 * scale)  # 7e-5 measured
+    assert np.all(np.max(np.abs(graphs[0]({'m_ncdm': 1e-3, 'dark_exchange': -0.3}) - usual), axis=-1) > 0.02 * scale[..., 0])
+    # the kernels of a theory of gravity cannot be used by mistake, nor those for an exchange with a theory of gravity
+    for model, kernel_mode in [('interacting', 'fkpt'), ('ndgp', 'exchange')]:
+        template = DirectSpectrum2Template(cosmo=CosmoprimoCosmology(engine='ebax', model=model), z=0.5)
+        with pytest.raises(NotImplementedError):
+            build(getattr(full_shape, cls_name)(k=k, template=template, kernel_mode=kernel_mode))
+
+
 # ── Kaiser ────────────────────────────────────────────────────────────────────
 
 class TestKaiserPoles:

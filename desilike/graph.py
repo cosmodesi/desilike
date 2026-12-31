@@ -740,11 +740,16 @@ class CompiledGraph:
         for node in self.nodes:
             for dep in self._node_calc_deps[id(node)]:
                 downstream_of[id(dep)].append(node)
-        ext_reach = set()
-        for node in reversed(self.nodes):
-            if node._is_external or any(id(downstream) in ext_reach for downstream in downstream_of[id(node)]):
-                ext_reach.add(id(node))
-        fd_param_names = {param.name for node in self.nodes if id(node) in ext_reach for param in self._node_var_deps[id(node)]}
+
+        def names_feeding(selected):
+            """Return the names of the parameters feeding, directly or through other calculators, a node for which *selected* is true."""
+            reach = set()
+            for node in reversed(self.nodes):
+                if selected(node) or any(id(downstream) in reach for downstream in downstream_of[id(node)]):
+                    reach.add(id(node))
+            return {param.name for node in self.nodes if id(node) in reach for param in self._node_var_deps[id(node)]}
+
+        fd_param_names = names_feeding(lambda node: node._is_external)
         # A calculator running graphs of its own (a Posterior, over its likelihood) may run their nodes outside the custom JVP of those
         # graphs (the stage-i pre-pass of a solve): the parameters they differentiate by finite differences are this graph's too.
         fd_param_names |= {name for graph in self._inner_graphs for name in graph._fd_names}
@@ -752,6 +757,8 @@ class CompiledGraph:
         self._jax_params = [param for param in self.params if param.name not in fd_param_names]
         self._fd_names = [param.name for param in self._fd_params]
         self._jax_names = [param.name for param in self._jax_params]
+        # The parameters feeding a calculator without forward-mode derivatives, for `differentiate`.
+        self._reverse_names = names_feeding(lambda node: not node._has_forward_mode) | {name for graph in self._inner_graphs for name in graph._reverse_names}
 
         # The graph's function of the parameters, ``(fd_params_tuple, jax_params_tuple) -> (return_val, derived_dict, ext_outputs_flat)``,
         # with a custom JVP. The parameters feeding an external node (``_fd_params``) are differentiated by finite differences over the

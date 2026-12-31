@@ -21,6 +21,8 @@ import os
 import warnings
 
 import functools
+import inspect
+from types import SimpleNamespace
 
 import numpy as np
 from scipy import constants
@@ -3491,7 +3493,7 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
                               interpolation_method='linear',
                               bias_scheme='folps', model='FOLPSD',
                               renormalized=True, use_fk=False, redshift_smearing=None,
-                              basis='sugiyama', mg_kernel_fn=None, geometric_k=False):
+                              basis='sugiyama', mg_kernel_fn=None, geometric_k=False, calculator_cls=None):
     folpsv2 = _import_folps()
     if geometric_k and interpolation_method == 'linear':
         # k_pkl_pklnw_fk[0] is geometric (folps' get_linear k): folps then reads the interpolation bracket off log k instead of a binary
@@ -3504,12 +3506,9 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
     # only what is not folps' default, which older versions of folps do not take
     sugiyama_options = {} if quadrature == 'legendre' else {'quadrature': quadrature}
 
-    BispectrumClass = (
-        folpsv2.BispectrumCalculator_fk
-        if use_fk else
-        folpsv2.BispectrumCalculator
-    )
-    bispectrum = BispectrumClass(model=model)
+    if calculator_cls is None:
+        calculator_cls = folpsv2.BispectrumCalculator_fk if use_fk else folpsv2.BispectrumCalculator
+    bispectrum = calculator_cls(model=model)
     if redshift_smearing is not None:
         # Set on the instance, which is built fresh here on every call, so two tracers or
         # redshift bins in the same pipeline each get their own kernel. Read back by the
@@ -3584,7 +3583,7 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
             toret.append(tmp)
         else:
             toret.append(jnp.zeros(len(k1k2)))
-    BispectrumClass._tables_cache = {}  # to avoid leak
+    type(bispectrum)._tables_cache = {}  # to avoid leak
     return jnp.array(toret)
 
 
@@ -3924,18 +3923,14 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
     template : DirectSpectrum2Template, default=None
     ells : tuple of int, default=(0, 2, 4)
     mu : int, default=6
-    model : str, default='HDKI'
-        One of 'LCDM'/'GR', 'HS', 'NDGP', 'HDKI', 'PHENOM'.
-    mg_variant : str, default='mu_OmDE'
-        For model='HDKI': 'mu_OmDE', 'BZ', or 'BZ_Mass'. For model='PHENOM': 'binning' (the
-        only supported variant; binned mu/Sigma parameterization).
     beyond_eds : bool, default=True
         If False, use EdS growth coefficients while retaining f(k) (sMGPT's EdSfk).
     kernel_mode : str, default=None
-        Explicit selection: 'full', 'fkpt', 'eds', or 'eds_fk'. Overrides beyond_eds
+        Explicit selection: 'full', 'fkpt', 'eds', 'eds_fk' or 'exchange'. Overrides beyond_eds
         and fkpt_approximation when supplied. 'eds' also replaces f(k) by f0 in both
         spectra; 'eds_fk' retains the scale-dependent linear velocity. Full kernels
         currently omit nonlinear screening sources, as in sMGPT's NoScreen branch.
+        'exchange' is for cosmologies where dark energy interacts with cold dark matter, see Notes.
     fkpt_approximation : bool, default=True
         ``True`` (default, unchanged historical behaviour): beyond-EdS kernels use the fkPT
         large-scale-limit approximation -- a single scalar ``A``/``ApOverf0``/``CFD3``/``CFD3p``
@@ -3944,64 +3939,38 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         (``fkptjax.MG_kernels``), by either table builder (see Notes). Only matters when ``beyond_eds=True``; more expensive
         than the default. See ``Kfuncs_to_tables``'s own docstring for the full description
         and validation status of this path.
-    use_numba : bool, default=False
-        Opt-in numba fast path for the PHENOM/binning MG ODE right-hand side, in the eager table builder only.
+    include_neutrino_corrections : bool, default=False
+        Whether the source of the kernels includes the ratio of the matter to the cdm + baryon perturbations, from their power spectra in the
+        cosmology. It matters for ``kernel_mode='full'``: the other kernels are those of large scales, where this ratio is 1.
     use_jax_tables : bool, default=None
         Build the loop tables in JAX (``fkptjax.kfuncs_to_tables.Kfuncs_to_tables_jax``, fixed-step RK4 ODEs), so that this calculator
-        is traced, differentiated and vmapped as the others. ``None`` does so unless ``include_neutrino_corrections=True`` or
-        ``model='HDKI', mg_variant='EFT_DE'`` is asked, which that builder lacks. Those, and ``False``, use the eager
-        ``Kfuncs_to_tables`` (adaptive ODE solves on concrete values), evaluated outside JAX with finite-difference derivatives.
-    z_div, z_TGR, z_tw, scale_bins, k_TGR, k_c, k_S, k_tw :
-        Binning constants for model='PHENOM', mg_variant='binning'. Fixed configuration
-        (not sampled); defaults match the original fkptjax_muMG desilike wrapper.
-    mg_params_override : dict, default=None
-        Explicit MG parameter overrides, applied on top of the resolved per-model parameters.
-    growth_source : str, default='ode'
-        Where the linear-growth rate f(k) comes from, for any model/mg_variant.
-
-        - 'ode': fkptjax integrates its own growth ODE (previous behaviour).
-        - 'template': take f(k) and f0 from ``template.fk`` / ``template.f0``.
-
-        Use 'template' when the template is served by an emulator, or more generally to make
-        the loop kernels and the linear spectrum consistent by construction: the ODE and
-        ``template.fk``/``f0`` (``sqrt(P_theta_cb/P_delta_cb)``) are otherwise two independent
-        statements about the same cosmology's growth, with nothing forcing them to agree.
-        Note this replaces the LINEAR growth only -- with ``beyond_eds=True`` the beyond-EdS
-        kernel constants still come from their own third-order ODE in the MG parameters
-        (``kernel_constants``), and ``include_neutrino_corrections=True``'s correction to the
-        ODE has no effect once ``fk`` is supplied externally (the two are redundant, not
-        additive, if combined -- see ``Kfuncs_to_tables``'s docstring). Requires an fkptjax
-        whose ``Kfuncs_to_tables`` accepts ``fk``/``f0``.
+        is traced, differentiated and vmapped as the others, which is the default. ``False`` uses the eager ``Kfuncs_to_tables`` (adaptive ODE
+        solves on concrete values), evaluated outside JAX with finite-difference derivatives.
+    ingredients_provider : fkptjax.ab_ingredients.IngredientsProvider, default=None
+        Trained approximation of the full kernels, a function of parameters of the cosmology.
 
     Notes
     -----
-    The loop tables are built by ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables_jax`` by default: its growth and kernel-constant ODEs
-    are fixed-step RK4 in ``jax.lax.scan``, with the cosmology and the MG parameters traced, so this calculator is jitted,
-    differentiated (forward and reverse) and vmapped as the others. The cosmology-independent pieces of its loop (the kernel grid,
-    the BAO grid) are built once, at setup. It supports every model of :mod:`fkptjax.mg_jax`, ``beyond_eds`` either way, the full
-    kernels (``fkpt_approximation=False``, the same ``fkptjax.MG_kernels`` call as the eager builder), the template's growth and
-    ``ingredients_provider``. Its growth agrees with the eager builder's to the latter's adaptive-step truncation (about 1e-3 on the
-    multipoles, per fkptjax).
+    This calculator has no parameter and no option about gravity: these are those of the cosmology of the template, e.g.
+    ``CosmoprimoCosmology(engine='ebax', model='hu_sawicki')``. The growth rate f(k) is that of the template, ``sqrt(P_theta_cb / P_delta_cb)``,
+    and the beyond-EdS kernels are integrated by fkptjax for the strength of gravity of the cosmology (``background.gravity``) and
+    its expansion history (Omega_m, w0 and wa), so that linear spectra, growth and kernels are those of one theory.
 
-    The eager ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables`` concretizes the MG/cosmology parameters to drive adaptive ODE solves
-    (the original fkptjax_muMG branch's "Wall 2"): with it this calculator is evaluated outside JAX (``pure_callback``, derivatives by
-    finite differences). It builds what the JAX builder lacks (``include_neutrino_corrections=True``, whose transfer table is read
-    from the cosmology's engine, and the EFTCAMB interpolators of HDKI/EFT_DE), and anything with ``use_jax_tables=False``. HS
-    screening is implemented by neither builder (``screening``, ``omegaBD`` are not read).
+    The kernels do not include the screening of f(R) and nDGP gravity.
+
+    With an exchange of energy or momentum between dark energy and cold dark matter, e.g. ``CosmoprimoCosmology(engine='ebax', model='interacting')``,
+    growth does not reduce to a strength of gravity, and ``kernel_mode='exchange'`` is required: the kernels (:mod:`fkptjax.ide`, Kamble & Ishak in
+    prep.) then come from the friction, attraction and dilution of the cosmology (``background.exchange``). They only depend on time: the growth
+    rate is that of cold dark matter and baryons on scales where neutrinos do not cluster.
+
+    The cosmology-independent pieces of the loop (the kernel grid, the BAO grid) are built once, at setup. The multipoles of the two table
+    builders agree to the adaptive-step truncation of the eager one (about 1e-3, per fkptjax).
     """
+    _xnow = -3.912023  #: ln(a) at which the integration of the kernels starts, deep in matter domination
 
-    def __init__(self, k=None, template=None, ells=(0, 2, 4), mu=6,
-                 model='HDKI', mg_variant='mu_OmDE', beyond_eds=True,
-                 fkpt_approximation=True, kernel_mode=None,
-                 use_numba=False, include_neutrino_corrections=False,
-                 n_HS=1., beta2=1. / 6., screening=1, omegaBD=0.,
-                 gamma_0=0.545454, gamma_a=0., t_k=100., d_s=0.0001,
-                 eftcamb_h1_interp=None, eftcamb_h3_interp=None, eftcamb_h5_interp=None,
-                 z_div=1., z_TGR=2., z_tw=0.05, scale_bins=True,
-                 k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
-                 mg_params_override=None, growth_source='ode', ingredients_provider=None,
-                 fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
-                 use_jax_tables=None, **kwargs):
+    def __init__(self, k=None, template=None, ells=(0, 2, 4), mu=6, beyond_eds=True, fkpt_approximation=True, kernel_mode=None,
+                 include_neutrino_corrections=False, ingredients_provider=None, fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
+                 use_jax_tables=None):
         # Nodes (Calculator deps, Parameters) and their update() live in __init__.
         if k is None:
             k = np.linspace(0.01, 0.2, 101)
@@ -4012,125 +3981,39 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         self.template = template
         self.template.update(with_now='peakaverage')
 
-        # Fixed at the GR limit (0.) by default, like the other MG parameters below;
-        # fixed=False sampling is opt-in (only for model='HDKI', mg_variant='mu_OmDE').
-        self.mu0 = Parameter('mu0', value=0., fixed=True,
-                              prior=dict(dist='uniform', limits=[-3., 1.]),
-                              ref=dict(dist='norm', loc=0., scale=0.05), latex=r'\mu_0')
-        self.beta_1 = Parameter('beta_1', value=1., fixed=True, latex=r'\beta_1')
-        self.lambda_1 = Parameter('lambda_1', value=0., fixed=True, latex=r'\lambda_1')
-        self.exp_s = Parameter('exp_s', value=0., fixed=True, latex='s')
-        # BZ_Mass modified-gravity parameters (model='HDKI', mg_variant='BZ_Mass').
-        # Fixed at the GR limit by default; fixed=False sampling is opt-in.
-        self.mu_kinf_BZmass = Parameter('mu_kinf_BZmass', value=1., fixed=True,
-                                         prior=dict(dist='uniform', limits=[0., 3.]),
-                                         ref=dict(dist='norm', loc=1., scale=0.05), latex=r'\mu_{k\to\infty}')
-        self.lambda_a_BZmass = Parameter('lambda_a_BZmass', value=0., fixed=True, latex=r'\lambda_a')
-        self.lambda_dS_BZmass = Parameter('lambda_dS_BZmass', value=0., fixed=True, latex=r'\lambda_{dS}')
-        self.fR0_HS = Parameter('fR0_HS', value=1e-15, fixed=True, latex=r'f_{R_0}')
-        self.r_c = Parameter('r_c', value=1.e30, fixed=True, latex='r_c')
-        # Binned mu/Sigma modified-gravity parameters (model='PHENOM', mg_variant='binning').
-        # Fixed at the GR limit (1.) by default; fixed=False sampling is opt-in.
-        self.mu1 = Parameter('mu1', value=1., fixed=True, latex=r'\mu_1')
-        self.mu2 = Parameter('mu2', value=1., fixed=True, latex=r'\mu_2')
-        self.mu3 = Parameter('mu3', value=1., fixed=True, latex=r'\mu_3')
-        self.mu4 = Parameter('mu4', value=1., fixed=True, latex=r'\mu_4')
-        self.gamma_0 = Parameter('gamma_0', value=float(gamma_0), fixed=True, latex=r'\gamma_0')
-        self.gamma_a = Parameter('gamma_a', value=float(gamma_a), fixed=True, latex=r'\gamma_a')
-        self.t_k = Parameter('t_k', value=float(t_k), fixed=True, latex=r't_k')
-        self.d_s = Parameter('d_s', value=float(d_s), fixed=True, latex=r'd_s')
-
-    def __post_init__(self, k=None, template=None, ells=(0, 2, 4), mu=6,
-                      model='HDKI', mg_variant='mu_OmDE', beyond_eds=True,
-                      fkpt_approximation=True, kernel_mode=None,
-                      use_numba=False, include_neutrino_corrections=False,
-                      n_HS=1., beta2=1. / 6., screening=1, omegaBD=0.,
-                      gamma_0=0.545454, gamma_a=0., t_k=100., d_s=0.0001,
-                      eftcamb_h1_interp=None, eftcamb_h3_interp=None, eftcamb_h5_interp=None,
-                      z_div=1., z_TGR=2., z_tw=0.05, scale_bins=True,
-                      k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
-                      mg_params_override=None, growth_source='ode',
-                      ingredients_provider=None,
-                      fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
-                      use_jax_tables=None, **kwargs):
+    def __post_init__(self, k=None, template=None, ells=(0, 2, 4), mu=6, beyond_eds=True, fkpt_approximation=True, kernel_mode=None,
+                      include_neutrino_corrections=False, ingredients_provider=None, fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
+                      use_jax_tables=None):
         # Non-node setup only.  fkptjax imports folps internally: assert the JAX backend now.
         _import_folps()
-        self._model = str(model)
-        self._mg_variant = str(mg_variant) if mg_variant is not None else None
         self._beyond_eds = bool(beyond_eds)
         self._fkpt_approximation = bool(fkpt_approximation)
         modes = {'full': (True, False), 'fkpt': (True, True),
-                 'eds': (False, True), 'eds_fk': (False, True)}
+                 'eds': (False, True), 'eds_fk': (False, True), 'exchange': (True, True)}
         if kernel_mode is not None:
             if kernel_mode not in modes:
                 raise ValueError(f'Unknown kernel_mode={kernel_mode!r}; choose from {tuple(modes)}')
             self._beyond_eds, self._fkpt_approximation = modes[kernel_mode]
         self._eds_constant_growth = kernel_mode == 'eds'
-        if self._beyond_eds and not self._fkpt_approximation:
-            if self._model.upper() == 'HDKI' and (self._mg_variant or '').upper() in ('EFT_DE', 'EFTDE'):
-                raise NotImplementedError('Full EFT_DE kernels require translation of the EFTCAMB interpolators')
-            if self._model.upper() == 'HS' and screening:
-                raise NotImplementedError('Full HS kernels currently require screening=0 (NoScreen)')
-        self._use_numba = bool(use_numba)
+        self._exchange = kernel_mode == 'exchange'
         self._include_neutrino_corrections = bool(include_neutrino_corrections)
-        self._hs_kwargs = dict(
-            n_HS=float(n_HS),
-            beta2=float(beta2),
-            screening=int(screening),
-            omegaBD=float(omegaBD),
-        )
-        self._eft_kwargs = dict(
-            eftcamb_h1_interp=eftcamb_h1_interp,
-            eftcamb_h3_interp=eftcamb_h3_interp,
-            eftcamb_h5_interp=eftcamb_h5_interp,
-        )
-        self._binning_kwargs = dict(z_div=float(z_div), z_TGR=float(z_TGR), z_tw=float(z_tw),
-                                     scale_bins=bool(scale_bins), k_TGR=float(k_TGR), k_c=float(k_c),
-                                     k_S=float(k_S), k_tw=float(k_tw))
-        self._mg_params_override = dict(mg_params_override or {})
-        # Bind an optional pre-trained ingredient provider to the live MG parameters
-        # on every call. Its accuracy is separate from the live-kernel validation.
+        # The ratio of the perturbations of matter to those of cdm and baryons is constant beyond these wavenumbers.
+        self._neutrino_k, self._neutrino_eta = np.geomspace(1e-4, 5., 60), np.linspace(self._xnow, -np.log1p(float(self.template.z)), 24)
         self._ingredients_provider = ingredients_provider
+        # ln(a) at which the strength of gravity or the exchange with dark energy is tabulated, for cubic interpolation.
+        self._lna = np.linspace(self._xnow, 0., 256)
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
         self._fkpt_kmin = min(1e-3, float(np.min(self.k)))
         self._fkpt_kmax = max(1.0, float(np.max(self.k)))
-        self._fkpt_Nk_kernel = int(min(len(self.k), 120))
+        self._fkpt_Nk_kernel = 120  # wavenumbers of the loop tables, whatever those of the multipoles: converged to 1e-3
         # Expose the loop quadrature for reproducible convergence checks.
         self._fkpt_nquad_steps = int(fkpt_nquad_steps)
         self._fkpt_NQ = int(fkpt_nq)
         self._fkpt_NR = int(fkpt_nr)
 
-        model_u = self._model.strip().upper()
-        variant_u = (self._mg_variant or '').strip().upper()
-        self._is_binning = (model_u == 'PHENOM' and variant_u == 'BINNING')
-
-        # growth_source: where f(k) for the linear-growth sector comes from.
-        #   'ode'      -- fkptjax integrates the binned mu growth ODE itself (default,
-        #                 previous behaviour).
-        #   'template' -- take f(k) and f0 from the template, which already derives them
-        #                 as sqrt(P_theta/P_delta) and sqrt(P_theta/P_delta)|_{k->0}.
-        # The second route matters when the template is served by an emulator: the ODE
-        # and the emulated P_theta are then two independent statements about the same
-        # cosmology's growth, and nothing forces them to agree. Taking f(k) from the
-        # template makes the loop kernels and the linear spectrum consistent by
-        # construction, and skips the diffrax solve over the full extrapolated k grid.
-        #
-        # Scope: this replaces the LINEAR growth only. With beyond_eds=True the
-        # beyond-EdS kernel constants still come from their own third-order ODE, which
-        # needs the MG parameters directly (fkptjax.jax_ode.kernel_constants_jax), so
-        # mu1..mu4 remain live either way.
-        self._growth_source = str(growth_source).strip().lower()
-        if self._growth_source not in ('ode', 'template'):
-            raise ValueError(f"growth_source must be 'ode' or 'template', got {growth_source!r}")
-
-        # The tables are built in JAX (see Notes), but for what that builder lacks, which the eager one builds outside JAX.
-        unsupported = [option for option, asked in [('include_neutrino_corrections=True', self._include_neutrino_corrections),
-                                                    ("model='HDKI', mg_variant='EFT_DE'", model_u == 'HDKI' and variant_u in ('EFT_DE', 'EFTDE'))] if asked]
-        if use_jax_tables is None:
-            use_jax_tables = not unsupported
-        elif use_jax_tables and unsupported:
-            raise NotImplementedError(f'use_jax_tables=True does not support {" and ".join(unsupported)}: leave use_jax_tables=None, or set it to False')
-        self._use_jax_tables = bool(use_jax_tables)
+        self._use_jax_tables = use_jax_tables is None or bool(use_jax_tables)
+        # Wavenumbers of the linear spectrum of the tree-level bispectrum, that folps interpolates linearly: converged to 2e-5.
+        self._linear_k = np.geomspace(self.template.k[0], self.template.k[-1], 1600)
         self._is_external = not self._use_jax_tables
         if self._use_jax_tables:
             # The kernel and BAO grids depend on k and the loop settings only; built on concrete values, they keep the builder traceable.
@@ -4138,168 +4021,53 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             self._static_ctx = build_jax_static_ctx(self.template.k, kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
                                                     nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR)
 
-    def _mg_kwargs(self):
-        """FKPT MG keyword arguments relevant to the chosen model/variant.
-
-        Reads MG parameter values from ``self.<name>.value`` (set by the pipeline before
-        ``__call__``), resolves which ones the chosen model/variant actually consumes, and
-        applies ``mg_params_override`` on top.
-        """
-        model_u = self._model.strip().upper()
-        variant_u = (self._mg_variant or '').strip().upper()
-        if model_u == 'HS':
-            out = dict(fR0_HS=self.fR0_HS.value, **self._hs_kwargs)
-        elif model_u == 'NDGP':
-            out = dict(r_c=self.r_c.value)
-        elif model_u in ('LCDM', 'GR'):
-            out = {}
-        elif model_u == 'HDKI':
-            if variant_u in ('MU_OMDE', 'MUOMDE'):
-                out = dict(mu0=self.mu0.value)
-            elif variant_u == 'BZ':
-                out = dict(beta_1=self.beta_1.value, lambda_1=self.lambda_1.value, exp_s=self.exp_s.value)
-            elif variant_u in ('BZ_MASS', 'BZMASS'):
-                out = dict(mu_kinf_BZmass=self.mu_kinf_BZmass.value,
-                           lambda_a_BZmass=self.lambda_a_BZmass.value,
-                           lambda_dS_BZmass=self.lambda_dS_BZmass.value)
-            elif variant_u in ('EFT_DE', 'EFTDE'):
-                out = dict(self._eft_kwargs)
-            else:
-                raise ValueError(
-                    f"Unknown mg_variant={self._mg_variant!r} for model='HDKI'. "
-                    "Expected 'mu_OmDE', 'BZ', 'BZ_Mass', or 'EFT_DE'."
-                )
-        elif model_u == 'PHENOM':
-            if variant_u == 'BINNING':
-                out = dict(mu1=self.mu1.value, mu2=self.mu2.value,
-                           mu3=self.mu3.value, mu4=self.mu4.value)
-            elif variant_u in ('GROWTH_INDEX', 'GROWTH_INDEX_YUKAWA'):
-                out = dict(
-                    gamma_0=self.gamma_0.value,
-                    gamma_a=self.gamma_a.value,
-                    t_k=self.t_k.value,
-                    d_s=self.d_s.value,
-                )
-            else:
-                raise ValueError(
-                    f"Unknown mg_variant={self._mg_variant!r} for model='PHENOM'. "
-                    "Expected 'binning', 'growth_index', or 'growth_index_yukawa'."
-                )
-        else:
-            raise ValueError(
-                f"Unknown or unsupported model={self._model!r}. "
-                "Expected 'LCDM'/'GR', 'HS', 'NDGP', 'HDKI', or 'PHENOM'."
-            )
-        out.update(self._mg_params_override)
-        if model_u == 'HDKI' and variant_u in ('EFT_DE', 'EFTDE'):
-            required = (
-                'eftcamb_h1_interp',
-                'eftcamb_h3_interp',
-                'eftcamb_h5_interp',
-            )
-            missing = [name for name in required if out.get(name) is None]
-            if missing:
-                raise ValueError(f"HDKI/EFT_DE requires the EFTCAMB interpolators: {', '.join(missing)}")
-        return out
-
     def __call__(self):
+        from fkptjax.kfuncs_to_tables import Kfuncs_to_tables, Kfuncs_to_tables_jax
+        from fkptjax.mg_jax import pack_constants_jnp
         from fkptjax.pipelines import make_table_state
 
         qpar = self.template.qpar
         qper = self.template.qper
         jac, kap, muap = self.template.ap_k_mu(self.k[:, None], self._to_poles.mu)
 
-        Om = self.template.cosmo['Omega_m']
-        xnow = -3.912023
-        mg_kwargs = self._mg_kwargs()
-        if self._is_binning:
-            mg_kwargs.update(self._binning_kwargs)
-
-        neutrino_correction = self._get_neutrino_correction(
-            self.template.cosmo,
-            xnow=xnow,
-        )
-        if self._growth_source == 'template':
-            # self.template.fk / .f0 are set by the template's own __call__ as
-            # sqrt(P_theta/P_delta) on self.template.k and at k0 = 1e-3 respectively.
-            # Passing f0 explicitly matters: fkptjax would otherwise re-estimate it by
-            # averaging f(k) below f0_kmax, a different definition that would drift
-            # from the template's value.
-            for _attr in ('fk', 'f0'):
-                if getattr(self.template, _attr, None) is None:
-                    raise ValueError(
-                        f"growth_source='template' needs template.{_attr}, which "
-                        f"{type(self.template).__name__} did not set")
-            mg_kwargs['fk'] = self.template.fk
-            mg_kwargs['f0'] = self.template.f0
-
-        if self._eds_constant_growth:
-            # Pure EdS velocity kernels require a constant linear growth rate too.
-            # Keep the chosen model's linear density spectrum and its large-scale f0.
-            mg_kwargs['f0'] = self.template.f0
-            mg_kwargs['fk'] = jnp.full_like(self.template.k, self.template.f0)
-
-        from fkptjax.kfuncs_to_tables import Kfuncs_to_tables, Kfuncs_to_tables_jax
+        cosmo = self.template.cosmo
+        self._ide, self._P, self._xstop = None, None, -jnp.log1p(self.template.z)
+        # The wavenumbers and redshifts of the tables, the linear spectra, and the quadrature.
+        inputs = dict(k=self.template.k, pk=self.template.pk_dd, pk_now=self.template.pknow_dd, z=float(self.template.z), Om=cosmo['Omega_m'],
+                      kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel, nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR,
+                      return_kernel_constants=True, **({'static_ctx': self._static_ctx} if self._use_jax_tables else {}))
         table_builder = Kfuncs_to_tables_jax if self._use_jax_tables else Kfuncs_to_tables
-        if self._growth_source == 'template':
-            # Fail loudly on an fkptjax that predates the external-f(k) feature:
-            # **mg_kwargs would otherwise raise a bare TypeError, or worse, a
-            # permissive **kwargs signature would swallow fk and silently keep
-            # solving the ODE -- exactly the inconsistency this option removes.
-            import inspect
-            signature_params = inspect.signature(table_builder).parameters
-            missing = [name for name in ('fk', 'f0') if name not in signature_params]
-            if missing:
-                raise NotImplementedError(
-                    f"growth_source='template' needs an fkptjax whose "
-                    f"{table_builder.__name__} accepts {missing}; the installed one "
-                    f"does not. Update fkptjax or use growth_source='ode'.")
-        ingredients_fn = None
-        if self._beyond_eds and not self._fkpt_approximation and self._ingredients_provider is not None:
-            # Bind fresh to the CURRENT live parameter values every call -- mirrors how
-            # `combine_bias_terms_spectrum3_poles` rebuilds `mg_kernel_fn` fresh rather
-            # than caching it. Filtered to the provider's own trained names, since
-            # `mg_kwargs` carries whatever this model/variant needs (e.g. `mu0` for
-            # HDKI/mu_OmDE, `mu1..mu4` for PHENOM/binning) and the provider only knows
-            # the subset it was actually trained over.
-            provider = self._ingredients_provider
-            bind_kwargs = {name: mg_kwargs[name] for name in provider.param_names if name in mg_kwargs}
-            ingredients_fn = provider.bind(**bind_kwargs)
-
-        if self._use_jax_tables:
-            # HS screening is read by neither builder; the JAX one takes no such argument.
-            jax_mg_kwargs = {name: value for name, value in mg_kwargs.items() if name not in ('screening', 'omegaBD')}
-            table_w, table_now, kernel_constants = table_builder(
-                k=self.template.k, pk=self.template.pk_dd, pk_now=self.template.pknow_dd,
-                z=float(self.template.z), Om=Om,
-                kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
-                nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR,
-                xnow=xnow, f0_kmax=1e-3,
-                beyond_eds=self._beyond_eds, fkpt_approximation=self._fkpt_approximation,
-                model=self._model, mg_variant=self._mg_variant,
-                return_kernel_constants=True, static_ctx=self._static_ctx,
-                ingredients_fn=ingredients_fn,
-                **jax_mg_kwargs,
-            )
+        if self._exchange:
+            from fkptjax.ide import TabulatedBackground, ide_kernel_coeffs
+            exchange = TabulatedBackground(jnp.asarray(self._lna), *cosmo.get_background().exchange(z=np.expm1(-self._lna)).T)
+            self._ide = ide_kernel_coeffs(self.template.z, exchange, z_ini=np.expm1(-self._xnow), ic='growing')
+            table_w, table_now, kernel_constants = table_builder(ide=self._ide, **inputs)
         else:
+            dark_energy = {'w0': cosmo['w0_fld'], 'wa': cosmo['wa_fld']}
+            gravity = dict(zip(['h1', 'd0', 'n3', 'n5'], cosmo.get_background().gravity(z=np.expm1(-self._lna)).T))
+            gravity_tables = {'eftde_eta_grid': self._lna} | {f'eftde_{name}_grid': values for name, values in gravity.items()}
+            neutrino_correction = self._get_neutrino_correction(cosmo)
+            # In EdS, the growth rate is constant: that of the large scales.
+            fk = jnp.full_like(self.template.k, self.template.f0) if self._eds_constant_growth else self.template.fk
+            ingredients_fn = None
+            if self._beyond_eds and not self._fkpt_approximation and self._ingredients_provider is not None:
+                ingredients_fn = self._ingredients_provider.bind(**{name: cosmo[name] for name in self._ingredients_provider.param_names})
+            options = gravity_tables
+            if not self._use_jax_tables:
+                from scipy.interpolate import CubicSpline
+                options = {'ode_method': 'RKQS', 'eftde_scale_dependent': True, **{f'eftde_{name}_interp': CubicSpline(self._lna, values) for name, values in gravity.items()}}
             table_w, table_now, kernel_constants = table_builder(
-                k=self.template.k, pk=self.template.pk_dd, pk_now=self.template.pknow_dd,
-                z=float(self.template.z), Om=Om,
-                kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
-                nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR,
-                xnow=xnow, ode_method='RKQS', f0_kmax=1e-3,
-                beyond_eds=self._beyond_eds, fkpt_approximation=self._fkpt_approximation,
-                model=self._model, mg_variant=self._mg_variant,
-                use_numba=self._use_numba,
-                neutrino_correction=neutrino_correction,
-                return_kernel_constants=True,
-                ingredients_fn=ingredients_fn,
-                **mg_kwargs,
-            )
+                fk=fk, f0=self.template.f0, xnow=self._xnow, beyond_eds=self._beyond_eds, fkpt_approximation=self._fkpt_approximation, model='HDKI', mg_variant='EFT_DE',
+                ingredients_fn=ingredients_fn, neutrino_correction=neutrino_correction, **inputs, **dark_energy, **options)
+            # The background and gravity are outputs, so that emulated calculators evaluate the kernels of the triangles too.
+            self._P = pack_constants_jnp(om=cosmo['Omega_m'], ol=1. - cosmo['Omega_m'], kind='eft_de', neutrino_correction=neutrino_correction, **dark_energy, **gravity_tables)
         self._table_w = table_w
         self._table_now = table_now
         self._kernel_constants = kernel_constants
-        self._table_state = make_table_state(table_w, table_now, kernel_constants=kernel_constants)
+        self._table_state = make_table_state(table_w, table_now, kernel_constants=kernel_constants, ide=self._ide)
+        # for the tree-level bispectrum: wavenumber, linear spectrum, the same without BAO, and growth rate relative to f0
+        linear = jnp.stack([self.template.pk_dd, self.template.pknow_dd, jnp.ones_like(self.template.pk_dd) if self._exchange else fk / self.template.f0], axis=-1)
+        self._linear = (jnp.asarray(self._linear_k), *cubic_spline(np.log(self._linear_k), np.log(self.template.k), linear).T)
 
         self.jac = jac
         self.kap = kap
@@ -4311,30 +4079,8 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         self.sigma8_fid = self.template.sigma8_fid
         self.f0 = self._table_state.f0
         self.fk = self._table_state.fk
-        # the template's growth rate, so an emulator can route f0 against it: f0 comes from
-        # fkpt's own growth (an ODE in Omega_m) and the two are not the same number
+        # an emulator routes f0 against this growth rate, the ratio of fsigma8 to sigma8
         self.f = self.template.f
-
-        # Carry the nonlinear model as a pytree so callbacks and emulated calculators
-        # can evaluate per-triangle kernels without accessing live Parameter objects.
-        from fkptjax import mg_jax as _bj_call
-        from fkptjax.kfuncs_to_tables import _resolve_mg_kind as _resolve_mg_kind_call
-
-        model_u_call = self._model.strip().upper()
-        variant_u_call = (self._mg_variant or '').strip().upper()
-        mg_kwargs_for_P = dict(mg_kwargs, neutrino_correction=neutrino_correction)
-        if model_u_call == 'HDKI' and variant_u_call in ('BZ_MASS', 'BZMASS'):
-            for _old, _new in (('mu_kinf_BZmass', 'mu_kinf'),
-                               ('lambda_a_BZmass', 'lambda_a'),
-                               ('lambda_dS_BZmass', 'lambda_dS')):
-                if _old in mg_kwargs_for_P:
-                    mg_kwargs_for_P[_new] = mg_kwargs_for_P.pop(_old)
-        import inspect as _inspect_call
-        _valid_call = set(_inspect_call.signature(_bj_call.pack_constants_jnp).parameters)
-        mg_kwargs_for_P = {name: value for name, value in mg_kwargs_for_P.items() if name in _valid_call}
-        kind_call = _resolve_mg_kind_call(self._model, self._mg_variant)
-        self._P = _bj_call.pack_constants_jnp(om=Om, ol=1.0 - Om, kind=kind_call, **mg_kwargs_for_P)
-        self._xstop = jnp.log(1.0 / (1.0 + jnp.asarray(self.template.z, dtype=jnp.float64)))
 
     def combine_bias_terms_spectrum2_poles(self, pars, bias_scheme, damping, damping_method=None, use_GTNS=None, redshift_smearing=None,
                                            sn1=None, sn4=None):
@@ -4352,21 +4098,19 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             raise NotImplementedError(f"damping_method={damping_method!r} is not supported by the fkptjax pipeline (use the FOLPS pt)")
         if use_GTNS not in (None, True):
             raise NotImplementedError(f"use_GTNS={use_GTNS!r} is not supported by the fkptjax pipeline, which always keeps GTNS (use the FOLPS pt)")
-        # fkptjax has no hook for the redshift_smearing damping; accept the kwarg (the caller in
-        # FOLPSTracerSpectrum2Poles.__call__ always passes it) but only the None no-op is supported.
-        if redshift_smearing is not None:
-            raise NotImplementedError('redshift_smearing is not supported by the fkptjax pipeline (use the FOLPS pt)')
-        # fkptjax builds the multipoles itself, with no hook for an extra stochastic term
-        if sn1 is not None or sn4 is not None:
-            raise NotImplementedError('sn1 and sn4 are not supported by the fkptjax pipeline (use the FOLPS pt)')
-        from fkptjax.pipelines import poles_from_tables
+        from fkptjax.pipelines import tables_to_pkmu
 
-        return poles_from_tables(
-            self._table_state, jac=self.jac, kap=self.kap, muap=self.muap,
-            pars=jnp.asarray(pars), mu=self._to_poles.mu, wmu=self._to_poles.wmu, ells=self.ells,
-            bias_scheme=bias_scheme, IR_resummation=True, damping=damping,
-            to_poles=self._to_poles,
-        )
+        state = self._table_state
+        pkmu = self.jac * tables_to_pkmu(self.kap, self.muap, jnp.asarray(pars), state.table_all, ncols=state.ncols, bias_scheme=bias_scheme,
+                                         IR_resummation=True, damping=damping, ide=state.ide)
+        if sn1 is not None:
+            pkmu = pkmu + self.jac * sn1 * self.kap**2
+        if sn4 is not None:
+            pkmu = pkmu + self.jac * sn4 * (self.kap * self.muap)**4
+        if redshift_smearing is not None:
+            # at the observed wavenumber and angle, before the Alcock-Paczynski effect
+            pkmu = pkmu * redshift_smearing(jnp.asarray(self.k)[:, None] * self._to_poles.mu)**2
+        return self._to_poles(pkmu)
 
     def combine_bias_terms_spectrum3_poles(self, pars, k1k2, multipoles, **kwargs):
         """Evaluate bispectrum multipoles for *pars* (FKPT bias vector, Sugiyama_Bell basis).
@@ -4390,41 +4134,26 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         a traced (but constant) output, and differentiating folps' interpolation with respect to
         its own abscissa gives NaN gradients.
         """
+        k, pk, pk_now, fk = self._linear
+        k_pkl_pklnw_fk = jnp.array([jax.lax.stop_gradient(k), pk, pk_now, fk * self.f0])
+        if self._ide is not None:
+            from fkptjax.ide_bispectrum import get_calculator_cls
+            calculator_cls = functools.partial(get_calculator_cls(), self._ide)
+            return _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk, self.f0, self.qpar, self.qper, multipoles=multipoles, use_fk=True, geometric_k=True,
+                                             calculator_cls=calculator_cls, **kwargs)
         calA, calAp = self._kernel_constants[0], self._kernel_constants[1]
-        calA_arr = jnp.ones_like(self._table_w[0]) * calA
-        calAp_arr = jnp.ones_like(self._table_w[0]) * calAp
-        k_pkl_pklnw_fk = jnp.array([
-            jax.lax.stop_gradient(self._table_w[0]), self._table_w[1], self._table_now[1], self._table_w[2] * self.f0,
-            calA_arr, calAp_arr,
-        ])
+        k_pkl_pklnw_fk = jnp.concatenate([k_pkl_pklnw_fk, jnp.ones((2, k.size)) * jnp.array([[calA], [calAp]])])
 
         mg_kernel_fn = None
         if self._beyond_eds and not self._fkpt_approximation:
             from fkptjax import MG_kernels as mg_kernels
-
-            model_u = self._model.strip().upper()
-            variant_u = (self._mg_variant or '').strip().upper()
-            if model_u == 'HDKI' and variant_u in ('EFT_DE', 'EFTDE'):
-                raise NotImplementedError(
-                    "fkpt_approximation=False's bispectrum A/B feed does not yet support "
-                    "HDKI/EFT_DE: its eftcamb_h1_interp/h3/h5 convention needs translating "
-                    "to pack_constants_jnp's eftde_*_grid inputs separately."
-                )
-
-            # `self._P`/`self._xstop` are built ONCE in `__call__` and carried as genuine
-            # tree_flatten children (see there for why) -- this is what makes mg_kernel_fn
-            # work on an EMULATED pt too, not just a live one: no live Parameter access or
-            # `self.template` needed here at all anymore.
-            P = self._P
-            xnow = -3.912023
-            xstop = self._xstop
 
             def mg_kernel_fn(kf, k1, k2):
                 # Matches the production power-spectrum solver. BZ_Mass validation
                 # on the 36 x 16 x 3 triangle mesh gives absolute RK4-vs-adaptive
                 # differences <3e-7 in A/B and <9e-7 in Ap/Bp. Relative derivative
                 # errors alone are misleading near their zero crossings.
-                A, B, Ap, Bp = mg_kernels.A_B_grid(kf, k1, k2, P, xnow, xstop, solver='rk4', n_steps=64)
+                A, B, Ap, Bp = mg_kernels.A_B_grid(kf, k1, k2, self._P, self._xnow, self._xstop, solver='rk4', n_steps=64)
                 return A, Ap, B, Bp
 
         # `mg_kernel_fn` is only threaded through folps' Sugiyama_Bell (the `use_fk` branch of
@@ -4444,88 +4173,43 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             self.f0, self.qpar, self.qper,
             multipoles=multipoles,
             use_fk=True,
+            geometric_k=True,
             mg_kernel_fn=mg_kernel_fn,
             **kwargs,
         )
 
-    def _get_neutrino_correction(self, cosmo, *, xnow):
-        """Build the internal massive-neutrino FKPT source correction."""
+    def _get_neutrino_correction(self, cosmo):
+        """Return the ratio of the perturbations of matter to those of cdm and baryons, a table of ``k`` and ``eta`` = ln(a), or None if it is not included."""
         if not self._include_neutrino_corrections:
             return None
-
-        # The object exposing get_transfer() is the cosmology itself or the cosmology it wraps.
-        provider = next((candidate for candidate in (cosmo, getattr(cosmo, '_cosmo', None), getattr(cosmo, 'cosmo', None))
-                         if candidate is not None and hasattr(candidate, 'get_transfer')), None)
-        if provider is None:
-            raise AttributeError(
-                "include_neutrino_corrections=True requires a "
-                "cosmology object exposing get_transfer()."
-            )
-
-        try:
-            transfer_table = provider.get_transfer().table()
-        except Exception as exc:
-            raise RuntimeError(
-                "Could not obtain the transfer table required for "
-                "massive-neutrino FKPT corrections."
-            ) from exc
-
+        delta_m, delta_cb = (cosmo.get_fourier().pk(of=of, z=np.expm1(-self._neutrino_eta), k=self._neutrino_k) for of in ['delta_m', 'delta_cb'])
+        tables = dict(k=self._neutrino_k, eta=self._neutrino_eta, mu_nu=jnp.sqrt(delta_m / delta_cb))
+        if self._use_jax_tables:
+            return SimpleNamespace(**tables)
         from fkptjax.neutrinos import NeutrinoTransferCorrection
-
-        correction = NeutrinoTransferCorrection.from_cosmoprimo_transfer_table(
-            transfer_table,
-            numerator='delta_tot',
-            denominator='delta_nonu',
-        )
-
-        eta_start = float(xnow)
-        eta_stop = float(np.log(1. / (1. + float(self.template.z))))
-        eta_values = np.asarray(correction.eta, dtype='f8')
-        eta_min = float(np.min(eta_values))
-        eta_max = float(np.max(eta_values))
-
-        if (
-            eta_min > eta_start + 1.e-12
-            or eta_max < eta_stop - 1.e-12
-        ):
-            z_required = float(np.exp(-eta_start) - 1.)
-            raise ValueError(
-                "The transfer table does not cover the complete "
-                "FKPT ODE interval. "
-                f"Transfer outputs are required through at least "
-                f"z={z_required:.3f}; available eta range is "
-                f"[{eta_min:.6f}, {eta_max:.6f}]."
-            )
-
-        return correction
+        return NeutrinoTransferCorrection(**tables)
 
     @classmethod
     def get_emulator_cls(cls):
-        """The exact-scaling emulator for the fkpt pt:
-        :class:`FKPTEmulator`.
-
-        Amplitude only: fkpt's growth is derived internally from (z, Omega_m) and is blind to
-        w0/wa, so it must NOT be rescaled.  See that class for the beyond-EdS caveat.
-        """
+        """The exact-scaling emulator for the fkpt pt: :class:`FKPTEmulator`. See that class for the beyond-EdS caveat."""
         return FKPTEmulator
 
     def tree_flatten(self):
         kernel_constants = self._kernel_constants
         children = ([self.jac, self.kap, self.muap, self.qpar, self.qper, self.sigma8,
                      self.fsigma8, self.sigma8_fid, self.f, self.f0]
-                    + list(self._table_w) + list(self._table_now) + list(kernel_constants or ())
+                    + list(self._table_w) + list(self._table_now) + list(kernel_constants or ()) + list(self._linear)
                     # `_P` (a nested MGConstants pytree) and `_xstop`: see __call__'s own
                     # comment -- needed so combine_bias_terms_spectrum3_poles's mg_kernel_fn
                     # works on an EMULATED pt too, not just a live one.
                     + [self._P, self._xstop])
         aux = {'k': self.k, 'ells': self.ells, 'mu': self._to_poles.mu, 'wmu': self._to_poles.wmu,
                'n_table_w': len(self._table_w), 'n_table_now': len(self._table_now),
-               'has_kernel_constants': kernel_constants is not None,
+               'n_kernel_constants': len(kernel_constants or ()), 'exchange': self._ide is not None,
                # Static (non-MG-parameter-dependent) config the bispectrum's mg_kernel_fn
                # needs and which is otherwise only ever set by __post_init__ -- never present
                # on an emulated instance, which skips __init__/__post_init__ entirely.
-               'beyond_eds': self._beyond_eds, 'fkpt_approximation': self._fkpt_approximation,
-               'model': self._model, 'mg_variant': self._mg_variant}
+               'beyond_eds': self._beyond_eds, 'fkpt_approximation': self._fkpt_approximation}
         return children, aux
 
     @classmethod
@@ -4546,10 +4230,14 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         f0 = next(it)
         obj._table_w = tuple(next(it) for _ in range(aux['n_table_w']))
         obj._table_now = tuple(next(it) for _ in range(aux['n_table_now']))
-        obj._kernel_constants = tuple(next(it) for _ in range(4)) if aux['has_kernel_constants'] else None
+        obj._kernel_constants, obj._ide = tuple(next(it) for _ in range(aux['n_kernel_constants'])) or None, None
+        if aux['exchange']:
+            from fkptjax.ide import IDEKernelCoeffs
+            obj._kernel_constants = obj._ide = IDEKernelCoeffs(*obj._kernel_constants)
+        obj._linear = tuple(next(it) for _ in range(4))
         obj._P = next(it)
         obj._xstop = next(it)
-        obj._table_state = make_table_state(obj._table_w, obj._table_now, kernel_constants=obj._kernel_constants)
+        obj._table_state = make_table_state(obj._table_w, obj._table_now, kernel_constants=obj._kernel_constants, ide=obj._ide)
         # after `make_table_state`, which derives its own f0 from the tables: the child is the
         # routed one, and the two agree only if both were rescaled by the same growth ratio
         obj.f0 = f0
@@ -4562,9 +4250,20 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         obj._to_poles.ells = aux['ells']
         obj._beyond_eds = aux['beyond_eds']
         obj._fkpt_approximation = aux['fkpt_approximation']
-        obj._model = aux['model']
-        obj._mg_variant = aux['mg_variant']
         return obj
+
+
+def _get_default_fkptjax_pt(tracer_cls, options):
+    """Return a :class:`FKPTJAXPTSpectrum2Poles` with those of *options* that it declares, and the other options, which must be those of the calculator *tracer_cls*."""
+    names, tracer_names = (set(inspect.signature(function).parameters) for function in (FKPTJAXPTSpectrum2Poles.__init__, tracer_cls.__post_init__))
+    gravity = "the theory of gravity is that of the cosmology, e.g. CosmoprimoCosmology(engine='ebax', model='hu_sawicki')"
+    unknown = set(options) - names - tracer_names
+    if unknown:
+        raise TypeError(f'Unknown options {sorted(unknown)}; {gravity}')
+    if options.get('model', 'FOLPSD') not in ('EFT', 'TNS', 'FOLPSD'):
+        raise ValueError(f"model = {options['model']!r} is not one of folps' 'EFT', 'TNS' and 'FOLPSD'; {gravity}")
+    pt = FKPTJAXPTSpectrum2Poles(**{name: value for name, value in options.items() if name in names})
+    return pt, {name: value for name, value in options.items() if name not in names}
 
 
 class FKPTJAXTracerSpectrum2Poles(FOLPSTracerSpectrum2Poles):
@@ -4572,17 +4271,15 @@ class FKPTJAXTracerSpectrum2Poles(FOLPSTracerSpectrum2Poles):
     :class:`FOLPSTracerSpectrum2Poles` with :class:`FKPTJAXPTSpectrum2Poles` as the default
     ``pt`` dependency (FKPT kernels instead of FOLPS), keeping FOLPS's bias parametrization and
     ``prior_basis`` options unchanged. Equivalent to
-    ``FOLPSTracerSpectrum2Poles(pt=FKPTJAXPTSpectrum2Poles(**kwargs), ...)``; ``**kwargs`` not
-    consumed by this class's own signature (e.g. ``model``, ``mg_variant``, ``beyond_eds``) are
-    forwarded to :class:`FKPTJAXPTSpectrum2Poles` when ``pt`` is not given explicitly.
+    ``FOLPSTracerSpectrum2Poles(pt=FKPTJAXPTSpectrum2Poles(kernel_mode=...), ...)``: when ``pt`` is not given,
+    the options that :class:`FKPTJAXPTSpectrum2Poles` declares (e.g. ``kernel_mode``) are given to it.
     """
 
     def __init__(self, k=None, pt=None, ells=(0, 2, 4), template=None, prior_basis='physical_aap',
                  fsat=None, sigv=None, rvir=None, nbar=1e-4, mu=6, damping='lor', damping_method=None,
                  use_GTNS=None, tracers=None, params=None, **kwargs):
         if pt is None:
-            pt = FKPTJAXPTSpectrum2Poles(**kwargs)
-            kwargs = {}
+            pt, kwargs = _get_default_fkptjax_pt(FOLPSTracerSpectrum2Poles, kwargs)
         super().__init__(k=k, pt=pt, ells=ells, template=template, prior_basis=prior_basis,
                          fsat=fsat, sigv=sigv, nbar=nbar, mu=mu, damping=damping, damping_method=damping_method,
                          use_GTNS=use_GTNS, tracers=tracers, params=params, **kwargs)
@@ -4597,15 +4294,13 @@ class FKPTJAXTracerSpectrum3Poles(FOLPSTracerSpectrum3Poles):
     r"""
     :class:`FOLPSTracerSpectrum3Poles` with :class:`FKPTJAXPTSpectrum2Poles` as the default
     ``pt`` dependency, keeping FOLPS's bias parametrization and ``prior_basis`` options
-    unchanged. ``**kwargs`` not consumed by this class's own signature are forwarded to
-    :class:`FKPTJAXPTSpectrum2Poles` when ``pt`` is not given explicitly.
+    unchanged. When ``pt`` is not given, the options that :class:`FKPTJAXPTSpectrum2Poles` declares (e.g. ``kernel_mode``) are given to it.
     """
 
     def __init__(self, k=None, pt=None, ells=((0, 0, 0), (2, 0, 2)), template=None,
                  prior_basis='physical_aap', tracers=None, params=None, **kwargs):
         if pt is None:
-            pt = FKPTJAXPTSpectrum2Poles(**kwargs)
-            kwargs = {}
+            pt, kwargs = _get_default_fkptjax_pt(FOLPSTracerSpectrum3Poles, kwargs)
         super().__init__(k=k, pt=pt, ells=ells, template=template, prior_basis=prior_basis,
                          tracers=tracers, params=params, **kwargs)
 
@@ -7694,14 +7389,11 @@ class FKPTEmulator(FOLPSDEmulator):
     ``emulator_namespace`` comes with the inheritance and is inert: it returns ``{}`` when
     nothing is preconditioned, so the folps-convention nuisance s-powers never fire here.
 
-    Two caveats with no FOLPS analogue.  With ``growth_source='ode'`` fkpt derives its growth
-    from an internal ODE in :math:`(z, \Omega_m)`: cosmoprimo's solver accepts ``w0``/``wa`` but
-    ``Kfuncs_to_tables*`` never passes them, so the exact model's growth is blind to w0 and wa
-    while the routed one is not.  That difference is fkptjax's to fix, not this class's -- and it
-    vanishes for LCDM, where the frozen parameters do not move the growth.  Second, with
-    ``beyond_eds=True`` the kernels depend on the growth history through that same ODE; the
-    residual is the (percent-of-loops) beyond-EdS kernel difference between the true and
-    fiducial histories -- quantify it before relying on this far from the fiducial.
+    One caveat with no FOLPS analogue.  With ``beyond_eds=True`` the kernels depend on the growth
+    history, which their ODE integrates; the residual is the (percent-of-loops) beyond-EdS kernel
+    difference between the true and fiducial histories -- quantify it before relying on this far
+    from the fiducial.  With a theory of gravity or of the dark sector, ``w0`` and ``wa`` are not
+    routed by default: see :meth:`DirectSpectrum2Template.get_scaling_params`.
     """
     precondition = ()
     _SCALARS = ('jac', 'kap', 'muap', 'qpar', 'qper', 'sigma8', 'fsigma8', 'sigma8_fid',
@@ -7721,6 +7413,7 @@ class FKPTEmulator(FOLPSDEmulator):
             + [f'table_now.{index}' for index in range(len(calculator._table_now))]
             + [f'kernel_constants.{index}'
                for index in range(len(calculator._kernel_constants or ()))]
+            + [f'linear.{index}' for index in range(len(calculator._linear))]
             + [f'P.{index}' for index in range(len(jax.tree_util.tree_leaves(calculator._P)))]
             + ['xstop'])
 
@@ -7744,8 +7437,12 @@ class FKPTEmulator(FOLPSDEmulator):
         # fields and `_xstop` (see set_children_leafnames): plain scalars, no k-dependence.
         degrees.update({name: 0 for name in names
                         if name.startswith(('kernel_constants.', 'P.')) or name == 'xstop'})
+        # wavenumber, linear spectra, and growth rate relative to f0
+        linear = [name for name in names if name.startswith('linear.')]
+        degrees.update(zip(linear, [0, 1, 1, 0]))
         k_rows = dict.fromkeys(table_w, table_w[0])
         k_rows.update(dict.fromkeys(table_now, table_now[0]))
+        k_rows.update(dict.fromkeys(linear, linear[0]))
         layout = {name: name for name in self._SCALARS}
         layout.update(degrees=degrees, k=k_rows,
                       # the trailing column of each table is f0, degree 0 and rescaled by the

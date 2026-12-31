@@ -55,6 +55,25 @@ _COORDINATE_FREE = frozenset(['thermodynamics.rs_drag', 'thermodynamics.z_star',
                               'background.a_eq'])
 # These quantities are given as a dict of spectra, each indexed by ell from 0 to the static ``ellmax``; every other one is an array.
 _SPECTRA = {'harmonic.lensed_cl': ('tt', 'ee', 'bb', 'te'), 'harmonic.unlensed_cl': ('tt', 'ee', 'bb', 'te'), 'harmonic.lens_potential_cl': ('pp', 'tp', 'ep')}
+# These quantities have several components: the shape of what follows the coordinates in their array.
+_COMPONENTS = {'background.gravity': (4,), 'background.exchange': (3,)}
+
+
+def _get_shape(method_key, spec):
+    """Return the shape of the array of the quantity *method_key* on the grids of *spec*."""
+    return tuple(spec[coord].size for coord in _COORDS if coord in spec) + _COMPONENTS.get(method_key, ())
+
+
+def _select(array, grids, coords):
+    """Return the values of *array*, which has one axis for each coordinate of *grids* then those of its components, at *coords*, floats or arrays of points of *grids*."""
+    axis = 0
+    for coord in _COORDS:
+        if coord in grids:
+            # a traced coordinate (a calculator's redshift batched by snap) takes the same exact selection, in JAX
+            search = jnp.searchsorted if isinstance(coords[coord], jax.core.Tracer) else np.searchsorted
+            array = array[(slice(None),) * axis + (search(grids[coord], coords[coord]),)]
+            axis += np.ndim(coords[coord])
+    return array
 
 
 def _merge_requirements(registry, requirements):
@@ -451,10 +470,8 @@ class PrimordialCosmology(Calculator):
                     if method_key in _SPECTRA:
                         result = {name: jnp.ones(static['ellmax'] + 1) for name in _SPECTRA[method_key]}
                     else:
-                        result = jnp.ones(tuple(grid.size for grid in grids.values()))
-                    for coord, grid in grids.items():
-                        result = result[np.searchsorted(grid, coords[coord])]
-                    return result
+                        result = jnp.ones(_get_shape(method_key, grids))
+                    return _select(result, grids, coords)
             # The cosmology holds no result for this read, made outside any trace, or of a cosmology whose results are no graph's (a fixed
             # template's fiducial one): it registers the requirements (if any) and computes again at the parameters of its last call,
             # eagerly even inside a trace, as a constant of it.
@@ -477,13 +494,7 @@ class PrimordialCosmology(Calculator):
             spec = self._requirements.get(spec_key)
             if lacks(spec) or spec_key not in self._results:
                 raise KeyError(f'{description}: registered with {type(self).__name__}.add_requirements, it was not provided')
-        result = self._results[spec_key]
-        for coord in _COORDS:
-            if coord in spec:
-                # a traced coordinate (a calculator's redshift batched by snap) takes the same exact selection, in JAX
-                search = jnp.searchsorted if isinstance(kwargs[coord], jax.core.Tracer) else np.searchsorted
-                result = result[search(spec[coord], kwargs[coord])]
-        return result
+        return _select(self._results[spec_key], spec, kwargs)
 
     def get_fourier(self):
         """Return a Fourier-section proxy: cosmo.get_fourier().pk(...) == cosmo.get('fourier.pk', ...)."""
@@ -514,8 +525,7 @@ class PrimordialCosmology(Calculator):
         self._param_values = params
         for spec_key, spec in self._requirements.items():
             if spec_key not in self._results:
-                shape = tuple(spec[coord].size for coord in _COORDS if coord in spec)  # only the coords this spec was registered with
-                self._results[spec_key] = jnp.zeros(shape)
+                self._results[spec_key] = jnp.zeros(_get_shape(spec_key[0], spec))
         # Here set derived_params
         for param, getter in self._get_derived.items():
             self.derived_params[param].value = jnp.reshape(self.get(getter[0], **getter[1]), self.derived_params[param].shape)
@@ -529,8 +539,7 @@ class PrimordialCosmology(Calculator):
                 leaves.append(self._results[spec_key])
             else:
                 # Placeholder of correct shape for build-time structure inference.
-                shape = tuple(spec[coord].size for coord in _COORDS if coord in spec)  # only the coords this spec was registered with
-                leaves.append(jnp.zeros(shape))
+                leaves.append(jnp.zeros(_get_shape(spec_key[0], spec)))
         # Derived param values as leaves so they propagate as JAX Tracers through the
         # external (pure_callback) path and appear correctly in derived_dict.
         for param in self.derived_params:
@@ -558,7 +567,7 @@ class PrimordialCosmology(Calculator):
 
 # Engines that produce JAX-traceable outputs through cosmoprimo.Cosmology.clone.
 # cosmoprimo engines that trace under jax: run in the graph, not behind a pure_callback
-_JAX_ENGINES = frozenset({'eisenstein_hu', 'ace'})
+_JAX_ENGINES = frozenset({'eisenstein_hu', 'ace', 'ebax'})
 
 
 def _emulated_engine_class(engine):
@@ -666,6 +675,7 @@ _LENSING_CALC_PARAMS = {
     # CLASS: pyclass must wrap CLASS >= 3.3, otherwise 'mead2020' is HMcode2016 (cosmoprimo's class engine warns).
     'camb': dict(non_linear='mead2020'),
     'class': dict(non_linear='mead2020'),
+    'ebax': dict(non_linear='mead2020'),
 }
 # Non-linear matter power ('fourier.pk' with non_linear=True): HMCode2020, dark-matter only -- CAMB's
 # 'mead2020', and on ACECosmology jaxmapse's JAX HMCode2020 on the emulated linear spectra (the two
@@ -680,6 +690,7 @@ _LENSING_CALC_PARAMS = {
 _NON_LINEAR_CALC_PARAMS = {
     'camb': dict(non_linear='mead2020', kmax_pk=200.),
     'class': dict(non_linear='mead2020'),
+    'ebax': dict(non_linear='mead2020'),
 }
 _NON_LINEAR_EXTRA_PARAMS = {
     'class': dict(hmcode_min_k_max=80.),
@@ -770,6 +781,58 @@ def _compute_a_eq(cosmo):
     return a_eq
 
 
+def _get_gravity_in_general_relativity(engine, params, z):
+    """Return the 'background.gravity' of general relativity at redshifts *z*; raise if *engine* or one of the names *params* belongs to another theory."""
+    from cosmoprimo import Cosmology
+    unknown = sorted(set(params) - set(Cosmology.get_default_params(of='cosmology')))
+    if engine in ('isitgr', 'mgcamb', 'heftcamb', 'mochiclass', 'isitide', 'dsclass') or unknown:
+        raise NotImplementedError(f"engine {engine!r}{f' with parameters {unknown}' if unknown else ''} does not give the strength of gravity: "
+                                  "use CosmoprimoCosmology(engine='ebax', model=...)")
+    return jnp.tile(jnp.array([1., 1., 0., 0.]), (len(z), 1))
+
+
+# Parameters of the models of engine 'ebax'; their default values are those of cosmoprimo. Without 'fixed', they vary.
+_MODEL_PARAMS = {
+    'c_K': dict(fixed=True, prior=dict(limits=[0., 10.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r'c_K'),
+    'c_B': dict(prior=dict(limits=[-5., 5.]), ref=dict(limits=[0.01, 0.2]), latex=r'c_B'),
+    'c_M': dict(prior=dict(limits=[-5., 5.]), ref=dict(limits=[-0.05, 0.05]), latex=r'c_M'),
+    'alpha_K': dict(fixed=True, prior=dict(limits=[1e-4, 10.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r'\alpha_K'),
+    'tau_M': dict(fixed=True, prior=dict(limits=[0.1, 10.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r'\tau_M'),
+    'a_t': dict(fixed=True, prior=dict(limits=[0.01, 2.]), ref=dict(dist='norm', loc=0.5, scale=0.05), latex=r'a_t'),
+    'braiding_ratio': dict(fixed=True, prior=dict(limits=[-10., 10.]), ref=dict(dist='norm', loc=2., scale=0.1), latex=r'r_B'),
+    'mu0': dict(prior=dict(limits=[-3., 3.]), ref=dict(dist='norm', loc=0., scale=0.05), latex=r'\mu_0'),
+    'Sigma0': dict(prior=dict(limits=[-3., 3.]), ref=dict(dist='norm', loc=0., scale=0.05), latex=r'\Sigma_0'),
+    'fR0': dict(prior=dict(limits=[1e-9, 1e-2]), ref=dict(limits=[1e-7, 1e-5]), latex=r'|f_{R0}|'),
+    'n_fR': dict(fixed=True, prior=dict(limits=[0.1, 10.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r'n_{f_R}'),
+    'omega_rc': dict(prior=dict(limits=[1e-6, 10.]), ref=dict(limits=[0.01, 0.2]), latex=r'\omega_{r_c}'),
+    'beta_1': dict(prior=dict(limits=[0., 3.]), ref=dict(dist='norm', loc=1., scale=0.05), latex=r'\beta_1'),
+    'lambda_1': dict(prior=dict(limits=[0., 1e4]), ref=dict(limits=[10., 100.]), latex=r'\lambda_1'),
+    'exp_s': dict(fixed=True, prior=dict(limits=[0., 4.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r's'),
+    'mu_kinf_BZmass': dict(prior=dict(limits=[0., 3.]), ref=dict(dist='norm', loc=1., scale=0.05), latex=r'\mu_{k\to\infty}'),
+    'lambda_a_BZmass': dict(fixed=True, prior=dict(limits=[-1e4, 1e4]), ref=dict(dist='norm', loc=20., scale=1.), latex=r'\lambda_a'),
+    'lambda_dS_BZmass': dict(fixed=True, prior=dict(limits=[-1e4, 1e4]), ref=dict(dist='norm', loc=20., scale=1.), latex=r'\lambda_{dS}'),
+    'gamma_0': dict(prior=dict(limits=[0., 2.]), ref=dict(dist='norm', loc=6. / 11., scale=0.03), latex=r'\gamma_0'),
+    'gamma_a': dict(fixed=True, prior=dict(limits=[-3., 3.]), ref=dict(dist='norm', loc=0., scale=0.05), latex=r'\gamma_a'),
+    't_k': dict(fixed=True, prior=dict(limits=[0., 1e4]), ref=dict(dist='norm', loc=10., scale=1.), latex=r't_k'),
+    **{f'{name}{number}': dict(prior=dict(limits=[-1., 3.]), ref=dict(dist='norm', loc=1., scale=0.05), latex=rf'\{name}_{number}') for name in ['mu', 'Sigma'] for number in range(1, 5)},
+    'z_TGR': dict(fixed=True, prior=dict(limits=[0.5, 2.]), ref=dict(dist='norm', loc=2., scale=0.1), latex=r'z_{\mathrm{TGR}}'),
+    'z_tw': dict(fixed=True, prior=dict(limits=[0.05, 0.5]), ref=dict(dist='norm', loc=0.05, scale=0.01), latex=r'z_{\mathrm{tw}}'),
+    'xi_ds': dict(fixed=True, prior=dict(limits=[0., 200.]), ref=dict(limits=[0., 5.]), latex=r'\xi_{\mathrm{ds}}'),
+    **{f'dark_exchange{suffix}': dict(fixed=suffix != '', prior=dict(limits=[-1., 1.]), ref=dict(dist='norm', loc=0., scale=0.01), latex=rf'\beta{latex}')
+       for suffix, latex in [('', ''), ('_cdm', r'_{\mathrm{cdm}}'), ('_mixed', r'_{\mathrm{mixed}}'),
+                             ('_H0', r'_{H_0}'), ('_cdm_H0', r'_{\mathrm{cdm}, H_0}'), ('_mixed_H0', r'_{\mathrm{mixed}, H_0}')]},
+    'wp': dict(fixed=True, prior=dict(limits=[0.1, 5.]), ref=dict(dist='norm', loc=1., scale=0.1), latex=r'w_p'),
+    'wb': dict(fixed=True, prior=dict(limits=[0.01, 10.]), ref=dict(dist='norm', loc=0.3, scale=0.03), latex=r'w_b'),
+    'decay_fraction': dict(prior=dict(limits=[0., 1.]), ref=dict(limits=[0., 0.05]), latex=r'f_{\mathrm{dcdm}}'),
+    'decay_rate': dict(prior=dict(limits=[0., 1e5]), ref=dict(limits=[10., 100.]), latex=r'\Gamma_{\mathrm{dcdm}}'),
+    'decay_rate_ncdm': dict(fixed=True, prior=dict(limits=[0., 1e5]), ref=dict(limits=[10., 100.]), latex=r'\Gamma_{\nu}'),
+    'f_ede': dict(prior=dict(limits=[1e-4, 0.5]), ref=dict(limits=[0.01, 0.1]), latex=r'f_{\mathrm{EDE}}'),
+    'log10_z_c': dict(prior=dict(limits=[3., 4.3]), ref=dict(dist='norm', loc=3.55, scale=0.05), latex=r'\log_{10} z_c'),
+    'theta_i': dict(prior=dict(limits=[0.1, 3.1]), ref=dict(dist='norm', loc=2.8, scale=0.05), latex=r'\theta_i'),
+    'n_ede': dict(fixed=True, prior=dict(limits=[2., 5.]), ref=dict(dist='norm', loc=3., scale=0.1), latex=r'n_{\mathrm{EDE}}'),
+}
+
+
 class CosmoprimoCosmology(PrimordialCosmology):
     r"""
     :class:`PrimordialCosmology` backed by :mod:`cosmoprimo`.
@@ -810,6 +873,11 @@ class CosmoprimoCosmology(PrimordialCosmology):
       — kwargs: ``z``; density parameters (unitless, no ``h`` rescaling needed). Matches
       cosmoprimo's own ``Background`` method names.
     * ``'background.a_eq'``                         — scale factor at matter-radiation equality, see :func:`_compute_a_eq`.
+    * ``'background.gravity'``                      — kwargs: ``z``; strength of gravity in the equation of growth, relative to general
+      relativity, as the coefficients :math:`(h_1, D_0, N_3, N_5)`, along the last axis, of
+      :math:`\mu(k, z) = h_1 (D_0 + N_5 k^2) / (D_0 + N_3 k^2)`, with :math:`k` in :math:`h/\mathrm{Mpc}`.
+    * ``'background.exchange'``                     — kwargs: ``z``; for an interaction of cold dark matter with dark energy, the friction, attraction and
+      dilution of the equations of growth, along the last axis, see :meth:`cosmoprimo.ebax.Background.exchange`. For ``engine='ebax'`` only.
     * ``'thermodynamics.rs_drag'``                  —
     * ``'thermodynamics.theta_star_noreion'``       — sound horizon angle at recombination, computed without reionization, in radians.
       Matches cosmoprimo's own ``Thermodynamics.theta_star_noreion``.
@@ -831,7 +899,13 @@ class CosmoprimoCosmology(PrimordialCosmology):
     params : VariableCollection, optional
         Cosmological parameters.  When ``None`` built via :meth:`propose_params`.
         Parameter names: ``h``, ``theta_MC_100``, ``omega_cdm``, ``omega_b``, ``logA``,
-        ``n_s``, ``tau_reio``, ``m_ncdm``, ``N_eff``, ``w0_fld``, ``wa_fld``, ``Omega_k``.
+        ``n_s``, ``tau_reio``, ``m_ncdm``, ``N_eff``, ``w0_fld``, ``wa_fld``, ``Omega_k`` (not for ``engine='ebax'``, which is faster in a
+        flat universe: declare it to vary the curvature), and those of *model*.
+    model : str, default=None
+        Theory of gravity or of the dark sector, for ``engine='ebax'``: 'mu_sigma', 'hu_sawicki', 'interacting'..., see
+        :class:`cosmoprimo.ebax.EbaxEngine` for the list with their parameters. ``None`` is general relativity, without interaction. Calculators
+        of non-linear spectra read the equation of growth from this cosmology: they have no parameter for it. Where the perturbations have no solution, e.g. for
+        ``mu0`` > 1 + 2 ``Sigma0``, spectra are those of another theory, and the constraint ``'ebax_domain'`` is positive: :class:`~desilike.base.Posterior` excludes these cosmologies.
     fiducial : str, tuple, dict, or cosmoprimo.Cosmology, default=None
         Fiducial cosmology — seeds parameter default values and is the base for ``clone``.
         ``None`` falls back to a default ``cosmoprimo.Cosmology(engine=engine)``.
@@ -842,7 +916,7 @@ class CosmoprimoCosmology(PrimordialCosmology):
         installer.pip('git+https://github.com/cosmodesi/cosmoprimo')
 
     @classmethod
-    def propose_params(cls, *args, fiducial='DESI', **kwargs):
+    def propose_params(cls, *args, engine=None, fiducial='DESI', model=None, **kwargs):
         r"""Return a proposed :class:`~desilike.parameter.VariableCollection` of cosmological Parameters.
 
         The default values are seeded from *fiducial* (``'DESI'`` when ``None``, matching
@@ -851,13 +925,25 @@ class CosmoprimoCosmology(PrimordialCosmology):
 
         Parameters
         ----------
+        engine : str, default=None
+            Same as :meth:`__init__`'s *engine*. For 'ebax', ``Omega_k`` is not declared.
         fiducial : str, tuple, dict, or cosmoprimo.Cosmology, default='DESI'
             Fiducial cosmology used to seed the default parameter values.
+        model : str, default=None
+            Theory of gravity or of the dark sector, whose parameters are added. The universe is then flat.
 
         Returns
         -------
         VariableCollection
         """
+        model_params = {}
+        if model is not None:
+            if engine != 'ebax':
+                raise ValueError(f"model = {model!r} needs a CosmoprimoCosmology with engine='ebax', not engine = {engine!r}")
+            from cosmoprimo.ebax import MODELS
+            if model not in MODELS:
+                raise ValueError(f'model = {model!r} is not one of {list(MODELS)}')
+            model_params = MODELS[model]
         fiducial = _get_fiducial(fiducial)
         params = VariableCollection()
         # Planck2018 (TT,TE,EE+lowE+lensing) priors, mirroring the historical
@@ -904,24 +990,28 @@ class CosmoprimoCosmology(PrimordialCosmology):
                              prior=dict(limits=[-3., 1.]),
                              ref=dict(dist='norm', loc=fiducial['w0_fld'], scale=0.08),
                              fd=dict(eps=0.1), latex=r'w_0'))
-        params.set(Parameter('wa_fld', value=fiducial['wa_fld'], fixed=True,
-                             prior=dict(limits=[-3., 2.]),
-                             ref=dict(dist='norm', loc=fiducial['wa_fld'], scale=0.3),
-                             fd=dict(eps=0.3), latex=r'w_a'))
-        params.set(Parameter('Omega_k', value=fiducial['Omega_k'], fixed=True,
-                             prior=dict(limits=[-0.3, 0.3]),
-                             ref=dict(dist='norm', loc=fiducial['Omega_k'], scale=0.0065),
-                             fd=dict(eps=0.05), latex=r'\Omega_k'))
+        if 'wp' not in model_params:  # otherwise, the equation of state is another function of time
+            params.set(Parameter('wa_fld', value=fiducial['wa_fld'], fixed=True,
+                                 prior=dict(limits=[-3., 2.]),
+                                 ref=dict(dist='norm', loc=fiducial['wa_fld'], scale=0.3),
+                                 fd=dict(eps=0.3), latex=r'w_a'))
+        if engine != 'ebax':  # which solves other equations when the curvature is a parameter, even if it is fixed to 0
+            params.set(Parameter('Omega_k', value=fiducial['Omega_k'], fixed=True,
+                                 prior=dict(limits=[-0.3, 0.3]),
+                                 ref=dict(dist='norm', loc=fiducial['Omega_k'], scale=0.0065),
+                                 fd=dict(eps=0.05), latex=r'\Omega_k'))
+        for name, value in model_params.items():
+            params.set(Parameter(name, value=value, **_MODEL_PARAMS[name]))
         return params
 
-    def __init__(self, *args, engine='class', **kwargs):
-        super().__init__(*args, engine=engine, **kwargs)
+    def __init__(self, *args, engine='class', model=None, **kwargs):
+        super().__init__(*args, engine=engine, model=model, **kwargs)
         # An emulated engine (a saved cosmoprimo emulator, or the class serving one) is run in its
         # clipping mode: it predicts at the point clipped into its constraints and reports their
         # distances -- the trained box, the node cloud, any declarative ones -- which are these
         # Constraint nodes, hard or soft walls in the Posterior, like ACECosmology's guard.
         # The emulator is read here, at construction, because the nodes must exist by then.
-        self.emulator_constraints = {}
+        self.engine_constraints = {}
         # The path to a saved cosmoprimo emulator is a name with one of these suffixes, or an existing file: the same test
         # `cosmoprimo.cosmology.get_engine` makes, which reads such a path back as an emulated engine rather than looking it up in the
         # engine registry.
@@ -929,10 +1019,13 @@ class CosmoprimoCosmology(PrimordialCosmology):
         if is_emulator_path or (not isinstance(engine, str) and getattr(engine, 'name', None) == 'emulated'):
             emulator = _emulated_engine_class(engine).emulator if _clipping_supported(engine) else None
             if emulator is not None:
-                self.emulator_constraints = {
+                self.engine_constraints = {
                     constraint.name: Constraint(constraint.name, namespace='cosmoprimo_emulator', scale=constraint.scale,
                                                 description=f'cosmoprimo emulator: {constraint.name}')
                     for constraint in emulator.constraints()}
+        # The perturbations of some theories of ebax have no solution for some values of their parameters: it is run in the same mode, and gives those of another theory there.
+        if model is not None:
+            self.engine_constraints = {'ebax_domain': Constraint('ebax_domain', scale=0.01, description=f'violation of the domain where the perturbations of {model} have a solution')}
 
     def _input_overrides(self):
         """Cosmoprimo inputs computed by a dependency rather than sampled, as ``{name: value}``.
@@ -943,7 +1036,7 @@ class CosmoprimoCosmology(PrimordialCosmology):
         """
         return {}
 
-    def __post_init__(self, *args, engine='class', params=None, fiducial='DESI', precision=None, **kwargs):
+    def __post_init__(self, *args, engine='class', params=None, fiducial='DESI', precision=None, model=None, **kwargs):
         self._start_requirements()
         # Accuracy overrides on top of the settings derived from the harmonic requirements
         # (_LENSING_CALC_PARAMS / _LENS_POTENTIAL_CL_EXTRA_PARAMS): a dict with optional
@@ -963,7 +1056,7 @@ class CosmoprimoCosmology(PrimordialCosmology):
         # The path to a saved cosmoprimo emulator, as in __init__.
         is_emulator_path = isinstance(self._engine, str) and (self._engine.endswith(('.h5', '.hdf5', '.npy', '.npz')) or os.path.exists(self._engine))
         if is_emulator_path or (not isinstance(self._engine, str) and getattr(self._engine, 'name', None) == 'emulated'):
-            if self.emulator_constraints:
+            if self.engine_constraints:
                 from cosmoprimo.emulators import emulated_engine
                 self._engine = emulated_engine(_emulated_engine_class(self._engine).emulator, violation='clip')
                 self._engine_clips = True
@@ -971,6 +1064,9 @@ class CosmoprimoCosmology(PrimordialCosmology):
                 # a cosmoprimo older than its emulator constraints: its own guard (NaN when traced) stays
                 warnings.warn('this cosmoprimo has no constraints for emulated engines: outside the trained box '
                               'they raise (eager) or return NaN (traced), and no Constraint is declared')
+        elif self.engine_constraints:  # those of the theories of ebax
+            self._precision['extra_params'] = {'violation': 'clip'} | self._precision['extra_params']
+            self._engine_clips = True
         # A non-string engine is a jax-traceable emulator unless it says otherwise; named
         # engines are looked up in the jax list as before -- with the path to a saved emulator
         # counting as one, since `cosmoprimo.cosmology.get_engine` resolves such a path to the
@@ -979,10 +1075,11 @@ class CosmoprimoCosmology(PrimordialCosmology):
         # finite-difference derivatives, which is both slower than the emulator it wraps and
         # no longer differentiable through.
         self._is_external = isinstance(self._engine, str) and self._engine not in _JAX_ENGINES and not is_emulator_path
+        self._has_forward_mode = self._engine != 'ebax'  # its solvers only have the reverse mode
         # Build (or resolve) the fiducial once, forcing ``engine`` so that subsequent
         # per-call ``.clone(base='input', ...)`` use the requested engine (not the
         # fiducial's default, e.g. CLASS for the named 'DESI'/'Planck2018' fiducials).
-        self._fiducial = _get_fiducial(fiducial).clone(engine=self._engine)
+        self._fiducial = _get_fiducial(fiducial).clone(engine=self._engine, **({} if model is None else {'ebax_model': model}))
         self._bao_filters = {}
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
@@ -1016,6 +1113,12 @@ class CosmoprimoCosmology(PrimordialCosmology):
             # Only ever raise ellmax_cl: an explicit (larger) fiducial setting is an accuracy
             # choice that must not be undercut by a smaller likelihood-requested ellmax.
             calc_params['ellmax_cl'] = max(requested_ellmax, self._fiducial['ellmax_cl'])
+        requested_z = max([0.] + [np.max(spec['z']) for spec_key, spec in self._requirements.items() if spec_key[0].startswith('fourier.') and 'z' in spec])
+        z_pk = np.asarray(self._fiducial['z_pk'])
+        if requested_z > z_pk[-1]:
+            # The redshifts where the engine tabulates its spectra are only ever extended, as above, by steps of 0.1 in ln(1 + z).
+            size = 2 + int(np.log((1. + requested_z) / (1. + z_pk[-1])) / 0.1)
+            calc_params['z_pk'] = np.append(z_pk, np.geomspace(1. + z_pk[-1], 1. + requested_z * (1. + 1e-12), size)[1:] - 1.)
         if any(spec_key[0] == 'fourier.pk' and spec['static'].get('non_linear', False) for spec_key, spec in self._requirements.items()):
             if self._engine not in _NON_LINEAR_CALC_PARAMS:
                 raise NotImplementedError(f"non-linear 'fourier.pk' (HMCode2020) is served by engines {sorted(_NON_LINEAR_CALC_PARAMS)} "
@@ -1102,7 +1205,7 @@ class CosmoprimoCosmology(PrimordialCosmology):
             if self._engine_clips:
                 # set by the engine when the requirements above asked for its prediction
                 for name, value in self._cosmo._engine.violations.items():
-                    self.emulator_constraints[name].value = jnp.asarray(value)
+                    self.engine_constraints[name].value = jnp.asarray(value)
 
     def _run_requirements(self, params):
         """Populate ``self._results`` / ``self.derived_params`` from ``self._cosmo``."""
@@ -1193,6 +1296,15 @@ class CosmoprimoCosmology(PrimordialCosmology):
                 result = cosmo.get_background().age
             elif method_key == 'background.a_eq':
                 result = _compute_a_eq(cosmo)
+            elif method_key == 'background.gravity':
+                if self._engine == 'ebax':
+                    result = cosmo.get_background().gravity(spec['z']).T
+                else:
+                    result = _get_gravity_in_general_relativity(self._engine if isinstance(self._engine, str) else self._engine.name, params, spec['z'])
+            elif method_key == 'background.exchange':
+                if self._engine != 'ebax':
+                    raise NotImplementedError("'background.exchange' needs CosmoprimoCosmology(engine='ebax', model='interacting')")
+                result = cosmo.get_background().exchange(spec['z']).T
             elif method_key.startswith('params.'):
                 # Raw parameter/derived-quantity value, exposed as a tree_flatten leaf so
                 # external (pure_callback) consumers see the live, per-call value instead
@@ -2100,6 +2212,8 @@ class ACECosmology(PrimordialCosmology):
                     alpha_s = self._param_values.get('alpha_s', 0.)
                     beta_s = self._param_values.get('beta_s', 0.)
                     result = h**3 * A_s * (k_arr / k_piv_hMpc) ** (n_s - 1. + alpha_s / 2. * lnkkp + beta_s / 6. * lnkkp**2)
+                elif method_key == 'background.gravity':
+                    result = _get_gravity_in_general_relativity('ace', self._param_values, coords['z'])
                 elif method_key.startswith('params.'):
                     name = method_key[len('params.'):]
                     result = get_param(name)

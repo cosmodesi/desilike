@@ -198,12 +198,17 @@ class PNGTracerSpectrum2Poles(Calculator):
         self._z = float(self.template.z)
         self._nbar = float(nbar)
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
-        reqs = {'primordial.pk': [{'k': self.template.k}]}
-        if self._method == 'transfer':
-            reqs.update({'background.growth_factor': [{'z': self._z}, {'z': 10.}],
-                         'params.Omega_m': None})
-        self.template.cosmo.add_requirements(reqs)
-        self.template.cosmo()
+
+    def snap_flatten(self):
+        """Return the redshift and the number density as children, and as aux the grids and options ``__call__`` reads, with the identity
+        of the cosmology it reads through its template."""
+        # See `Calculator.snap_flatten`. The cosmology of the template (alpha(k), the growth factor at the redshift) is not batched: the
+        # members of a snap group read the first one's, so they run together only if their templates share one.
+        return (self._z, self._nbar), (self.k, self.ells, self._wells, self._mode, self._method, self._to_poles, id(self.template.cosmo))
+
+    def snap_unflatten(self, children):
+        """Set the redshift and the number density of one member of a snap group."""
+        self._z, self._nbar = children
 
     def __call__(self):
         k = self.k[:, None]       # (n_k, 1)
@@ -349,12 +354,17 @@ class PNGTracerVelocitySpectrum2Poles(Calculator):
         self._method = str(method)
         self._z = float(self.template.z)
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
-        reqs = {'primordial.pk': [{'k': self.template.k}]}
-        if self._method == 'transfer':
-            reqs.update({'background.growth_factor': [{'z': self._z}, {'z': 10.}],
-                         'params.Omega_m': None})
-        self.template.cosmo.add_requirements(reqs)
-        self.template.cosmo()
+
+    def snap_flatten(self):
+        """Return the redshift as children, and as aux the grids and options ``__call__`` reads, with the identity of the cosmology it
+        reads through its template."""
+        # See `Calculator.snap_flatten`. The cosmology of the template is not batched: the members of a snap group read the first one's, so
+        # they run together only if their templates share one.
+        return (self._z,), (self.k, self.ells, self._mode, self._method, self._to_poles, id(self.template.cosmo))
+
+    def snap_unflatten(self, children):
+        """Set the redshift of one member of a snap group."""
+        self._z, = children
 
     def __call__(self):
         k = self.k[:, None]       # (n_k, 1)

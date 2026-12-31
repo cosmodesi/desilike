@@ -53,7 +53,6 @@ time ``__call__`` returns (and include them in ``tree_flatten``/``tree_unflatten
 """
 
 import numpy as np
-import jax
 import jax.numpy as jnp
 
 from ...base import Calculator
@@ -256,6 +255,18 @@ class BAOSpectrum2Template(Spectrum2Template):
         # self.params rather than self.qpar/self.qper so it survives that reassignment.
         self.params = vc
 
+    def snap_flatten(self):
+        """Return the fiducial spectra, growth rates, distance ratios and sigma8 at the template's redshift and the DV exponent (children),
+        and the options (aux): the templates of the tracers of a pipeline run as one vmapped call in traced graphs (see
+        :meth:`Calculator.snap_flatten`)."""
+        children = (self._pk_dd_fid, self._pknow_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._DH_over_rd_fid, self._DM_over_rd_fid,
+                    self._DV_over_rd_fid, self._sigma8_fid, self._eta)
+        return children, (self._only_now, self._apmode)
+
+    def snap_unflatten(self, children):
+        (self._pk_dd_fid, self._pknow_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._DH_over_rd_fid, self._DM_over_rd_fid,
+         self._DV_over_rd_fid, self._sigma8_fid, self._eta) = children
+
     def __post_init__(self, k=None, z=1., fiducial='DESI', with_now='peakaverage',
                       only_now=False, apmode='qparqper', eta=1. / 3., params=None):
         from cosmoprimo import PowerSpectrumBAOFilter, constants
@@ -304,22 +315,25 @@ class BAOSpectrum2Template(Spectrum2Template):
 
     def _qpar_qper(self):
         """Convert current apmode parameter values to (qpar, qper)."""
+        # By basename, which the declaration fixes: the user may namespace the parameters (`param.update(namespace=...)`).
+        params = {param.basename: param for param in self.params}
         if self._apmode == 'qparqper':
-            return self.params['qpar'].value, self.params['qper'].value
+            return params['qpar'].value, params['qper'].value
         if self._apmode == 'qiso':
-            q = self.params['qiso'].value
-            return q, q
+            qiso = params['qiso'].value
+            return qiso, qiso
         if self._apmode == 'qap':
-            qap = self.params['qap'].value
+            qap = params['qap'].value
             return qap ** (1. - self._eta), qap ** (-self._eta)
         # qisoqap
-        qiso, qap = self.params['qiso'].value, self.params['qap'].value
+        qiso, qap = params['qiso'].value, params['qap'].value
         return qiso * qap ** (1. - self._eta), qiso * qap ** (-self._eta)
 
     def ap_k_mu(self, k, mu):
         """Apply AP distortion to a (k, mu) grid; returns (jac, kap, muap)."""
-        qpar, qper = self._qpar_qper()
-        return _ap_k_mu(k, mu, qpar, qper)
+        # The outputs `qpar`, `qper` of `__call__`, not the parameters: a snap group of the readers of several templates reads the first
+        # member's template with the outputs of each member's injected, its parameters staying those of the first.
+        return _ap_k_mu(k, mu, self.qpar, self.qper)
 
     def __call__(self):
         # Power spectra: fixed at fiducial (no cosmo call at eval time).
@@ -419,6 +433,14 @@ class FixedSpectrum2Template(Spectrum2Template):
     def cosmo(self):
         return self._fiducial
 
+    def snap_flatten(self):
+        """Return the fiducial spectra, growth rates and sigma8 at the template's redshift (children), and the options (aux): the templates
+        of the tracers of a pipeline run as one vmapped call in traced graphs (see :meth:`Calculator.snap_flatten`)."""
+        return (self._pk_dd_fid, self._pknow_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._sigma8_fid), (self._only_now,)
+
+    def snap_unflatten(self, children):
+        self._pk_dd_fid, self._pknow_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._sigma8_fid = children
+
     def __post_init__(self, k=None, z=1., fiducial='DESI', engine='class', with_now='peakaverage', only_now=False):
         from cosmoprimo import PowerSpectrumBAOFilter
 
@@ -486,15 +508,6 @@ class FixedSpectrum2Template(Spectrum2Template):
         obj.k = aux['k']
         return obj
 
-def _tophat_sq(x):
-    """Squared spherical top-hat window [3 j1(x)/x]^2, safe at x -> 0."""
-    x = jnp.asarray(x)
-    small = x < 1e-3
-    x_safe = jnp.where(small, 1.0, x)
-    w = 3.0 * (jnp.sin(x_safe) - x_safe * jnp.cos(x_safe)) / x_safe ** 3
-    w_small = 1.0 - x * x / 10.0 + x ** 4 / 280.0
-    return jnp.where(small, w_small, w) ** 2
-
 def sigma8_sq_weights(k, R=8.0):
     r"""Trapezoidal weights w such that ``sigma8**2 = sum(w * pk)`` on a log-spaced grid.
 
@@ -503,11 +516,18 @@ def sigma8_sq_weights(k, R=8.0):
     """
     k = np.asarray(k, dtype='f8')
     logk = np.log(k)
-    dw = np.empty_like(logk)
-    dw[0]  = 0.5 * (logk[1]  - logk[0])
-    dw[-1] = 0.5 * (logk[-1] - logk[-2])
-    dw[1:-1] = 0.5 * (logk[2:] - logk[:-2])
-    return k ** 3 * np.asarray(_tophat_sq(k * R)) * dw
+    logk_weights = np.empty_like(logk)
+    logk_weights[0] = 0.5 * (logk[1] - logk[0])
+    logk_weights[-1] = 0.5 * (logk[-1] - logk[-2])
+    logk_weights[1:-1] = 0.5 * (logk[2:] - logk[:-2])
+    # The spherical top-hat window 3 j1(x) / x, safe at x -> 0 (its Taylor expansion there).
+    x = jnp.asarray(k * R)
+    small = x < 1e-3
+    x_safe = jnp.where(small, 1.0, x)
+    window = 3.0 * (jnp.sin(x_safe) - x_safe * jnp.cos(x_safe)) / x_safe ** 3
+    window_small = 1.0 - x * x / 10.0 + x ** 4 / 280.0
+    return k ** 3 * np.asarray(jnp.where(small, window_small, window) ** 2) * logk_weights
+
 
 class ShapeFitSpectrum2Template(Spectrum2Template):
     r"""
@@ -595,6 +615,18 @@ class ShapeFitSpectrum2Template(Spectrum2Template):
         # than self.qpar/self.qper, since __call__ reassigns those to the derived output.
         self.params = vc
 
+    def snap_flatten(self):
+        """Return the fiducial spectra, growth rates and sigma8 at the template's redshift, the pivot and shape of the tilt and the DV
+        exponent (children), and the k grid, its sigma8 weights and the options (aux): the templates of the tracers of a pipeline run as one
+        vmapped call in traced graphs (see :meth:`Calculator.snap_flatten`)."""
+        children = (self._pk_dd_fid, self._pknow_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._sigma8_fid, self._s8_fid_sq,
+                    self._kp, self._a, self._eta)
+        return children, (self.k, self._s8_weights, self._only_now, self._apmode)
+
+    def snap_unflatten(self, children):
+        (self._pk_dd_fid, self._pknow_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._sigma8_fid, self._s8_fid_sq,
+         self._kp, self._a, self._eta) = children
+
     def __post_init__(self, k=None, z=1., fiducial='DESI', with_now='peakaverage',
                       only_now=False, apmode='qparqper', eta=1. / 3., kp=0.03, a=0.6, params=None):
         from cosmoprimo import PowerSpectrumBAOFilter
@@ -639,21 +671,23 @@ class ShapeFitSpectrum2Template(Spectrum2Template):
         self._s8_fid_sq  = float(jnp.sum(self._s8_weights * self._pk_dd_fid))
 
     def _qpar_qper(self):
+        # By basename, as in BAOSpectrum2Template._qpar_qper.
+        params = {param.basename: param for param in self.params}
         if self._apmode == 'qparqper':
-            return self.params['qpar'].value, self.params['qper'].value
+            return params['qpar'].value, params['qper'].value
         if self._apmode == 'qiso':
-            q = self.params['qiso'].value
-            return q, q
+            qiso = params['qiso'].value
+            return qiso, qiso
         if self._apmode == 'qap':
-            qap = self.params['qap'].value
+            qap = params['qap'].value
             return qap ** (1. - self._eta), qap ** (-self._eta)
-        qiso, qap = self.params['qiso'].value, self.params['qap'].value
+        qiso, qap = params['qiso'].value, params['qap'].value
         return qiso * qap ** (1. - self._eta), qiso * qap ** (-self._eta)
 
     def ap_k_mu(self, k, mu):
         """Apply AP distortion to a (k, mu) grid; returns (jac, kap, muap)."""
-        qpar, qper = self._qpar_qper()
-        return _ap_k_mu(k, mu, qpar, qper)
+        # The outputs of `__call__`, not the parameters, as in BAOSpectrum2Template.ap_k_mu.
+        return _ap_k_mu(k, mu, self.qpar, self.qper)
 
     def __call__(self):
         dm = self.dm.value
@@ -790,6 +824,16 @@ class DirectSpectrum2Template(Spectrum2Template):
             cosmo = CosmoprimoCosmology(engine=engine, fiducial=fiducial)
         self.cosmo = cosmo
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the cosmology's outputs at its redshift and the fiducial numbers at that redshift,
+        # which may differ, so the templates of the tracers of a pipeline run as one vmapped call in traced graphs, and so do the pts reading
+        # them. The fiducial power spectra, which the pts read, are set with them.
+        return ((self.z, self._DH_fid, self._DM_fid, self._sigma8_fid, self.sigma8_fid, self._pk_dd_fid, self._pknow_dd_fid),
+                (self.k, self._k_with_k0, self._with_now, self._only_now))
+
+    def snap_unflatten(self, children):
+        self.z, self._DH_fid, self._DM_fid, self._sigma8_fid, self.sigma8_fid, self._pk_dd_fid, self._pknow_dd_fid = children
+
     def __post_init__(self, k=None, z=1., fiducial='DESI', engine='class', with_now=False, only_now=False, cosmo=None):
         # Non-node setup: fiducial distances and fiducial PK (fixed at build time).
         from cosmoprimo import PowerSpectrumBAOFilter, constants
@@ -801,23 +845,6 @@ class DirectSpectrum2Template(Spectrum2Template):
         self._only_now = bool(only_now)
         # Prepend k0 = 1e-3 so get_result(...)[0] gives pk at k0 for f0 = sqrt(ptt/pk)|_{k→0}.
         self._k_with_k0 = np.concatenate([[1e-3], self.k])
-        reqs = {
-            'fourier.pk': [
-                {'of': 'delta_cb', 'z': self.z, 'k': self._k_with_k0},
-                {'of': 'theta_cb', 'z': self.z, 'k': self._k_with_k0},
-            ],
-            'fourier.sigma8_z': [
-                {'of': 'delta_cb', 'z': self.z},
-                {'of': 'theta_cb', 'z': self.z},
-            ],
-            'background.efunc':                        [{'z': self.z}],
-            'background.comoving_transverse_distance': [{'z': self.z}],
-        }
-        if with_now:
-            reqs['fourier.pk_now'] = [
-                {'of': 'delta_cb', 'engine': str(with_now), 'z': self.z, 'k': self.k},
-            ]
-        self.cosmo.add_requirements(reqs)
 
         self._fiducial = _get_fiducial(fiducial)
         # As the BAO and ShapeFit templates do: `ResummedBAOWigglesPTSpectrum2Poles` reads it off
@@ -945,6 +972,17 @@ class BAOPhaseShiftSpectrum2Template(BAOSpectrum2Template):
         self._k_fine = k_fine
         self._wiggles_fine = pk1d(k_fine) - bao_filter.smooth_pk_interpolator()(k_fine)
 
+    def snap_flatten(self):
+        """Return :class:`BAOSpectrum2Template`'s, with the fiducial wiggles, the sound horizon and the shape of their shift (children), and
+        the k grids (aux)."""
+        children, aux = super().snap_flatten()
+        children = (children, self._wiggles_fine, self._rs_drag_fid, self._phiinf, self._kstar, self._epsilon)
+        return children, aux + (self.k, self._k_fine)
+
+    def snap_unflatten(self, children):
+        parent_children, self._wiggles_fine, self._rs_drag_fid, self._phiinf, self._kstar, self._epsilon = children
+        super().snap_unflatten(parent_children)
+
     def __call__(self):
         super().__call__()  # sets pk_dd, pknow_dd, f, f0, fk, DH_over_rd, etc.
         baoshift = self.baoshift.value
@@ -1048,6 +1086,18 @@ class TurnOverSpectrum2Template(Spectrum2Template):
         # than self.qpar/self.qper, since __call__ reassigns those to the derived output.
         self.params = vc
 
+    def snap_flatten(self):
+        """Return the fiducial turn-over, growth rates, distance combinations and sigma8 at the template's redshift and the DV exponent
+        (children), and the k grid and the options (aux): the templates of the tracers of a pipeline run as one vmapped call in traced graphs
+        (see :meth:`Calculator.snap_flatten`)."""
+        children = (self._kTO_fid, self._pkTO_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._DV_times_kTO_fid, self._DH_over_DM_fid,
+                    self._sigma8_fid, self._eta)
+        return children, (self.k, self._apmode)
+
+    def snap_unflatten(self, children):
+        (self._kTO_fid, self._pkTO_dd_fid, self._f_fid, self._f0_fid, self._fk_fid, self._DV_times_kTO_fid, self._DH_over_DM_fid,
+         self._sigma8_fid, self._eta) = children
+
     def __post_init__(self, k=None, z=1., fiducial='DESI', apmode='qap', eta=1. / 3., params=None):
         from cosmoprimo import constants
         self._apmode = str(apmode)
@@ -1086,21 +1136,23 @@ class TurnOverSpectrum2Template(Spectrum2Template):
         self._DH_over_DM_fid = DH_fid / DM_fid
 
     def _qpar_qper(self):
+        # By basename, as in BAOSpectrum2Template._qpar_qper.
+        params = {param.basename: param for param in self.params}
         if self._apmode == 'qparqper':
-            return self.params['qpar'].value, self.params['qper'].value
+            return params['qpar'].value, params['qper'].value
         if self._apmode == 'qiso':
-            q = self.params['qiso'].value
-            return q, q
+            qiso = params['qiso'].value
+            return qiso, qiso
         if self._apmode == 'qap':
-            qap = self.params['qap'].value
+            qap = params['qap'].value
             return qap ** (1. - self._eta), qap ** (-self._eta)
-        qiso, qap = self.params['qiso'].value, self.params['qap'].value
+        qiso, qap = params['qiso'].value, params['qap'].value
         return qiso * qap ** (1. - self._eta), qiso * qap ** (-self._eta)
 
     def ap_k_mu(self, k, mu):
         """Apply AP distortion to a (k, mu) grid; returns (jac, kap, muap)."""
-        qpar, qper = self._qpar_qper()
-        return _ap_k_mu(k, mu, qpar, qper)
+        # The outputs of `__call__`, not the parameters, as in BAOSpectrum2Template.ap_k_mu.
+        return _ap_k_mu(k, mu, self.qpar, self.qper)
 
     def __call__(self):
         qto = self.qto.value
@@ -1154,7 +1206,7 @@ class DirectWiggleSplitSpectrum2Template(DirectSpectrum2Template):
     https://arxiv.org/abs/2112.10749).
 
     The wiggles are computed from the current cosmology as
-    ``pk(k / qbao) - pknow(k / qbao)`` using the cosmo requirements registered on
+    ``pk(k / qbao) - pknow(k / qbao)`` from the cosmology's spectra on
     a fine internal k grid, then damped by :math:`\exp(-(k\,\sigma_\mathrm{BAO})^2)`.
 
     Parameters
@@ -1199,10 +1251,11 @@ class DirectWiggleSplitSpectrum2Template(DirectSpectrum2Template):
         super().__post_init__(k=k, z=z, fiducial=fiducial, engine=engine,
                               with_now=with_now, only_now=only_now, cosmo=cosmo)
         self._k_fine = np.logspace(-3., 1., 2000)
-        self.cosmo.add_requirements({
-            'fourier.pk':     [{'of': 'delta_cb', 'z': self.z, 'k': self._k_fine}],
-            'fourier.pk_now': [{'of': 'delta_cb', 'engine': str(with_now), 'z': self.z, 'k': self._k_fine}],
-        })
+
+    def snap_flatten(self):
+        """Return :class:`DirectSpectrum2Template`'s, with the fine k grid of the wiggles in aux."""
+        children, aux = super().snap_flatten()
+        return children, aux + (self._k_fine,)
 
     def __call__(self):
         super().__call__()  # sets pk_dd, pknow_dd, f, sigma8, qpar, qper, etc.
@@ -1340,19 +1393,11 @@ class BAOTheory(Calculator):
     def __post_init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None, rs_drag=False, correction=_DEFAULT_RD_CORRECTION):
         from cosmoprimo import constants
         self._override_rs_drag = bool(rs_drag)
-        requirements = {
-            'background.efunc':                        [{'z': float(z)}],
-            'background.comoving_transverse_distance': [{'z': float(z)}],
-        }
-        if not self._override_rs_drag:
-            requirements['thermodynamics.rs_drag'] = None
         self._correction = {}
         for name, coefficients in (correction or {}).items():
             if len(coefficients) != 2:
                 raise ValueError(f'correction[{name!r}] must be (c_iso, c_ap), got {coefficients!r}')
             self._correction[name] = tuple(float(coefficient) for coefficient in coefficients)
-            requirements[f'params.{name}'] = None
-        self.cosmo.add_requirements(requirements)
         self.z = float(z)
         self._eta = float(eta)
         self._fiducial = _get_fiducial(fiducial)
@@ -1395,16 +1440,29 @@ class BAOTheory(Calculator):
         self.qap  = self.DH_over_DM / self._DH_over_DM_fid
         return self
 
+    def snap_flatten(self):
+        """Return the redshift, the DV exponent, the fiducial distance ratios, the correction coefficients and the fiducial values of the
+        parameters they multiply (children), and whether rs_drag is sampled (aux): the extractors of the tracers of a pipeline run as one
+        vmapped call in traced graphs (see :meth:`Calculator.snap_flatten`)."""
+        # The names of the corrected parameters are the keys of `_correction`, part of the children's structure.
+        children = (self.z, self._eta, self._DH_over_rd_fid, self._DM_over_rd_fid, self._DH_over_DM_fid, self._DV_over_rd_fid,
+                    self._correction, self._correction_fid)
+        return children, (self._override_rs_drag,)
+
+    def snap_unflatten(self, children):
+        (self.z, self._eta, self._DH_over_rd_fid, self._DM_over_rd_fid, self._DH_over_DM_fid, self._DV_over_rd_fid,
+         self._correction, self._correction_fid) = children
+
     def tree_flatten(self):
+        # The redshift is instance data, not part of the outputs' structure: extractors at two redshifts have outputs of one structure.
         return ([self.DH_over_rd, self.DM_over_rd, self.DH_over_DM, self.DV_over_rd, self.F_AP,
-                 self.qpar, self.qper, self.qiso, self.qap], {'z': self.z})
+                 self.qpar, self.qper, self.qiso, self.qap], {})
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
         (obj.DH_over_rd, obj.DM_over_rd, obj.DH_over_DM, obj.DV_over_rd, obj.F_AP,
          obj.qpar, obj.qper, obj.qiso, obj.qap) = children
-        obj.z = aux['z']
         return obj
 
 
@@ -1438,7 +1496,6 @@ class BAOPhaseShiftTheory(BAOTheory):
 
     def __post_init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None):
         super().__post_init__(z=z, eta=eta, fiducial=fiducial, cosmo=cosmo, correction=None)
-        self.cosmo.add_requirements({'params.N_eff': None})
         self._N_eff_fid = float(self._fiducial.N_eff)
 
     def __call__(self):
@@ -1447,6 +1504,15 @@ class BAOPhaseShiftTheory(BAOTheory):
         self.N_eff = self.cosmo.get('params.N_eff')
         self.baoshift = (self.N_eff * (self._N_eff_fid + a_nu)) / (self._N_eff_fid * (self.N_eff + a_nu))
         return self
+
+    def snap_flatten(self):
+        """Return :class:`BAOTheory`'s, with the fiducial N_eff in children."""
+        children, aux = super().snap_flatten()
+        return (children, self._N_eff_fid), aux
+
+    def snap_unflatten(self, children):
+        parent_children, self._N_eff_fid = children
+        super().snap_unflatten(parent_children)
 
     def tree_flatten(self):
         leaves, aux = super().tree_flatten()
@@ -1458,7 +1524,6 @@ class BAOPhaseShiftTheory(BAOTheory):
         (obj.DH_over_rd, obj.DM_over_rd, obj.DH_over_DM, obj.DV_over_rd, obj.F_AP,
          obj.qpar, obj.qper, obj.qiso, obj.qap,
          obj.N_eff, obj.baoshift) = children
-        obj.z = aux['z']
         return obj
 
 
@@ -1516,11 +1581,6 @@ class TurnOverTheory(Calculator):
     def __post_init__(self, z=1., eta=1./3., fiducial='DESI', cosmo=None):
         from cosmoprimo import constants
         self._k_fine = np.logspace(-3., 0., 2000)
-        self.cosmo.add_requirements({
-            'fourier.pk':                              [{'of': 'delta_cb', 'z': float(z), 'k': self._k_fine}],
-            'background.efunc':                        [{'z': float(z)}],
-            'background.comoving_transverse_distance': [{'z': float(z)}],
-        })
         self.z = float(z)
         self._eta = float(eta)
         self._fiducial = _get_fiducial(fiducial)
@@ -1553,15 +1613,23 @@ class TurnOverTheory(Calculator):
         self.qto = self.DV_times_kTO / self._DV_times_kTO_fid
         return self
 
+    def snap_flatten(self):
+        """Return the redshift, the DV exponent and the fiducial distance combinations (children), and the fine k grid (aux): the extractors
+        of the tracers of a pipeline run as one vmapped call in traced graphs (see :meth:`Calculator.snap_flatten`)."""
+        return (self.z, self._eta, self._DH_over_DM_fid, self._DV_times_kTO_fid), (self._k_fine,)
+
+    def snap_unflatten(self, children):
+        self.z, self._eta, self._DH_over_DM_fid, self._DV_times_kTO_fid = children
+
     def tree_flatten(self):
+        # The redshift is instance data, not part of the outputs' structure, as in BAOTheory.tree_flatten.
         return ([self.DH_over_DM, self.DV_times_kTO, self.kTO, self.pkTO_dd,
-                 self.qap, self.qto], {'z': self.z})
+                 self.qap, self.qto], {})
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
         obj.DH_over_DM, obj.DV_times_kTO, obj.kTO, obj.pkTO_dd, obj.qap, obj.qto = children
-        obj.z = aux['z']
         return obj
 
 
@@ -1638,14 +1706,6 @@ class ShapeFitTheory(BAOTheory):
         # k grid on which the no-wiggle power spectrum is requested: wide enough to bracket
         # the shifted pivot kp * s for any plausible rd / rd_fid ratio
         self._k_pivot_grid = np.geomspace(self._kp / 3., self._kp * 3., 100)
-        requirements = {
-            'fourier.pk_now': [{'of': 'delta_cb', 'engine': str(with_now), 'z': self.z, 'k': self._k_pivot_grid}],
-            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self.z}, {'of': 'theta_cb', 'z': self.z}],
-            'params.n_s': None,
-        }
-        if self._n_varied:
-            requirements['primordial.pk'] = [{'k': self._k_pivot_grid}]
-        self.cosmo.add_requirements(requirements)
         self._with_now = str(with_now)
         # Fiducial quantities
         fo = self._fiducial.get_fourier()
@@ -1699,6 +1759,17 @@ class ShapeFitTheory(BAOTheory):
 
         return self
 
+    def snap_flatten(self):
+        """Return :class:`BAOTheory`'s, with the pivot and the fiducial slope, tilt, amplitude and sound horizon (children), and the k grid
+        bracketing the pivot, the no-wiggle engine and the definition of the slope (aux)."""
+        children, aux = super().snap_flatten()
+        children = (children, self._kp, self._m_fid, self._n_fid, self._Ap_fid, self._f_sqrt_Ap_fid, self._rd_fid)
+        return children, aux + (self._k_pivot_grid, self._with_now, self._n_varied)
+
+    def snap_unflatten(self, children):
+        parent_children, self._kp, self._m_fid, self._n_fid, self._Ap_fid, self._f_sqrt_Ap_fid, self._rd_fid = children
+        super().snap_unflatten(parent_children)
+
     def tree_flatten(self):
         leaves, aux = super().tree_flatten()
         aux = dict(aux)
@@ -1713,7 +1784,6 @@ class ShapeFitTheory(BAOTheory):
         (obj.DH_over_rd, obj.DM_over_rd, obj.DH_over_DM, obj.DV_over_rd, obj.F_AP,
          obj.qpar, obj.qper, obj.qiso, obj.qap,
          obj.m, obj.n, obj.dm, obj.dn, obj.df, obj.f_sqrt_Ap, obj.Ap, obj.dA) = children
-        obj.z = aux['z']
         # Emulators written before this key existed carry no n_varied; they were all trained
         # in the default mode, so False is the correct fallback.
         obj._n_varied = bool(aux.get('n_varied', False))
@@ -1770,17 +1840,19 @@ class ScalingScalars(Calculator):
     def __post_init__(self, z=1., fiducial='DESI', engine='class', cosmo=None):
         from cosmoprimo import constants
         self.z = float(z)
-        self.cosmo.add_requirements({
-            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self.z}, {'of': 'theta_cb', 'z': self.z}],
-            'fourier.sigma_rz': [{'of': 'delta_cb', 'z': self.z, 'r': np.array(self._sigma_r_nodes)}],
-            'background.efunc': [{'z': self.z}],
-            'background.comoving_transverse_distance': [{'z': self.z}],
-        })
         self._fiducial = _get_fiducial(fiducial)
         self._DH_fid = float(constants.c / 1e3 / (100. * self._fiducial.efunc(self.z)))
         self._DM_fid = float(self._fiducial.comoving_transverse_distance(self.z))
         self._sigma8_fid = float(self._fiducial.get_fourier().sigma8_z(self.z, of='delta_cb'))
         self._h_fid = float(self._fiducial.h)
+
+    def snap_flatten(self):
+        """Return the redshift and the fiducial distances, sigma8 and h (children), and no aux: the providers of the tracers of a pipeline
+        run as one vmapped call in traced graphs (see :meth:`Calculator.snap_flatten`)."""
+        return (self.z, self._DH_fid, self._DM_fid, self._sigma8_fid, self._h_fid), ()
+
+    def snap_unflatten(self, children):
+        self.z, self._DH_fid, self._DM_fid, self._sigma8_fid, self._h_fid = children
 
     def __call__(self):
         from cosmoprimo import constants
@@ -1805,12 +1877,12 @@ class ScalingScalars(Calculator):
         self.sigma_mpc = self.sigma8 * jnp.sum(weights_target * sigma_r_values) / jnp.sum(weights_eight * sigma_r_values)
 
     def tree_flatten(self):
+        # the redshift is instance data, not part of the outputs' structure: providers at two redshifts have outputs of one structure
         children = [self.sigma_mpc, self.qpar, self.qper, self.f, self.f0, self.sigma8, self.fsigma8, self.sigma8_fid, self.h]
-        return children, {'z': self.z}
+        return children, {}
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
         obj.sigma_mpc, obj.qpar, obj.qper, obj.f, obj.f0, obj.sigma8, obj.fsigma8, obj.sigma8_fid, obj.h = children
-        obj.z = aux['z']
         return obj

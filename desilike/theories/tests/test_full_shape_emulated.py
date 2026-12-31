@@ -404,6 +404,59 @@ def test_folps_spectrum3_poles_emulated():
     _check(pipe_exact, pipe_emu, shift_param='b1p')
 
 
+def test_folps_emulated_pts_snap():
+    """The FOLPS pts of two tracers at two redshifts, deployed from their own emulators on the pipeline's cosmology, run as one snap group
+    (each emulator's coefficients and fiducial amplitude set in one vmapped prediction), and so do their tracers, with the unsnapped graph's
+    value and gradient."""
+    pytest.importorskip('folps')
+    from desilike.base import Likelihood
+    from desilike.context import override
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template
+    from desilike.theories.galaxy_clustering.full_shape import FOLPSPTSpectrum2Poles, FOLPSTracerSpectrum2Poles, get_physical_stochastic_settings
+
+    class SquaredSpectra(Likelihood):
+        """Minus the sum of the squared multipoles (in units of 1e4) of the tracers: what reads them downstream, the roots not being snapped."""
+
+        def __init__(self, theories):
+            self.theories = list(theories)
+
+        def __call__(self):
+            self.logpdf = -sum(jax.numpy.sum((theory.poles / 1e4)**2) for theory in self.theories)
+            return self.logpdf
+
+    cosmo = CosmoprimoCosmology(engine='eisenstein_hu')
+    theories = []
+    for tracer, z, nbar in [('LRG1', 0.5, 5e-4), ('ELG1', 1.1, 2e-4)]:
+        settings = get_physical_stochastic_settings(tracer[:3])
+        pt = FOLPSPTSpectrum2Poles(k=_K, ells=_ELLS, template=DirectSpectrum2Template(cosmo=cosmo, z=z))
+        theory = FOLPSTracerSpectrum2Poles(k=_K, ells=_ELLS, pt=pt, tracers=tracer, nbar=nbar, fsat=settings['fsat'], sigv=settings['sigv'])
+        # Over omega_cdm and omega_b, to keep the training small: a box of one parameter fails in the cosmology emulator the training
+        # embeds (cosmoprimo's Space, "Input must be 1- or 2-d"). With h varied, the emulator adds methods rescaling the nuisance parameters
+        # (`emulator_namespace`), which run together when they are the same (see test_snap.py in desilike/emulators/tests).
+        emulator = Emulator(pt, Space(bounds={'omega_cdm': (0.11, 0.13), 'omega_b': (0.021, 0.023)}))
+        emulator.train(budget=_EMU_ORDER)
+        replace(theory, pt, emulator.to_calculator(pt, cosmology='pipeline'))
+        theories.append(theory)
+    pipe = build(SquaredSpectra(theories))
+    groups = {type(plan['members'][0]).__name__: len(plan['members']) for plan in pipe._snap_plans}
+    assert groups.get('EmulatedFOLPSPTSpectrum2Poles') == 2 and groups.get('FOLPSTracerSpectrum2Poles') == 2, groups
+    emulator_plan = next(plan for plan in pipe._snap_plans if type(plan['members'][0]).__name__ == 'EmulatedFOLPSPTSpectrum2Poles')
+    assert any(stacked is not None for stacked in emulator_plan['children_stacked']), 'the coefficients differ'
+    # The tracers' parameters, different for the two tracers, and the emulated cosmological ones.
+    varied = pipe.params.select(varied=True)
+    values = {param.name: param.value + (0.1 if param.namespace == 'ELG1' else 0.) for param in varied if param.namespace in ('LRG1', 'ELG1')}
+    values.update(omega_cdm=0.125, omega_b=0.0222)
+    function = lambda values: pipe(values)
+    with override(pipe, snap=False):
+        reference_value = jax.jit(function)(values)
+        reference_gradient = jax.jit(jax.grad(function))(values)
+    assert np.allclose(jax.jit(function)(values), reference_value, rtol=1e-10, atol=0.)
+    gradient = jax.jit(jax.grad(function))(values)
+    for name in values:
+        assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-8, atol=1e-10 * np.abs(reference_value)), name
+
+
 if __name__ == '__main__':
     #test_kaiser_spectrum_emulated()
     #test_kaiser_correlation_emulated()

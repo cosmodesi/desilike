@@ -172,6 +172,165 @@ def _check_sensitivity(run, baseline, name, rtol=1e-6, atol=1e-8, **params_overr
                                    err_msg=f"{name}: jit result differs from eager for {param_name}")
 
 
+# ── snap ──────────────────────────────────────────────────────────────────────
+
+_SNAP_K = np.linspace(0.02, 0.2, 10)
+_SNAP_S = np.linspace(30., 150., 13)
+# The two tracers of the snap tests and their redshifts.
+_SNAP_REDSHIFTS = {'LRG1': 0.5, 'ELG1': 1.1}
+
+
+def _snap_smearing_kernel(kmu, vsmear):
+    """A redshift smearing kernel of one parameter, declared on it (``params``) on first use by `_snap_smearing`."""
+    return jax.numpy.exp(-jax.numpy.abs(kmu) * vsmear)
+
+
+def _snap_smearing(tracer):
+    """A redshift smearing of one parameter, with the same kernel function for every tracer: the snap aux data compare as JAX compares
+    aux data, a function equal to itself only. Each tracer has a parameter of its own, cloned from the kernel's declaration."""
+    from desilike.parameter import Parameter
+    from desilike.theories.galaxy_clustering.full_shape import RedshiftSmearing
+
+    if not hasattr(_snap_smearing_kernel, 'params'):
+        _snap_smearing_kernel.params = Parameter('vsmear', value=1., prior=dict(limits=[0., 20.]))
+    return RedshiftSmearing(fun=_snap_smearing_kernel, tracers=tracer)
+
+
+# The theory of each tracer from (module, tracer, template, stochastic settings), and the classes expected to run as snap groups.
+_SNAP_CASES = {
+    'kaiser': (lambda module, tracer, template, settings: module.KaiserTracerSpectrum2Poles(k=_SNAP_K, template=template, nbar=settings['nbar'],
+                                                                                            tracers=tracer),
+               ['KaiserTracerSpectrum2Poles', 'KaiserPTSpectrum2Poles']),
+    'kaiser_correlation': (lambda module, tracer, template, settings: module.KaiserTracerCorrelation2Poles(s=_SNAP_S, template=template, nbar=settings['nbar'],
+                                                                                                          tracers=tracer),
+                           ['KaiserTracerCorrelation2Poles', 'KaiserTracerSpectrum2Poles', 'KaiserPTSpectrum2Poles']),
+    'tns': (lambda module, tracer, template, settings: module.TNSTracerSpectrum2Poles(k=_SNAP_K, template=template, nbar=settings['nbar'], tracers=tracer),
+            ['TNSTracerSpectrum2Poles', 'TNSPTSpectrum2Poles']),
+    'tns_correlation': (lambda module, tracer, template, settings: module.TNSTracerCorrelation2Poles(s=_SNAP_S, template=template, nbar=settings['nbar'],
+                                                                                                    tracers=tracer),
+                        ['TNSTracerCorrelation2Poles', 'TNSTracerSpectrum2Poles', 'TNSPTSpectrum2Poles']),
+    'lpt': (lambda module, tracer, template, settings: module.LPTVelocileptorsTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers=tracer, **settings),
+            ['LPTVelocileptorsTracerSpectrum2Poles', 'LPTVelocileptorsPTSpectrum2Poles']),
+    'lpt_rsd_table': (lambda module, tracer, template, settings: module.LPTVelocileptorsTracerSpectrum2Poles(
+                          k=_SNAP_K, pt=module.LPTVelocileptorsRSDTablePTSpectrum2Poles(template=template), tracers=tracer, **settings),
+                      ['LPTVelocileptorsTracerSpectrum2Poles', 'LPTVelocileptorsRSDTablePTSpectrum2Poles']),
+    'lpt_correlation': (lambda module, tracer, template, settings: module.LPTVelocileptorsTracerCorrelation2Poles(s=_SNAP_S, template=template,
+                                                                                                                  tracers=tracer, **settings),
+                        ['LPTVelocileptorsTracerCorrelation2Poles', 'LPTVelocileptorsTracerSpectrum2Poles', 'LPTVelocileptorsPTSpectrum2Poles']),
+    'lpt_real_space': (lambda module, tracer, template, settings: module.LPTVelocileptorsRealSpaceSpectrum(
+                           pt=module.LPTVelocileptorsPTSpectrum2Poles(template=template, ells=(0,)), k=np.geomspace(0.01, 0.3, 10)),
+                       ['LPTVelocileptorsRealSpaceSpectrum', 'LPTVelocileptorsPTSpectrum2Poles']),
+    'rept': (lambda module, tracer, template, settings: module.REPTVelocileptorsTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers=tracer, **settings),
+             ['REPTVelocileptorsTracerSpectrum2Poles']),
+    'rept_correlation': (lambda module, tracer, template, settings: module.REPTVelocileptorsTracerCorrelation2Poles(s=_SNAP_S, template=template,
+                                                                                                                    tracers=tracer, **settings),
+                         ['REPTVelocileptorsTracerCorrelation2Poles', 'REPTVelocileptorsTracerSpectrum2Poles']),
+    'pybird': (lambda module, tracer, template, settings: module.PyBirdTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers=tracer, **settings),
+               ['PyBirdTracerSpectrum2Poles']),
+    'pybird_correlation': (lambda module, tracer, template, settings: module.PyBirdTracerCorrelation2Poles(s=_SNAP_S, template=template, tracers=tracer,
+                                                                                                          **settings),
+                           ['PyBirdTracerCorrelation2Poles']),
+    'redshift_smearing': (lambda module, tracer, template, settings: _snap_smearing(tracer), ['RedshiftSmearing']),
+    'folps': (lambda module, tracer, template, settings: module.FOLPSTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers=tracer, **settings),
+              ['FOLPSTracerSpectrum2Poles', 'FOLPSPTSpectrum2Poles']),
+    'folps_correlation': (lambda module, tracer, template, settings: module.FOLPSTracerCorrelation2Poles(s=_SNAP_S, template=template, tracers=tracer,
+                                                                                                        **settings),
+                          ['FOLPSTracerCorrelation2Poles', 'FOLPSTracerSpectrum2Poles', 'FOLPSPTSpectrum2Poles']),
+    'folps_bispectrum': (lambda module, tracer, template, settings: module.FOLPSTracerSpectrum3Poles(k=np.column_stack([_SNAP_K] * 2), template=template,
+                                                                                                    tracers=tracer, **settings),
+                         ['FOLPSTracerSpectrum3Poles', 'FOLPSPTSpectrum3Poles']),
+    'fkptjax': (lambda module, tracer, template, settings: module.FKPTJAXTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers=tracer, **settings),
+                ['FKPTJAXTracerSpectrum2Poles']),
+    'fkptjax_bispectrum': (lambda module, tracer, template, settings: module.FKPTJAXTracerSpectrum3Poles(k=np.column_stack([_SNAP_K] * 2), template=template,
+                                                                                                        tracers=tracer, **settings),
+                           ['FKPTJAXTracerSpectrum3Poles']),
+    # The standard basis: no amplitude ratio, no sigma8(z) of the cosmology.
+    'jaxeffort': (lambda module, tracer, template, settings: module.JAXEffortTracerSpectrum2Poles(k=_SNAP_K, z=_SNAP_REDSHIFTS[tracer], cosmo=template.cosmo,
+                                                                                                  tracers=tracer, **settings),
+                  ['JAXEffortTracerSpectrum2Poles', 'JAXEffortPTSpectrum2Poles']),
+    'geofptax': (lambda module, tracer, template, settings: module.GeoFPTAXTracerSpectrum3Poles(k=np.column_stack([_SNAP_K] * 2), template=template,
+                                                                                               tracers=tracer, nbar=settings['nbar']),
+                 ['GeoFPTAXTracerSpectrum3Poles', 'GeoFPTAXPTSpectrum2Poles']),
+}
+
+
+@pytest.mark.parametrize('case', list(_SNAP_CASES))
+def test_snap_tracers_match_unsnapped(case):
+    """Two tracers at two redshifts, with their own number densities and stochastic settings (and pts, templates), on one cosmology, run
+    as one vmapped call per class in traced graphs: the snap groups form, and the value and gradient are those of the unsnapped graph."""
+    from desilike.base import Likelihood, build
+    from desilike.context import override
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, full_shape
+    if case.startswith('lpt'):
+        # the JAX LPT lives on velocileptors' refactor-jax, not in its released versions
+        pytest.importorskip('velocileptors.LPT.lpt_rsd_jax')
+    if case.startswith('rept'):
+        pytest.importorskip('velocileptors')
+    if case.startswith('pybird'):
+        # the installed pybird imports `numpy.trapz`, removed in numpy 2: its import then fails, as in TestPyBird
+        pytest.importorskip('pybird.module')
+    if case.startswith(('folps', 'fkptjax')):
+        pytest.importorskip('folps')
+    package = case.split('_')[0]
+    if package in ('fkptjax', 'jaxeffort', 'geofptax'):
+        pytest.importorskip(package)
+
+    class SquaredOutputs(Likelihood):
+        """Minus the sum of the squared outputs of the calculators: what reads them downstream, the roots not being snapped."""
+
+        def __init__(self, calculators):
+            self.calculators = list(calculators)
+
+        def __call__(self):
+            self.logpdf = -sum(jax.numpy.sum(leaf**2) for calculator in self.calculators for leaf in jax.tree_util.tree_leaves(calculator.tree_flatten()[0]))
+            return self.logpdf
+
+    make_theory, expected_groups = _SNAP_CASES[case]
+    cosmo = CosmoprimoCosmology(engine='eisenstein_hu')
+    theories = []
+    for tracer, nbar in [('LRG1', 5e-4), ('ELG1', 2e-4)]:
+        z = _SNAP_REDSHIFTS[tracer]
+        settings = full_shape.get_physical_stochastic_settings(tracer[:3])
+        settings = {'nbar': nbar, 'fsat': settings['fsat'], 'sigv': settings['sigv']}
+        theories.append(make_theory(full_shape, tracer, DirectSpectrum2Template(cosmo=cosmo, z=z), settings))
+    pipe = build(SquaredOutputs(theories))
+    groups = {type(plan['members'][0]).__name__ for plan in pipe._snap_plans}
+    assert set(expected_groups) <= groups, groups
+    # The tracers' parameters (the cosmology's if they have none), different for the two tracers.
+    varied = pipe.params.select(varied=True)
+    names = [param.name for param in varied if param.namespace in ('LRG1', 'ELG1')] or [param.name for param in varied]
+    values = {name: pipe.params[name].value + (0.1 if name.startswith('ELG1.') else 0.) for name in names}
+    function = lambda values: pipe(values)
+    with override(pipe, snap=False):
+        reference_value = jax.jit(function)(values)
+        reference_gradient = jax.jit(jax.grad(function))(values)
+    assert np.allclose(jax.jit(function)(values), reference_value, rtol=1e-10, atol=0.)
+    gradient = jax.jit(jax.grad(function))(values)
+    for name in values:
+        assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-8, atol=1e-10 * np.abs(reference_value)), name
+
+
+def test_fkptjax_tables_built_in_jax_match_the_eager_builder():
+    """FKPTJAX builds its loop tables in JAX by default (traced, differentiated by JAX): its multipoles are those of fkptjax's eager
+    builder (evaluated outside JAX) to the latter's adaptive-step truncation, at a cosmology away from the fiducial one."""
+    pytest.importorskip('folps')
+    pytest.importorskip('fkptjax')
+    from desilike.base import build
+    from desilike.theories import CosmoprimoCosmology
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template, full_shape
+
+    values = {}
+    for use_jax_tables in [None, False]:
+        template = DirectSpectrum2Template(cosmo=CosmoprimoCosmology(engine='eisenstein_hu'), z=0.5)
+        tracer = full_shape.FKPTJAXTracerSpectrum2Poles(k=_SNAP_K, template=template, tracers='LRG1', use_jax_tables=use_jax_tables)
+        graph = build(tracer)
+        assert tracer.pt._is_external is (use_jax_tables is False)
+        values[use_jax_tables] = np.asarray(graph({'omega_cdm': 0.13, 'h': 0.65}))
+    scale = np.max(np.abs(values[False]), axis=-1, keepdims=True)  # per multipole
+    assert np.all(np.abs(values[None] - values[False]) < 5e-4 * scale)  # 6e-5 measured
+
+
 # ── Kaiser ────────────────────────────────────────────────────────────────────
 
 class TestKaiserPoles:
@@ -446,7 +605,7 @@ class TestREPTVelocileptors:
         (its own params and deps -- FixedSpectrum2Template has none free -- are
         unchanged), only the cheap JAX bias-combination step in the Tracer.
 
-        Note this caching is an eager-only optimization (base.py's _run_graph skips a
+        Note this caching is an eager-only optimization (graph.py's _run_graph skips a
         node when its own params are unchanged and no dep was called): jax.jit traces
         and re-embeds every node's pure_callback unconditionally, so a single
         jax.jit(pipe) re-runs REPT on every call regardless of which parameter changed
@@ -1757,13 +1916,13 @@ def test_compile_input():
         proxy = PrimordialCosmology.tree_unflatten(cosmo_ext_aux, cosmo_leaves)
         cosmo._results = proxy._results
 
-    # Compile the theory FIRST: the template registers what it needs from the cosmology in its
-    # `__post_init__`, which runs at build, so before this `cosmo._requirements` holds nothing
-    # of what the theory reads -- and cosmo_ext would then be asked for none of it, leaving the
-    # proxy to fill the spectra with its zero placeholders and the poles to come out NaN.
+    # Compile the theory FIRST: the build registers on the cosmology what the template reads from it,
+    # so before this `cosmo._requirements` holds nothing of what the theory reads -- and cosmo_ext
+    # would then be asked for none of it, leaving the proxy to fill the spectra with its zero
+    # placeholders and the poles to come out NaN.
     pipe = build(theory, input=input_fn)
 
-    # Register on cosmo_ext the requirements that the template registered on cosmo.
+    # Register on cosmo_ext the requirements that the build registered on cosmo.
     # Conversion: cosmo._requirements format  →  add_requirements dict format.  A spec carries a
     # coordinate only when it was registered with one (`params.*` has neither z nor k).
     ext_reqs = {}
@@ -1776,7 +1935,7 @@ def test_compile_input():
             entries.extend({**base, 'z': float(z_val)} for z_val in spec['z'])
         else:
             entries.append(base)
-    cosmo_ext.update(requirements=ext_reqs)
+    cosmo_ext.add_requirements(ext_reqs)
 
     # Compile cosmo_ext: output is the flat list of JAX leaves
     # [param_marker, results_0, results_1, ...].

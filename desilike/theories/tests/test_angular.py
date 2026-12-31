@@ -38,6 +38,10 @@ class TestLimber:
         # df_K/dK = -chi^3 / 6 at K = 0
         assert np.isclose(jax.grad(lambda curvature: comoving_transverse_distance(1000., curvature))(0.), -1000.**3 / 6., rtol=1e-12)
         assert np.isfinite(jax.grad(lambda curvature: comoving_transverse_distance(1000., curvature))(1e-7))
+        # df_K/dchi = 1 in flat space, also past chi ~ 710 Mpc/h, where the closed form at the placeholder curvature overflowed and the
+        # branch not taken made the reverse-mode gradient NaN (it carries h and omega in every C_ell x CMB-lensing likelihood)
+        for chi_value in [1000., 9000.]:
+            assert jax.grad(lambda chi: comoving_transverse_distance(chi, 0.))(chi_value) == 1.
 
     def test_cmb_lensing_kernel(self):
         """The geometric kernel chi (chi_star - chi) / chi_star in flat space: zero at the observer and at last scattering, chi_star / 4 at
@@ -352,6 +356,118 @@ class TestKappaGalaxyLPT:
             np.testing.assert_allclose(np.asarray(pipe(nuisance | {'LRG.b3': 2.})) - reference, 2. * shift, rtol=1e-6, atol=1e-8 * np.max(np.abs(reference)))
 
 
+# The classes that each snap test below asserts run snapped (desilike/tests/test_snap_coverage.py checks that every class that snaps is in one).
+_SNAP_GROUPS = {'bases': ['KappaGalaxyBasis', 'KappaGalaxySpectrum'], 'magnification': ['MagnificationSpectrum', 'KappaGalaxyBasis', 'KappaGalaxySpectrum'],
+                'galaxy_galaxy': ['GalaxyGalaxyBasis', 'GalaxyGalaxySpectrum'], 'kappa_kappa': ['KappaKappaSpectrum'],
+                'lensing_response': ['LensingResponseCorrectedSpectrum']}
+
+
+def test_bases_of_two_bins_run_snapped():
+    """The C_ell^kg bases of two redshift bins (their n(z), effective redshifts and fiducial normalizations batched), on one cosmology
+    read at their own redshifts, run as one vmapped call in traced graphs, as their spectra: the unsnapped graph's value and gradient."""
+    from desilike.base import Likelihood, build
+    from desilike.context import override
+    from desilike.theories.angular.spectra import KappaGalaxySpectrum
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    class SquaredSpectra(Likelihood):
+        """Minus the sum of the squared spectra (in units of 1e-7): what reads the bins downstream, the roots not being snapped."""
+
+        def __init__(self, spectra):
+            self.spectra = list(spectra)
+
+        def __call__(self):
+            self.logpdf = -sum(jnp.sum((spectrum.spectrum / 1e-7)**2) for spectrum in self.spectra)
+            return self.logpdf
+
+    cosmo = CosmoprimoCosmology(engine='camb', fiducial='DESI')
+    spectra = [KappaGalaxySpectrum(ell=ELL_KG[:400], z=Z_NZ, nz=np.exp(-0.5 * ((Z_NZ - zeff) / 0.1)**2) * (Z_NZ[0] < Z_NZ) * (Z_NZ[-1] > Z_NZ),
+                                   zeff=zeff, cosmo=cosmo, model='linear', magnification=False, tracers=f'LRG{bin_idx + 1:d}')
+               for bin_idx, zeff in enumerate([0.7, 0.8])]
+    pipe = build(SquaredSpectra(spectra))
+    assert sorted(type(plan['members'][0]).__name__ for plan in pipe._snap_plans) == sorted(_SNAP_GROUPS['bases'])
+    biases = {'LRG1.b1': 2., 'LRG2.b1': 1.8, 'LRG1.alphaa': 1., 'LRG2.alphaa': -1., 'LRG1.alphax_eps': 0.5, 'LRG2.alphax_eps': 0.2}
+    function = lambda values: pipe(values)
+    with override(pipe, snap=False):
+        reference_value = jax.jit(function)(biases)
+        reference_gradient = jax.jit(jax.grad(function))(biases)
+    assert np.allclose(jax.jit(function)(biases), reference_value, rtol=1e-12, atol=0.)
+    gradient = jax.jit(jax.grad(function))(biases)
+    for name in biases:
+        assert np.allclose(gradient[name], reference_gradient[name], rtol=1e-10, atol=1e-12 * np.abs(reference_value)), name
+
+
+def _assert_snap_matches_unsnapped(spectra, expected_groups, values, rtol=1e-12):
+    """Minus the sum of the squared ``spectrum`` of *spectra* (in units of 1e-7: what reads them downstream, the roots not being snapped):
+    the snap groups *expected_groups* form, and the value and gradient at *values* are those of the unsnapped graph, the value to relative
+    *rtol*, the gradient to 100 times it."""
+    from desilike.base import Likelihood, build
+    from desilike.context import override
+
+    class SquaredSpectra(Likelihood):
+
+        def __init__(self, spectra):
+            self.spectra = list(spectra)
+
+        def __call__(self):
+            self.logpdf = -sum(jnp.sum((spectrum.spectrum / 1e-7)**2) for spectrum in self.spectra)
+            return self.logpdf
+
+    pipe = build(SquaredSpectra(spectra))
+    groups = {type(plan['members'][0]).__name__ for plan in pipe._snap_plans}
+    assert set(expected_groups) <= groups, groups
+    function = lambda values: pipe(values)
+    with override(pipe, snap=False):
+        reference_value = jax.jit(function)(values)
+        reference_gradient = jax.jit(jax.grad(function))(values) if values else {}
+    assert np.allclose(jax.jit(function)(values), reference_value, rtol=rtol, atol=0.)
+    gradient = jax.jit(jax.grad(function))(values) if values else {}
+    for name in values:
+        assert np.allclose(gradient[name], reference_gradient[name], rtol=100 * rtol, atol=rtol * np.abs(reference_value)), name
+
+
+def test_magnification_spectra_of_two_bins_run_snapped():
+    """The magnification spectra of two redshift bins (their n(z), bounds, normalizations and redshift nodes with their spline basis
+    batched) run as one vmapped call in traced graphs, as the bases and spectra reading them: the unsnapped graph's value and gradient."""
+    from desilike.theories.angular.spectra import KappaGalaxySpectrum
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    cosmo = CosmoprimoCosmology(engine='camb', fiducial='DESI')
+    spectra = [KappaGalaxySpectrum(ell=ELL_KG[:400], z=Z_NZ, nz=np.exp(-0.5 * ((Z_NZ - zeff) / 0.1)**2) * (Z_NZ[0] < Z_NZ) * (Z_NZ[-1] > Z_NZ),
+                                   zeff=zeff, cosmo=cosmo, model='linear', magnification=True, tracers=f'LRG{bin_idx + 1:d}')
+               for bin_idx, zeff in enumerate([0.7, 0.8])]
+    biases = {'LRG1.b1': 2., 'LRG2.b1': 1.8, 'LRG1.s_mu': 0.4, 'LRG2.s_mu': 0.6, 'LRG1.alphaa': 1., 'LRG2.alphaa': -1., 'LRG1.alphax_eps': 0.5,
+              'LRG2.alphax_eps': 0.2}
+    _assert_snap_matches_unsnapped(spectra, _SNAP_GROUPS['magnification'], biases)
+
+
+def test_galaxy_galaxy_spectra_of_two_bins_run_snapped():
+    """The C_ell^gg of two redshift bins (their n(z), effective redshifts and fiducial normalizations batched), on one cosmology, run as one
+    vmapped call per class in traced graphs, the bases as the spectra: the unsnapped graph's value and gradient."""
+    # C_ell^gg has the LPT model only, on velocileptors' JAX LPT
+    pytest.importorskip('velocileptors.LPT.lpt_rsd_jax')
+    from desilike.theories.angular.spectra import GalaxyGalaxySpectrum
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    cosmo = CosmoprimoCosmology(engine='camb', fiducial='DESI')
+    spectra = [GalaxyGalaxySpectrum(ell=ELL_KG[:400], z=Z_NZ, nz=np.exp(-0.5 * ((Z_NZ - zeff) / 0.1)**2) * (Z_NZ[0] < Z_NZ) * (Z_NZ[-1] > Z_NZ),
+                                    zeff=zeff, cosmo=cosmo, model='lpt', magnification=False, tracers=f'LRG{bin_idx + 1:d}')
+               for bin_idx, zeff in enumerate([0.7, 0.8])]
+    biases = {'LRG1.b1': 2., 'LRG2.b1': 1.8, 'LRG1.b2': 0.3, 'LRG2.b2': -0.2, 'LRG1.bs': -0.1, 'LRG2.bs': 0.1}
+    # the LPT tables round differently when batched: 4e-11 relative on the value
+    _assert_snap_matches_unsnapped(spectra, _SNAP_GROUPS['galaxy_galaxy'], biases, rtol=1e-9)
+
+
+def test_kappa_kappa_spectra_run_snapped():
+    """Two C_L^kk of the same settings on one cosmology (as two CMB-lensing likelihoods) run as one vmapped call in traced graphs, of
+    nothing batched: the unsnapped graph's value."""
+    from desilike.theories.angular.spectra import KappaKappaSpectrum
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    cosmo = CosmoprimoCosmology(engine='camb', fiducial='DESI')
+    _assert_snap_matches_unsnapped([KappaKappaSpectrum(ell=ELL[:400], cosmo=cosmo) for _ in range(2)], _SNAP_GROUPS['kappa_kappa'], {})
+
+
 RESPONSE_ELL = np.arange(2., 42.)
 RESPONSE_SHAPE = 1e-7 / (RESPONSE_ELL + 10.)
 
@@ -443,16 +559,13 @@ def test_lensing_response_corrected_spectrum_sampled():
     lensed = {name: scale * 1e-10 / (ells + 20.)**2 for name, scale in zip(['tt', 'ee', 'bb', 'te'], [1., 0.03, 1e-4, 0.1])}
 
     class PrimaryCMB(Calculator):
-        """Stands for the cosmology: lensed C_ell (TT, EE, BB, TE) scaled by a parameter, and the requirements registered."""
+        """Stands for the cosmology: lensed C_ell (TT, EE, BB, TE) scaled by a parameter."""
 
         def __init__(self, serves_bb=True):
             self.cmb_amplitude = Parameter('cmb_amplitude', value=1., prior=dict(dist='uniform', limits=[0.5, 1.5]))
 
         def __post_init__(self, serves_bb=True):
-            self.requirements, self._serves_bb = {}, serves_bb
-
-        def add_requirements(self, requirements):
-            self.requirements.update(requirements)
+            self._serves_bb = serves_bb
 
         def __call__(self):
             self.lensed_cl = {name: self.cmb_amplitude.value * jnp.asarray(values) for name, values in lensed.items() if name != 'bb' or self._serves_bb}
@@ -490,7 +603,6 @@ def test_lensing_response_corrected_spectrum_sampled():
     theory = LensingResponseCorrectedSpectrum(theory=_scaled_spectrum(), mode='sampled', cosmo=cosmo, legs=2, calibration=calibration,
                                               polarization_efficiency=efficiency, **arrays)
     graph = build(theory)
-    assert cosmo.requirements == {'harmonic.lensed_cl': [{'ellmax': ellmax}]}
     assert {'amplitude', 'cmb_amplitude', 'A_planck', 'a_act_planck_cal', 'A_act', 'P_act'} <= set(get_params(theory).names())
 
     def expected(amplitude, cmb_amplitude, A_planck, a_act_planck_cal, P_act):
@@ -517,7 +629,6 @@ def test_lensing_response_corrected_spectrum_sampled():
     graph = build(theory)
     delta = np.einsum('sLi,si->L', response_derivatives, 0.97 * stacked[:, primary_ells]) - arrays['response_offset']
     np.testing.assert_allclose(np.asarray(graph({'amplitude': 1.1, 'cmb_amplitude': 0.97})), (1. + delta) * 1.1 * shape, rtol=1e-12, atol=0.)
-    assert theory.cosmo.requirements == {'harmonic.lensed_cl': [{'ellmax': int(primary_ells.max())}]}
     # a cosmology serving no BB: fine with the BB blocks zeroed (C3's primary_bb='none'), an error when one weights BB
     no_bb = {name: np.array(value) for name, value in arrays.items()}
     for name in ['response_derivatives', 'n1_primary_derivatives']:
@@ -530,3 +641,23 @@ def test_lensing_response_corrected_spectrum_sampled():
     np.testing.assert_allclose(np.asarray(graph({'amplitude': 1.1, 'cmb_amplitude': 0.97})), (1. + delta)**2 * 1.1 * shape + n1, rtol=1e-12, atol=0.)
     with pytest.raises(KeyError, match='bb'):
         build(LensingResponseCorrectedSpectrum(theory=_scaled_spectrum(), mode='sampled', cosmo=PrimaryCMB(serves_bb=False), legs=2, **arrays))()
+
+
+def test_lensing_response_corrected_spectra_run_snapped():
+    """Two corrected spectra (mode 'marginalized') of different correction arrays, over one uncorrected spectrum, run as one vmapped call
+    in traced graphs, the arrays batched: the unsnapped graph's value and gradient."""
+    from desilike.theories.angular.spectra import LensingResponseCorrectedSpectrum
+
+    rng = np.random.default_rng(6)
+    nmodes = 5
+    # One uncorrected spectrum, read as is by both: `_scaled_spectrum` defines its class at each call, and dependencies of different
+    # classes keep the members apart.
+    theory = _scaled_spectrum()
+    spectra = []
+    for _ in range(2):
+        arrays = dict(factor=1. + 1e-3 * rng.standard_normal(RESPONSE_ELL.size), column_factor=1. + 1e-3 * rng.standard_normal(RESPONSE_ELL.size),
+                      fractional=1e-2 * rng.standard_normal((RESPONSE_ELL.size, nmodes)), offset=1e-10 * rng.standard_normal(RESPONSE_ELL.size),
+                      additive=1e-10 * rng.standard_normal((RESPONSE_ELL.size, nmodes)))
+        spectra.append(LensingResponseCorrectedSpectrum(theory=theory, **arrays))
+    values = {'amplitude': 1.1, 'primary_cmb_modes': rng.standard_normal(nmodes)}
+    _assert_snap_matches_unsnapped(spectra, _SNAP_GROUPS['lensing_response'], values)

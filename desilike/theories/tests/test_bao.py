@@ -2,6 +2,7 @@
 
 import numpy as np
 import jax
+import jax.numpy as jnp
 import pytest
 
 
@@ -550,3 +551,65 @@ class TestResummedBAOWigglesPoles:
         bb_param = next(p for p in _varied(theory) if p.basename.startswith('al'))
         r1 = _eval(theory, 'poles', **{bb_param.name: 1.})
         assert not np.allclose(r0, r1), "broadband param had no effect"
+
+
+# ── snap ──────────────────────────────────────────────────────────────────────
+
+_SNAP_THEORIES = ['DampedBAOWigglesPTSpectrum2Poles', 'ResummedBAOWigglesPTSpectrum2Poles', 'DampedBAOWigglesTracerSpectrum2Poles',
+                  'ResummedBAOWigglesTracerSpectrum2Poles', 'DampedBAOWigglesPTCorrelation2Poles', 'ResummedBAOWigglesPTCorrelation2Poles',
+                  'DampedBAOWigglesTracerCorrelation2Poles', 'ResummedBAOWigglesTracerCorrelation2Poles']
+
+
+@pytest.mark.parametrize('name', _SNAP_THEORIES)
+def test_snap_matches_unsnapped(name):
+    """The theories of two tracers at two redshifts, on one cosmology (their templates' outputs, AP distortions included, smoothing radii,
+    shot noises, damping scales and kernel broadband matrices differing) run as one vmapped call in traced graphs, with their pts: the
+    unsnapped graph's value and gradient."""
+    from desilike.base import Likelihood, build, get_params
+    from desilike.context import override
+    from desilike.theories import galaxy_clustering
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    class SquaredPoles(Likelihood):
+        """Minus the sum of the squared poles: what reads the theories downstream, the roots not being snapped."""
+
+        def __init__(self, theories):
+            self.theories = list(theories)
+
+        def __call__(self):
+            self.logpdf = -sum(jnp.sum(theory.poles**2) for theory in self.theories)
+            return self.logpdf
+
+    cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+    cls = getattr(galaxy_clustering, name)
+    theories = []
+    for tracer, z, smoothing_radius in [('LRG1', 0.5, 15.), ('LRG2', 0.8, 30.)]:
+        template = DirectSpectrum2Template(z=z, engine='eisenstein_hu', cosmo=cosmo)
+        options = dict(template=template, tracers=tracer, mode='reciso', smoothing_radius=smoothing_radius)
+        if 'Resummed' in name:
+            options['shotnoise'] = 100. * smoothing_radius
+        if 'PTCorrelation' in name:
+            theory = cls(s=np.linspace(50., 150., 51), pt=cls._default_pt_cls(**options))
+        elif 'Correlation' in name:
+            theory = cls(s=np.linspace(50., 150., 51), broadband='pcs', **options)
+        elif 'Tracer' in name:
+            theory = cls(k=np.linspace(0.02, 0.2, 40), broadband='pcs', **options)
+        else:
+            theory = cls(k=np.linspace(0.02, 0.2, 40), **options)
+        theories.append(theory)
+    likelihood = SquaredPoles(theories)
+    pipe = build(likelihood)
+    snapped = {type(plan['members'][0]).__name__ for plan in pipe._snap_plans}
+    expected = {name} | {getattr(cls, attr).__name__ for attr in ('_default_pt_cls', '_default_tracer_cls') if getattr(cls, attr, None) is not None}
+    assert expected <= snapped, snapped
+    values = {param.name: param.value * (1. + 0.01 * np.sin(param_idx + 1.)) if param.value else 0.01 * np.sin(param_idx + 1.)
+              for param_idx, param in enumerate(get_params(likelihood)) if param.varied}
+    function = lambda values: pipe(values)
+    with override(pipe, snap=False):
+        reference_value = jax.jit(function)(values)
+        reference_gradient = jax.jit(jax.grad(function))(values)
+    np.testing.assert_allclose(jax.jit(function)(values), reference_value, rtol=1e-10)
+    gradient = jax.jit(jax.grad(function))(values)
+    for param_name in values:
+        np.testing.assert_allclose(gradient[param_name], reference_gradient[param_name], rtol=1e-8, atol=1e-12 * np.abs(reference_value), err_msg=param_name)

@@ -20,21 +20,18 @@ TNSTracerCorrelation2Poles
 import os
 import warnings
 
-import itertools
-import contextlib
 import functools
 
 import numpy as np
 from scipy import constants
 import jax
 import jax.numpy as jnp
-import interpax
+from cosmoprimo.jax import interp1d
 
 from ...base import Calculator, get_params
-from cosmoprimo.emulators.tools.utils import cardinal_cubic_weights, lagrange_weights
+from cosmoprimo.emulators.tools.utils import lagrange_weights
 from ...parameter import Parameter, Constraint, VariableCollection, training_range_constraints, range_distance
-from ..primordial_cosmology import (CosmoprimoCosmology, ACECosmology, _get_fiducial, _interp_loglog,
-                                   _sigma_tophat, _resample_dilated)
+from ..primordial_cosmology import CosmoprimoCosmology, ACECosmology, _get_fiducial, _interp_loglog, _resample_dilated
 from .bao import ProjectToPoles, SpectrumToCorrelation
 from .template import DirectSpectrum2Template, _ap_k_mu
 from ...emulators.api import CalculatorEmulator, DERIVED
@@ -44,30 +41,6 @@ from ..angular.limber import cubic_spline
 #: training outputs that the transforms consume and never emit, so they are neither emulated nor pytree children of the pt.
 ANCHOR = 'anchor.'
 from ._multitracer import propose_params_multitracer, assign_params
-
-
-@contextlib.contextmanager
-def _pybird_jax():
-    """Assemble pybird's biased spectra on JAX arrays.
-
-    pybird takes its array library from ``pybird.module`` at import time, and numpy is what
-    desilike wants for all of it but this step: the PT tables are built once, per instance,
-    while the bias assembly sees traced parameters and would raise
-    TracerArrayConversionError on ``array(...)``.  pybird's own switch
-    (``pybird.config.set_jax_enabled``) is global and would put the table construction --
-    FFTLog, resummation -- in JAX too, which costs minutes per build.  These are the three
-    array functions ``setBias``, ``setreducePslb`` and ``setreduceCflb`` call.
-    """
-    import pybird.bird as bird_module
-    names = ('array', 'einsum', 'zeros_like')
-    saved = {name: getattr(bird_module, name) for name in names}
-    for name in names:
-        setattr(bird_module, name, getattr(jnp, name))
-    try:
-        yield
-    finally:
-        for name, value in saved.items():
-            setattr(bird_module, name, value)
 
 
 def _import_folps():
@@ -127,6 +100,12 @@ class RedshiftSmearing(Calculator):
         fun.params = Parameter('vsmear', value=0., prior=dict(limits=[0., 20.]))
 
     A kernel without ``params`` is fixed and adds nothing to the theory.
+
+    Tracers snapped together (run as one vmapped call, see :class:`~desilike.base.CompiledGraph`) all carry a kernel or none, since
+    one ``__call__`` runs for all of them: a smeared tracer runs apart from unsmeared ones. The kernels of tracers snapped together
+    are the same function object (each tracer gets parameters of its own, cloned from ``fun.params``): a function is equal to itself
+    only, as JAX compares aux data. To batch a smeared tracer with unsmeared ones, give those the same kernel with its parameters fixed
+    where :math:`D = 1`, e.g. ``vsmear = 0`` above: their spectra are then multiplied by exactly 1.
     """
     def __init__(self, fun=None, tracers=None, params=None):
         # Nodes (Parameters) and their update() live in __init__.
@@ -157,6 +136,11 @@ class RedshiftSmearing(Calculator):
     def apply(self, kmu):
         """Return :math:`D(k\\mu)`. Call from a dependent's ``__call__``, so values stay traced."""
         return self._fun(kmu, *self.values)
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters only. The kernel function, which its dependents read, is compared as
+        # the aux of its outputs: by identity.
+        return (), ()
 
     def tree_flatten(self):
         return [self.values], {'fun': self._fun}
@@ -356,10 +340,6 @@ def _velocileptors_combine_bias_terms_spectrum2_poles(pktable, pars, nd=1e-4):
     return jnp.sum(pktable * bias_monomials, axis=-1)
 
 
-def _weights_trapz(x):
-    return np.concatenate([[x[1] - x[0]], x[2:] - x[:-2], [x[-1] - x[-2]]]) / 2.
-
-
 # ── TNS perturbation theory ───────────────────────────────────────────────────
 
 def tns_kernels(k, q, wq):
@@ -427,9 +407,9 @@ def tns_pt(k, q, wq, pk_q, kernel13_d, kernel13_t, kernel_a):
     x = q / k
 
     # GL quadrature over mu in [0, 1] (symmetric half of [-1, 1]).
-    _xf, _wf = np.polynomial.legendre.leggauss(20)
-    mus = _xf[10:]
-    wmus = (_wf[10:] + _wf[9::-1]) / 2.
+    gauss_nodes, gauss_weights = np.polynomial.legendre.leggauss(20)
+    mus = gauss_nodes[10:]
+    wmus = (gauss_weights[10:] + gauss_weights[9::-1]) / 2.
 
     pk_k = jnp.interp(k11, q, pk_q)
 
@@ -483,8 +463,10 @@ def tns_pt(k, q, wq, pk_q, kernel13_d, kernel13_t, kernel_a):
         _B[7] = wmu * jnp.sum(- 3. * x**2 * (mu**2 - 1.)**2 * (6. - 5. * x**2 - 30. * x * mu + 35. * x**2 * mu**2) / xmu / 16. * jq_pk_q_pk_kq, axis=-1)
         _B[8] = wmu * jnp.sum(x * (4. * mu * (3. - 5. * mu**2) + x * (3. - 30. * mu**2 + 35. * mu**4)) / 8. * jq_pk_q_pk_kq, axis=-1)
         _B[9] = wmu * jnp.sum(x * (-8. * mu + x * (-12. + 36. * mu**2 + 12. * x * mu * (3. - 5. * mu**2) + x**2 * (3. - 30. * mu**2 + 35. * mu**4))) / xmu / 8. * jq_pk_q_pk_kq, axis=-1)
-        _B[10] = wmu * jnp.sum(3. * x * (mu**2 - 1.) * (-8. * mu + x * (-12. + 60. * mu**2 + 20. * x * mu * (3. - 7. * mu**2) + 5. * x**2 * (1. - 14. * mu**2 + 21. * mu**4))) / xmu / 16. * jq_pk_q_pk_kq, axis=-1)
-        _B[11] = wmu * jnp.sum(x * (8. * mu * (-3. + 5. * mu**2) - 6. * x * (3. - 30. * mu**2 + 35. * mu**4) + 6. * x**2 * mu * (15. - 70. * mu**2 + 63 * mu**4) + x**3 * (5. - 21. * mu**2 * (5. - 15. * mu**2 + 11. * mu**4))) / xmu / 16. * jq_pk_q_pk_kq, axis=-1)
+        _B[10] = wmu * jnp.sum(3. * x * (mu**2 - 1.) * (-8. * mu + x * (-12. + 60. * mu**2 + 20. * x * mu * (3. - 7. * mu**2)
+                                                           + 5. * x**2 * (1. - 14. * mu**2 + 21. * mu**4))) / xmu / 16. * jq_pk_q_pk_kq, axis=-1)
+        _B[11] = wmu * jnp.sum(x * (8. * mu * (-3. + 5. * mu**2) - 6. * x * (3. - 30. * mu**2 + 35. * mu**4) + 6. * x**2 * mu * (15. - 70. * mu**2 + 63 * mu**4)
+                                    + x**3 * (5. - 21. * mu**2 * (5. - 15. * mu**2 + 11. * mu**4))) / xmu / 16. * jq_pk_q_pk_kq, axis=-1)
         return jnp.stack([_pk_b2d, _pk_bs2d, _pk_b2t, _pk_bs2t, _sig3sq, _pk_b22, _pk_b2s2, _pk_bs22, _pk22_dd, _pk22_dt, _pk22_tt] + list(_A) + _B)
 
     res = jnp.sum(jax.vmap(get_terms)(mus, wmus), axis=0)
@@ -556,6 +538,11 @@ class KaiserPTSpectrum2Poles(Calculator):
             'pk_tt': self._to_poles(f**2 * muap**4 * pkt),
         }
         self.table['pk11'] = self.table['pk_dd']
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the template's outputs and the k and mu grids and multipole
+        # projection, which must be the same.
+        return (), (self.k, self._mu, self._to_poles)
 
     def tree_flatten(self):
         return ([self.table['pk_dd'], self.table['pk_dt'], self.table['pk_tt']],
@@ -647,6 +634,14 @@ class KaiserTracerSpectrum2Poles(Calculator):
             self.poles = self.b1**2 * pk_dd + 2. * self.b1 * pk_dt + pk_tt + sn
         return self.poles
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs, the multipoles and whether it is a cross spectrum,
+        # which must be the same, and the number density, which may differ.
+        return (self._nbar,), (self.ells, isinstance(self.b1, tuple))
+
+    def snap_unflatten(self, children):
+        self._nbar, = children
+
     def tree_flatten(self):
         # `k` and `ells` in aux, as the pt classes already do: they decide what `poles` means,
         # and an emulated instance is reconstructed from exactly this -- a bare `to_calculator()`
@@ -705,6 +700,10 @@ class KaiserTracerCorrelation2Poles(Calculator):
     def __call__(self):
         self.poles = self._to_correlation(self.pt.poles)
         return self.poles
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the spectrum's outputs and the Hankel transform, which must be the same.
+        return (), (self._to_correlation,)
 
     def tree_flatten(self):
         return [self.poles], None
@@ -771,7 +770,8 @@ class TNSPTSpectrum2Poles(Calculator):
         # Non-node setup only (the template node already ran __post_init__ via update()).
         self._fog = str(fog)
         q = self.template.k
-        wq = _weights_trapz(q)
+        # Trapezoidal integration weights on the template's (non-uniform) k grid.
+        wq = np.concatenate([[q[1] - q[0]], q[2:] - q[:-2], [q[-1] - q[-2]]]) / 2.
         self._k11 = np.linspace(self.k[0] * 0.7, self.k[-1] * 1.3, int(len(self.k) * 1.6 + 0.5))
         self._q = q
         self._wq = wq
@@ -790,10 +790,10 @@ class TNSPTSpectrum2Poles(Calculator):
             damping = jnp.exp(-(self.sigmav * kap * muap)**2)
 
         tns_result = tns_pt(self._k11, self._q, self._wq, self.template.pk_dd, *self._kernels)
-        table = jnp.concatenate([x[None, :] for x in tns_result[:-2]] + tns_result[-2:], axis=0)
+        table = jnp.concatenate([row[None, :] for row in tns_result[:-2]] + tns_result[-2:], axis=0)
         # table shape: (29, n_k11); interpolate and apply AP + FoG.
         kap_flat = jnp.log10(jnp.ravel(kap))
-        table_interp = interpax.interp1d(kap_flat, jnp.log10(self._k11), table.T, method='cubic', extrap=True)
+        table_interp = interp1d(kap_flat, jnp.log10(self._k11), table.T, method='cubic')
         table = jac * damping * jnp.moveaxis(jnp.reshape(table_interp, kap.shape + (29,)), [0, 1], [1, 2])
         # table shape: (29, n_k, n_mu)
 
@@ -819,8 +819,13 @@ class TNSPTSpectrum2Poles(Calculator):
         self.table['A'] = A_poles
         self.table['B'] = B_poles
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the template's outputs and build-time constants (the k and mu
+        # grids, the loop kernels on the template's k grid, the damping kernel name, the multipole projection), which must be the same.
+        return (), (self.k, self._mu, self._fog, self._k11, self._q, self._wq, self._kernels, self._to_poles)
+
     def tree_flatten(self):
-        return [self.table[n] for n in _TNS_TABLE_NAMES], {'k': self.k, 'ells': self.ells}
+        return [self.table[name] for name in _TNS_TABLE_NAMES], {'k': self.k, 'ells': self.ells}
 
     @classmethod
     def tree_unflatten(cls, aux, children):
@@ -918,6 +923,14 @@ class TNSTracerSpectrum2Poles(Calculator):
         self.poles += self.pt.table['A'][2] + self.pt.table['B'][2]
         return self.poles
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs and the multipoles, which must be the same, and the
+        # number density, which may differ.
+        return (self._nbar,), (self.ells,)
+
+    def snap_unflatten(self, children):
+        self._nbar, = children
+
     def tree_flatten(self):
         return [self.poles], None
 
@@ -973,6 +986,10 @@ class TNSTracerCorrelation2Poles(Calculator):
     def __call__(self):
         self.poles = self._to_correlation(self.pt.poles)
         return self.poles
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the spectrum's outputs and the Hankel transform, which must be the same.
+        return (), (self._to_correlation,)
 
     def tree_flatten(self):
         return [self.poles], None
@@ -1052,6 +1069,10 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         self.fsigma8 = jnp.asarray(self.template.fsigma8)
         self.sigma8_fid = jnp.asarray(self.template.sigma8_fid)
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the template's outputs and the velocileptors options, which must be the same.
+        return (), (self._options,)
+
     def bias_table(self, k=None):
         """The ``(len(ells), len(k), 19)`` multipoles of the 19 bias-term columns at ``k`` (default: ``self.k``): stage 2 in JAX on the
         (possibly emulated) q-functions. Run on a compact grid, its cost being linear in the number of k, and interpolated (cubic) to ``k``:
@@ -1061,7 +1082,7 @@ class LPTVelocileptorsPTSpectrum2Poles(Calculator):
         kgrid = np.concatenate([np.geomspace(min(5e-4, k[0]), 0.02, 8, endpoint=False), np.arange(0.02, max(0.25, k[-1]) + 1.5 * step, step)])
         poles = _velocileptors_pt('LPT_RSD', self._options).make_pltable(self.table, self.f, kgrid, apar=self.qpar, aperp=self.qper, ngauss=self.nmu)  # (3, nk, 19)
         poles = jnp.stack([poles[(0, 2, 4).index(ell)] for ell in self.ells])
-        return interpax.interp1d(jnp.asarray(k), jnp.asarray(kgrid), jnp.moveaxis(poles, 1, 0), method='cubic', extrap=True).swapaxes(0, 1)
+        return interp1d(jnp.asarray(k), jnp.asarray(kgrid), jnp.moveaxis(poles, 1, 0), method='cubic').swapaxes(0, 1)
 
     def real_space_table(self, k):
         r"""The ``(len(k), 13)`` real-space spectra at ``k`` [h/Mpc]: velocileptors' one-loop CLEFT (``velocileptors.LPT.cleft_jax``, equal
@@ -1134,6 +1155,10 @@ class LPTVelocileptorsRealSpaceSpectrum(Calculator):
         self.table = self.pt.real_space_table(self.k)
         self.sigma8, self.sigma8_fid = self.pt.sigma8, self.pt.sigma8_fid
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the pt's outputs and the k grid, which must be the same.
+        return (), (self.k,)
+
     def get_emulator_cls(self):
         """:class:`LPTRealSpaceEmulator`."""
         return LPTRealSpaceEmulator
@@ -1185,6 +1210,11 @@ class LPTVelocileptorsRSDTablePTSpectrum2Poles(LPTVelocileptorsPTSpectrum2Poles)
         qfuncs, lpt = self.table, _velocileptors_pt('LPT_RSD', self._options)
         self.table = jnp.stack([lpt._map_k(qfuncs, lpt._rsd_facs(qfuncs, self.f, nu), jnp.asarray(self._k_table)) for nu in np.sqrt(self._nu2_nodes)])
         self.dilation = 1.
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the template's outputs, the velocileptors options and the nu^2 nodes and k grid of
+        # the table, which must be the same.
+        return (), (self._options, self._nu2_nodes, self._k_table)
 
     def bias_table(self, k=None):
         """The ``(len(ells), len(k), 19)`` multipoles of the 19 bias-term columns at ``k`` (default: ``self.k``), from the table, with AP: as
@@ -1257,6 +1287,13 @@ class LPTVelocileptorsTracerSpectrum2Poles(Calculator):
     nbar : float, default=1e-4
         Number density [(Mpc/h)^-3]. Stochastic terms are in units of ``1/nbar``.
     """
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, its pt's outputs and its instance data: the tracers of a pipeline
+        # run as one vmapped call in traced graphs, each with its number density and stochastic settings, if they have the same k and basis.
+        return (self._nbar, self._fsat, self._sigv), (self.k, self._prior_basis)
+
+    def snap_unflatten(self, children):
+        self._nbar, self._fsat, self._sigv = children
 
     @classmethod
     def propose_params(cls, tracers=None, prior_basis='physical'):
@@ -1367,6 +1404,10 @@ class LPTVelocileptorsTracerCorrelation2Poles(Calculator):
     def __call__(self):
         self.poles = self._to_correlation(self.pt.poles)
         return self.poles
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the spectrum's outputs and the Hankel transform, which must be the same.
+        return (), (self._to_correlation,)
 
     def tree_flatten(self):
         return [self.poles], None
@@ -1505,7 +1546,7 @@ class REPTVelocileptorsPTSpectrum2Poles(Calculator):
             columns += [jnp.ones_like(kv), kv**2 * mu**2, kv**4 * mu**4]
             columns = jnp.stack(columns, axis=-1)  # (nkv, 19)
             kobs = kv * self.qper / ap_factor
-            pkmu.append(interpax.interp1d(jnp.asarray(k), kobs, columns, method='cubic', extrap=True) / (self.qper**2 * self.qpar))
+            pkmu.append(interp1d(jnp.asarray(k), kobs, columns, method='cubic') / (self.qper**2 * self.qpar))
         pkmu = jnp.stack(pkmu, axis=0)  # (nmu, nk, 19)
         poles = []
         for ell in self.ells:
@@ -1609,6 +1650,14 @@ class REPTVelocileptorsTracerSpectrum2Poles(Calculator):
         self.poles = _velocileptors_combine_bias_terms_spectrum2_poles(self.pt.bias_table(self.k), pars, nd=1.)
         return self.poles
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs, the k grid and basis, which must be the same, and
+        # the number density and stochastic settings, which may differ.
+        return (self._nbar, self._fsat, self._sigv), (self.k, self._prior_basis)
+
+    def snap_unflatten(self, children):
+        self._nbar, self._fsat, self._sigv = children
+
     def tree_flatten(self):
         return [self.poles], None
 
@@ -1658,6 +1707,10 @@ class REPTVelocileptorsTracerCorrelation2Poles(Calculator):
     def __call__(self):
         self.poles = self._to_correlation(self.pt.poles)
         return self.poles
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the spectrum's outputs and the Hankel transform, which must be the same.
+        return (), (self._to_correlation,)
 
     def tree_flatten(self):
         return [self.poles], None
@@ -1971,14 +2024,6 @@ class PyBirdTracerSpectrum2Poles(Calculator):
         return bias + counterterms + stochastic
 
     @staticmethod
-    def _counterterm_names(prior_basis):
-        if prior_basis == 'DESI':
-            return ('alpha0', 'alpha2', 'alpha4')
-        if prior_basis == 'eastcoast':
-            return ('c0', 'c2', 'c4')
-        return ('cct', 'cr1', 'cr2')
-
-    @staticmethod
     def _stochastic_names(prior_basis):
         if prior_basis == 'DESI':
             return ('sn0', 'sn1', 'sn2')
@@ -2005,8 +2050,8 @@ class PyBirdTracerSpectrum2Poles(Calculator):
             raise ValueError(f'Unknown PyBird cross_sharing_mode: {cross_sharing_mode!r}')
         not_shared = cls._stochastic_names(prior_basis)
         if 'ctr' not in cross_sharing_mode:
-            # The helper's stochastic argument selects cross parameters that are not shared with autos.
-            not_shared += cls._counterterm_names(prior_basis)
+            # The helper's stochastic argument selects cross parameters that are not shared with autos: here the counterterms too.
+            not_shared += {'DESI': ('alpha0', 'alpha2', 'alpha4'), 'eastcoast': ('c0', 'c2', 'c4')}.get(prior_basis, ('cct', 'cr1', 'cr2'))
         return propose_params_multitracer(cls._auto_params(prior_basis), tracers, stochastic=not_shared, cross=True)
 
     def __init__(self, k=None, pt=None, ells=(0, 2, 4), template=None, prior_basis='DESI',
@@ -2175,8 +2220,8 @@ class PyBirdTracerSpectrum2Poles(Calculator):
             biasX = biasY = self._build_params(f)
             kmX = kmY = self.km
             krX = krY = self.kr
-        b1X, b2X, b3X, b4X = (biasX[f'b{i}'] for i in (1, 2, 3, 4))
-        b1Y, b2Y, b3Y, b4Y = (biasY[f'b{i}'] for i in (1, 2, 3, 4))
+        b1X, b2X, b3X, b4X = (biasX[f'b{order}'] for order in (1, 2, 3, 4))
+        b1Y, b2Y, b3Y, b4Y = (biasY[f'b{order}'] for order in (1, 2, 3, 4))
         b11 = jnp.array([b1X * b1Y, (b1X + b1Y) * f, f**2])
         bloop = jnp.array([
             1., 0.5 * (b1X + b1Y), 0.5 * (b2X + b2Y), 0.5 * (b3X + b3Y), 0.5 * (b4X + b4Y),
@@ -2220,16 +2265,28 @@ class PyBirdTracerSpectrum2Poles(Calculator):
         # PT has no public table accessor; Bird holds the dynamic PyTree arrays.
         bird = self.pt._pt
         b11, bloop, bct, bst = self._bias_coefficients(bird.f)
-        poles = (jnp.einsum('b,lbx->lx', b11, getattr(bird, prefix + '11l'))
-                 + jnp.einsum('b,lbx->lx', bloop, getattr(bird, prefix + 'loopl'))
-                 + jnp.einsum('b,lbx->lx', bct, getattr(bird, prefix + 'ctl')))
+        poles = (jnp.einsum('b,lbx->lx', b11, getattr(bird, f'{prefix}11l'))
+                 + jnp.einsum('b,lbx->lx', bloop, getattr(bird, f'{prefix}loopl'))
+                 + jnp.einsum('b,lbx->lx', bct, getattr(bird, f'{prefix}ctl')))
         if bird.with_stoch:
-            poles = poles + jnp.einsum('b,lbx->lx', bst, getattr(bird, prefix + 'stl'))
+            poles = poles + jnp.einsum('b,lbx->lx', bst, getattr(bird, f'{prefix}stl'))
         return jnp.nan_to_num(poles, nan=0., posinf=jnp.inf, neginf=-jnp.inf)
 
     def __call__(self):
         self.poles = self._contract('P')
         return self.poles
+
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs, the basis, rescaling, sharing mode and whether it
+        # is a cross spectrum, which must be the same, and the number density, counterterm and stochastic scales and (DESI basis) stochastic
+        # settings, which may differ.
+        children = (self._nbar, self.km, self.kr) + ((self._fsat, self._sigv) if self._prior_basis == 'DESI' else ())
+        return children, (self._prior_basis, self._rescaling, self._cross_sharing_mode, isinstance(self.b1, tuple))
+
+    def snap_unflatten(self, children):
+        self._nbar, self.km, self.kr, *stochastic = children
+        if stochastic:
+            self._fsat, self._sigv = stochastic
 
     def tree_flatten(self):
         return [self.poles], None
@@ -2326,18 +2383,18 @@ class PyBirdPTCorrelation2Poles(Calculator):
         # Expose both Cf and Ps loop arrays: setreduceCflb ends with a call to
         # setreducePslb (NNLO bookkeeping), which needs the P-arrays even though
         # the tracer only reads fullCf.
-        _zc = jnp.zeros((self._co.Nl, 1, len(self.s)))
+        zero_correlation = jnp.zeros((self._co.Nl, 1, len(self.s)))
         C11l = jnp.asarray(self._pt.C11l)
         Cloopl = jnp.asarray(self._pt.Cloopl)
         Cctl = jnp.asarray(self._pt.Cctl)
-        Cstl = jnp.asarray(self._pt.Cstl) if self._with_stoch else _zc
-        Cnnlol = jnp.asarray(self._pt.Cnnlol) if self._with_nnlo else _zc
+        Cstl = jnp.asarray(self._pt.Cstl) if self._with_stoch else zero_correlation
+        Cnnlol = jnp.asarray(self._pt.Cnnlol) if self._with_nnlo else zero_correlation
         P11l = jnp.asarray(self._pt.P11l)
         Ploopl = jnp.asarray(self._pt.Ploopl)
         Pctl = jnp.asarray(self._pt.Pctl)
-        _zp = jnp.zeros((self._co.Nl, 1, P11l.shape[-1]))
-        Pstl = jnp.asarray(self._pt.Pstl) if self._with_stoch else _zp
-        Pnnlol = jnp.asarray(self._pt.Pnnlol) if self._with_nnlo else _zp
+        zero_power = jnp.zeros((self._co.Nl, 1, P11l.shape[-1]))
+        Pstl = jnp.asarray(self._pt.Pstl) if self._with_stoch else zero_power
+        Pnnlol = jnp.asarray(self._pt.Pnnlol) if self._with_nnlo else zero_power
         return ([C11l, Cloopl, Cctl, Cstl, Cnnlol, P11l, Ploopl, Pctl, Pstl, Pnnlol,
                  self.sigma8, self.sigma8_fid, self.qpar, self.qper],
                 {'s': self.s, 'ells': self.ells, 'km': self.km, 'kr': self.kr,
@@ -2460,6 +2517,17 @@ class PyBirdTracerCorrelation2Poles(Calculator):
         self.poles = self._contract('C')[:len(self.ells)]
         return self.poles
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs, the multipoles, basis and rescaling, which must be
+        # the same, and the number density, counterterm and stochastic scales and (DESI basis) stochastic settings, which may differ.
+        children = (self._nbar, self.km, self.kr) + ((self._fsat, self._sigv) if self._prior_basis == 'DESI' else ())
+        return children, (self.ells, self._prior_basis, self._rescaling)
+
+    def snap_unflatten(self, children):
+        self._nbar, self.km, self.kr, *stochastic = children
+        if stochastic:
+            self._fsat, self._sigv = stochastic
+
     def tree_flatten(self):
         return [self.poles], None
 
@@ -2522,6 +2590,10 @@ class FOLPSPTSpectrum2Poles(Calculator):
     # what the pytree state means, for emulator caches keyed on it: the h-preconditioning anchors left
     # the children on 2026-11-16 (now `_ScaledEmulator.compute` outputs)
     _emulator_cache_tag = 'folps-noanchor-v1'
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads the template's outputs and build-time constants only (FFTLog matrices, k and mu
+        # grids), which must be the same.
+        return (), (self.k, self._nk, self._kernels, self._rbao, self._A_full, self._remove_DeltaP, self._matrices, self._to_poles)
 
     @classmethod
     def install(cls, installer):
@@ -2581,8 +2653,8 @@ class FOLPSPTSpectrum2Poles(Calculator):
         # trailing entries (sigma2w, f0, and the NW sigma2/delta_sigma2) are scalars,
         # which interp_table passes through unchanged.  Keep them as a tuple of
         # per-element arrays (0-d for scalars) rather than a single rectangular array.
-        self.table = tuple(jnp.asarray(t) for t in table)
-        self.table_now = tuple(jnp.asarray(t) for t in table_now)
+        self.table = tuple(jnp.asarray(column) for column in table)
+        self.table_now = tuple(jnp.asarray(column) for column in table_now)
         self.f = self.template.f
         self.f0 = self.template.f0
         self.qpar = self.template.qpar
@@ -2695,7 +2767,8 @@ class FOLPSPTSpectrum2Poles(Calculator):
                                  cross_damping_mode=cross_damping_mode)
         if bA is not None:
             cross_options['bA'] = bA
-        pkmu = self.jac * folps_rsdmps.get_rsd_pkmu(self.kap, self.muap, pars, tuple(self.table), tuple(self.table_now), IR_resummation=True, damping=damping, damping_method=damping_method, use_GTNS=use_GTNS, **cross_options)
+        pkmu = self.jac * folps_rsdmps.get_rsd_pkmu(self.kap, self.muap, pars, tuple(self.table), tuple(self.table_now), IR_resummation=True,
+                                                    damping=damping, damping_method=damping_method, use_GTNS=use_GTNS, **cross_options)
         if sn1 is not None:
             pkmu = pkmu + self.jac * sn1 * self.kap**2
         if sn4 is not None:
@@ -2728,7 +2801,8 @@ class FOLPSPTSpectrum2Poles(Calculator):
         """
         # For emulator
         k_pkl_pklnw_fk = jnp.array([jax.lax.stop_gradient(self.table[0]), self.table[1], self.table_now[1], self.table[2] * self.f0])
-        return _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk, self.f0, self.qpar, self.qper, multipoles=multipoles, **options)
+        return _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk, self.f0, self.qpar, self.qper, multipoles=multipoles, geometric_k=True,
+                                         **options)
 
 
 def _format_spectrum3_ells(ells, basis=None):
@@ -2755,7 +2829,7 @@ def _format_spectrum3_ells(ells, basis=None):
                          'permute the columns of k instead')
     if 'scoccimarro' in basis:
         return tuple(int(ell) for ell in ells), 'scoccimarro'
-    return tuple(tuple(int(e) for e in ell) for ell in ells), 'sugiyama'
+    return tuple(tuple(int(ell_component) for ell_component in ell) for ell in ells), 'sugiyama'
 
 
 def _resolve_spectrum3_multipoles(multipoles, basis='sugiyama'):
@@ -2812,6 +2886,13 @@ class FOLPSPTSpectrum3Poles(FOLPSPTSpectrum2Poles):
     Note the loop table is not merely unemulated but *not computed*, so this is also faster than
     :class:`FOLPSPTSpectrum2Poles` on the un-emulated path.
     """
+
+    def snap_flatten(self):
+        """Return no children and, as aux, the build-time constants ``__call__`` reads (the FFTLog matrices and the output grid size).
+
+        Not the parent's: this calculator has no multipole projector.
+        """
+        return (), (self._nk, self._kernels, self._rbao, self._matrices)
 
     def __init__(self, k=None, template=None, ells=None, mu=6, kernels='fk', rbao=104.,
                  A_full=True, remove_DeltaP=False, **kwargs):
@@ -2907,7 +2988,7 @@ class FOLPSPTSpectrum3Poles(FOLPSPTSpectrum2Poles):
         k_pkl_pklnw_fk = jnp.concatenate([jax.lax.stop_gradient(self.k_pkl_pklnw_fk[:1]), self.k_pkl_pklnw_fk[1:]])
         return _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk, self.f0, self.qpar, self.qper,
                                          multipoles=multipoles, bias_scheme=bias_scheme,
-                                         redshift_smearing=redshift_smearing, **options)
+                                         redshift_smearing=redshift_smearing, geometric_k=True, **options)
 
 
 _FOLPS_PRIOR_BASES = ('standard', 'physical', 'physical_aap', 'tcm_chudaykin_aap')
@@ -3099,6 +3180,15 @@ class FOLPSTracerSpectrum2Poles(Calculator):
             not_shared += ('alpha0', 'alpha2', 'alpha4', 'ct')
         return propose_params_multitracer(auto_params, tracers, stochastic=not_shared, cross=True)
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs, its redshift smearing (a dependency), build-time
+        # options, which must be the same, and per-tracer numbers, which may differ.
+        return ((self._nbar, self._fsat, self._sigv, self._rvir),
+                (self._prior_basis, self._damping, self._damping_method, self._use_GTNS, self._cross_damping_mode, self._cross_sharing_mode))
+
+    def snap_unflatten(self, children):
+        self._nbar, self._fsat, self._sigv, self._rvir = children
+
     def __init__(self, k=None, pt=None, ells=(0, 2, 4), template=None, prior_basis='physical_aap',
                  fsat=None, sigv=None, rvir=None, nbar=1e-4, mu=6, damping='lor', damping_method='tree+loop+ctr',
                  use_GTNS=None, redshift_smearing=None, tracers=None, params=None, cross_sharing_mode='bias+ctr',
@@ -3165,7 +3255,7 @@ class FOLPSTracerSpectrum2Poles(Calculator):
         of (alpha0 + alpha2 mu^2 + alpha4 mu^4) k^2 P_lin. Physical-basis field inputs
         are combined with that tracer's own Z1 here; standard/class-PT inputs already
         use a spectrum-level parameterization. For auto spectra or cross counterterms
-        shared with autos, these are auto coefficients. _cross_nuisance constructs the XY coefficients.
+        shared with autos, these are auto coefficients. `__call__` constructs the XY coefficients.
         """
 
         def get(name):
@@ -3233,65 +3323,59 @@ class FOLPSTracerSpectrum2Poles(Calculator):
 
         return pars, (sn1, sn4), bias_scheme
 
-    def _cross_nuisance(self, pars_a, pars_b):
-        """Build Folps' cross spectrum-level counterterms from per-tracer field-level parameterizations.
-
-        Physical-basis field inputs are read directly from the tracer parameters;
-        standard/class-PT field-level parameterizations are recovered from the auto vectors.
-        Shared counterterms cross-pair the fields and retain only mu^0, mu^2 and mu^4.
-        Independent physical counterterms use the same field inputs on both legs; independent
-        standard/class-PT counterterms directly specify XY power and bypass the field inversion.
-        Append the XY stochastic terms and the pair FoG slot (unused in geometric mode).
-        """
-        if 'ctr' in self._cross_sharing_mode:
-            ct = (pars_a[7] + pars_b[7]) / 2.
-        else:
-            ct = pars_a[7]
-        if self._prior_basis in ('physical', 'physical_aap'):
-            A = self.pt.sigma8 / self.pt.sigma8_fid
-            A_AP = 1. / (self.pt.qper**2 * self.pt.qpar) if self._prior_basis == 'physical_aap' else 1.
-            norm = A**2 * A_AP
-            def get_values(params, norm):
-                params = params if isinstance(params, tuple) else (params,) * 2
-                return tuple(param.value / norm for param in params)
-
-            a0a, a0b = get_values(self.alpha0, norm)
-            a2a, a2b = get_values(self.alpha2, norm)
-            a4a, a4b = get_values(self.alpha4, norm)
-            b1a, b1b = pars_a[0], pars_b[0]
-            f = self.pt.fsigma8 / self.pt.sigma8
-            # Physical inputs directly specify the field-level parameterization F_X = C_X / 2,
-            # with C_X = b1_X a0_X + f a2_X mu^2 + f a4_X mu^4. Cross-pair as
-            # Z1_A F_B + Z1_B F_A = 1/2 [Z1_A C_B + Z1_B C_A], then truncate at mu^4.
-            # Read the field inputs directly, not the already-combined auto coefficients
-            # in pars_a/b; unlike the inverse below, this does not require division by b1.
-            alpha0 = b1a * b1b * (a0a + a0b) / 2.
-            alpha2 = f * (b1a * a2b + b1b * a2a + b1a * a0a + b1b * a0b) / 2.
-            alpha4 = (f**2 * (a2a + a2b) + f * (b1a * a4b + b1b * a4a)) / 2.
-        elif 'ctr' not in self._cross_sharing_mode:
-            # Independent standard/class-PT parameters already describe XY power after basis conversion.
-            # Do not reinterpret them as two auto spectra or invert their field-level parameterizations.
-            alpha0, alpha2, alpha4 = pars_a[4:7]
-        else:
-            # Standard/class-PT parameterize counterterms at auto spectrum level (AA and BB).
-            # pars_a/b already contain the signs, f factors and parameter rescaling.
-            # Recover each field-level parameterization through mu^4, pair it with the OTHER tracer's
-            # Z1, then truncate at mu^4 to obtain the AB spectrum-level coefficients.
-            # Simply averaging the two auto coefficients does not perform this cross pairing.
-            # The inverse uses the rescaled Eulerian b1 in each vector, not the sampled b1.
-            f = self.pt.fsigma8 / self.pt.sigma8
-            alpha0, alpha2, alpha4 = _cross_counterterms_mu4(pars_a[4:7], pars_b[4:7], pars_a[0], pars_b[0], f)
-        # Both vectors contain the same pair sn0, sn2 and 1/nbar. Geometric damping
-        # reads X_FoG from each tracer vector; Folps ignores the pair FoG slot in that mode.
-        X_FoG = pars_a[-1] if self._cross_damping_mode == 'single' else 0.
-        return [alpha0, alpha2, alpha4, ct, *pars_a[8:11], X_FoG]
-
     def __call__(self):
         cross_options = {}
         if isinstance(self.b1, tuple):
             pars, (sn1, sn4), bias_scheme = self._build_params(idx=0)
             pars_b, _, _ = self._build_params(idx=1)
-            cross_options = dict(pars_b=pars_b, cross_nuisance=self._cross_nuisance(pars, pars_b),
+            # Folps' cross spectrum-level counterterms, built from the per-tracer field-level parameterizations. Physical-basis field
+            # inputs are read directly from the tracer parameters; standard/class-PT field-level parameterizations are recovered from the
+            # auto vectors. Shared counterterms cross-pair the fields and retain only mu^0, mu^2 and mu^4. Independent physical
+            # counterterms use the same field inputs on both legs; independent standard/class-PT counterterms directly specify XY power
+            # and bypass the field inversion. The XY stochastic terms and the pair FoG slot (unused in geometric mode) follow them.
+            if 'ctr' in self._cross_sharing_mode:
+                ct = (pars[7] + pars_b[7]) / 2.
+            else:
+                ct = pars[7]
+            if self._prior_basis in ('physical', 'physical_aap'):
+                A = self.pt.sigma8 / self.pt.sigma8_fid
+                A_AP = 1. / (self.pt.qper**2 * self.pt.qpar) if self._prior_basis == 'physical_aap' else 1.
+                norm = A**2 * A_AP
+
+                def get_values(params, norm):
+                    params = params if isinstance(params, tuple) else (params,) * 2
+                    return tuple(param.value / norm for param in params)
+
+                alpha0_a, alpha0_b = get_values(self.alpha0, norm)
+                alpha2_a, alpha2_b = get_values(self.alpha2, norm)
+                alpha4_a, alpha4_b = get_values(self.alpha4, norm)
+                b1_a, b1_b = pars[0], pars_b[0]
+                f = self.pt.fsigma8 / self.pt.sigma8
+                # Physical inputs directly specify the field-level parameterization F_X = C_X / 2,
+                # with C_X = b1_X a0_X + f a2_X mu^2 + f a4_X mu^4. Cross-pair as
+                # Z1_A F_B + Z1_B F_A = 1/2 [Z1_A C_B + Z1_B C_A], then truncate at mu^4.
+                # Read the field inputs directly, not the already-combined auto coefficients
+                # in pars and pars_b; unlike the inverse below, this does not require division by b1.
+                alpha0 = b1_a * b1_b * (alpha0_a + alpha0_b) / 2.
+                alpha2 = f * (b1_a * alpha2_b + b1_b * alpha2_a + b1_a * alpha0_a + b1_b * alpha0_b) / 2.
+                alpha4 = (f**2 * (alpha2_a + alpha2_b) + f * (b1_a * alpha4_b + b1_b * alpha4_a)) / 2.
+            elif 'ctr' not in self._cross_sharing_mode:
+                # Independent standard/class-PT parameters already describe XY power after basis conversion.
+                # Do not reinterpret them as two auto spectra or invert their field-level parameterizations.
+                alpha0, alpha2, alpha4 = pars[4:7]
+            else:
+                # Standard/class-PT parameterize counterterms at auto spectrum level (AA and BB).
+                # pars and pars_b already contain the signs, f factors and parameter rescaling.
+                # Recover each field-level parameterization through mu^4, pair it with the OTHER tracer's
+                # Z1, then truncate at mu^4 to obtain the AB spectrum-level coefficients.
+                # Simply averaging the two auto coefficients does not perform this cross pairing.
+                # The inverse uses the rescaled Eulerian b1 in each vector, not the sampled b1.
+                f = self.pt.fsigma8 / self.pt.sigma8
+                alpha0, alpha2, alpha4 = _cross_counterterms_mu4(pars[4:7], pars_b[4:7], pars[0], pars_b[0], f)
+            # Both vectors contain the same pair sn0, sn2 and 1/nbar. Geometric damping
+            # reads X_FoG from each tracer vector; Folps ignores the pair FoG slot in that mode.
+            X_FoG = pars[-1] if self._cross_damping_mode == 'single' else 0.
+            cross_options = dict(pars_b=pars_b, cross_nuisance=[alpha0, alpha2, alpha4, ct, *pars[8:11], X_FoG],
                                  cross_damping_mode=self._cross_damping_mode)
         else:
             pars, (sn1, sn4), bias_scheme = self._build_params()
@@ -3365,6 +3449,10 @@ class FOLPSTracerCorrelation2Poles(Calculator):
         """Delegate to :meth:`FOLPSTracerSpectrum2Poles.propose_params`."""
         return FOLPSTracerSpectrum2Poles.propose_params(tracers=tracers, **kwargs)
 
+    def snap_flatten(self):
+        """Return no children and, as aux, the separations and multipoles the FFTLog projector ``__call__`` applies is made from."""
+        return (), (self.s, self.ells)
+
     def __init__(self, s=None, pt=None, ells=(0, 2, 4), template=None, prior_basis='physical_aap', tracers=None, **kwargs):
         # Nodes (Calculator deps) and their update() live in __init__.
         if s is None:
@@ -3403,8 +3491,12 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
                               interpolation_method='linear',
                               bias_scheme='folps', model='FOLPSD',
                               renormalized=True, use_fk=False, redshift_smearing=None,
-                              basis='sugiyama', mg_kernel_fn=None):
+                              basis='sugiyama', mg_kernel_fn=None, geometric_k=False):
     folpsv2 = _import_folps()
+    if geometric_k and interpolation_method == 'linear':
+        # k_pkl_pklnw_fk[0] is geometric (folps' get_linear k): folps then reads the interpolation bracket off log k instead of a binary
+        # search over the angular mesh; a folps without 'linear_geometric' interpolates linearly, as for 'linear'
+        interpolation_method = 'linear_geometric'
     f0 = jnp.asarray(f0)
     bpars = jnp.asarray(pars)
 
@@ -3659,6 +3751,14 @@ class FOLPSTracerSpectrum3Poles(Calculator):
             ]
         return propose_params_multitracer(auto_params, tracers)  # no cross (bispectra not implemented)
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, the pt's outputs, its redshift smearing (a dependency), build-time
+        # options, which must be the same, and per-tracer numbers, which may differ.
+        return (self._nbar, self._fsat, self._sigv), (self.k, self.ells, self._basis, self._options, self._prior_basis)
+
+    def snap_unflatten(self, children):
+        self._nbar, self._fsat, self._sigv = children
+
     def __init__(self, k=None, pt=None, ells=((0, 0, 0), (2, 0, 2)), template=None,
                  prior_basis='physical_aap', redshift_smearing=None, tracers=None, params=None,
                  basis=None, **kwargs):
@@ -3722,9 +3822,11 @@ class FOLPSTracerSpectrum3Poles(Calculator):
 
         # FOLPS bispectrum bias order is (b1, b2, bs, c1, c2, Bshot, Pshot, Ashot, X_FoG):
         # snb0 fills the Bshot slot, sn0 (the power spectrum's) the Pshot slot, sn0b the free constant Ashot (units 1 / nbar^2)
+        bshot_slot = 5
         if self._prior_basis == 'standard':
+            bshot = self.snb0.value
             pars = [self.b1.value, self.b2.value, self.bs.value, self.c1.value, self.c2.value,
-                    self.snb0.value, self.sn0.value, self.sn0b.value, self.X_FoG.value]
+                    bshot, self.sn0.value, self.sn0b.value, self.X_FoG.value]
 
         elif self._prior_basis in ['physical', 'physical_aap']:  # physical basis with AP rescaling
             if 'aap' not in self._prior_basis: A_AP = 1.
@@ -3735,8 +3837,9 @@ class FOLPSTracerSpectrum3Poles(Calculator):
             bsE = 2. * bK2
             c1 = self.c1.value / kNL**2 / (A**2 * A_AP)
             c2 = self.c2.value / kNL**2 / (A**2 * A_AP)
+            bshot = self.snb0.value / A_AP / self._nbar
             pars = [b1E, b2E, bsE, c1, c2,
-                    self.snb0.value / A_AP / self._nbar, self.sn0.value / A_AP / self._nbar,
+                    bshot, self.sn0.value / A_AP / self._nbar,
                     self.sn0b.value / A_AP**2 / self._nbar**2, self.X_FoG.value]
 
         else:  # 'tcm_chudaykin_aap'
@@ -3746,18 +3849,33 @@ class FOLPSTracerSpectrum3Poles(Calculator):
             bsL = self.bs.value / A**2
             c1 = self.c1.value / kNL**2 / (A**2 * A_AP)
             c2 = self.c2.value / kNL**2 / (A**2 * A_AP)
+            bshot = self.snb0.value / self._nbar
             pars = [1. + b1L, b2L, bsL, c1, c2,
-                    self.snb0.value / self._nbar, self.sn0.value / self._nbar,
+                    bshot, self.sn0.value / self._nbar,
                     self.sn0b.value / self._nbar**2, self.X_FoG.value]
 
         if self._basis == 'scoccimarro':
             multipoles = tuple(f'B{ell:d}' for ell in self.ells)
         else:
-            multipoles = tuple('B{:d}{:d}{:d}'.format(*ell) for ell in self.ells)
+            multipoles = tuple(f'B{ell[0]:d}{ell[1]:d}{ell[2]:d}' for ell in self.ells)
         redshift_smearing = None if self.redshift_smearing is None else self.redshift_smearing.apply
         options = dict(self._options)
-        self.poles = self.pt.combine_bias_terms_spectrum3_poles(pars, self.k, multipoles, bias_scheme=bias_scheme,
-                                                                redshift_smearing=redshift_smearing, **options)
+
+        def get_poles(pars):
+            return self.pt.combine_bias_terms_spectrum3_poles(pars, self.k, multipoles, bias_scheme=bias_scheme,
+                                                              redshift_smearing=redshift_smearing, **options)
+
+        if self.snb0.solved:
+            # The bispectrum is affine in Bshot (folps' shot term, b1 Bshot sum_i Z1_i P_i), B = B0 + Bshot T, and one jvp gives B0 and
+            # T = dB / dBshot. The analytic marginalisation of a Posterior linearises the theory in the solved parameters, with one tangent
+            # per solved degree of freedom; written so, its tangents reach the sum, not the kernel (on LRG1 P + B, CPU, the log-posterior
+            # gradient goes from 132 to 67 ms). The bias vector of B0 is stacked from the other entries, as one built from snb0 and zeroed
+            # after would still carry its tangent (zero, but not known to be).
+            pars0 = jnp.stack([jnp.zeros(()) if slot == bshot_slot else jnp.asarray(value) for slot, value in enumerate(pars)])
+            poles0, template = jax.jvp(get_poles, (pars0,), (jnp.zeros(len(pars)).at[bshot_slot].set(1.),))
+            self.poles = jax.tree.map(lambda pole0, pole_template: pole0 + bshot * pole_template, poles0, template)
+        else:
+            self.poles = get_poles(pars)
         return self.poles
 
 
@@ -3813,19 +3931,23 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         large-scale-limit approximation -- a single scalar ``A``/``ApOverf0``/``CFD3``/``CFD3p``
         reused for every loop mode. ``False``: the genuine, non-squeezed (external k, loop q,
         angle) full kernels are computed on the Q/R quadrature grids instead
-        (``fkptjax.MG_kernels``), via the eager ``Kfuncs_to_tables`` builder (see Notes). Only matters when ``beyond_eds=True``; more expensive
+        (``fkptjax.MG_kernels``), by either table builder (see Notes). Only matters when ``beyond_eds=True``; more expensive
         than the default. See ``Kfuncs_to_tables``'s own docstring for the full description
         and validation status of this path.
     use_numba : bool, default=False
-        Opt-in numba fast path for the PHENOM/binning MG ODE right-hand side.
+        Opt-in numba fast path for the PHENOM/binning MG ODE right-hand side, in the eager table builder only.
+    use_jax_tables : bool, default=None
+        Build the loop tables in JAX (``fkptjax.kfuncs_to_tables.Kfuncs_to_tables_jax``, fixed-step RK4 ODEs), so that this calculator
+        is traced, differentiated and vmapped as the others. ``None`` does so unless ``include_neutrino_corrections=True`` or
+        ``model='HDKI', mg_variant='EFT_DE'`` is asked, which that builder lacks. Those, and ``False``, use the eager
+        ``Kfuncs_to_tables`` (adaptive ODE solves on concrete values), evaluated outside JAX with finite-difference derivatives.
     z_div, z_TGR, z_tw, scale_bins, k_TGR, k_c, k_S, k_tw :
         Binning constants for model='PHENOM', mg_variant='binning'. Fixed configuration
         (not sampled); defaults match the original fkptjax_muMG desilike wrapper.
     mg_params_override : dict, default=None
         Explicit MG parameter overrides, applied on top of the resolved per-model parameters.
     growth_source : str, default='ode'
-        Where the linear-growth rate f(k) comes from, via the eager ``Kfuncs_to_tables``
-        builder, for any model/mg_variant.
+        Where the linear-growth rate f(k) comes from, for any model/mg_variant.
 
         - 'ode': fkptjax integrates its own growth ODE (previous behaviour).
         - 'template': take f(k) and f0 from ``template.fk`` / ``template.f0``.
@@ -3843,22 +3965,19 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
 
     Notes
     -----
-    ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables`` (the eager table builder, used for every
-    model, including PHENOM/binning) concretizes its MG/cosmology parameters internally to
-    drive a scipy-based ODE solve, so this calculator is **not** analytically
-    differentiable/jittable with respect to those parameters (this is the original
-    fkptjax_muMG branch's "Wall 2"). ``_is_external = True`` makes desilike wrap it via
-    ``pure_callback`` + finite-difference gradients.
+    The loop tables are built by ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables_jax`` by default: its growth and kernel-constant ODEs
+    are fixed-step RK4 in ``jax.lax.scan``, with the cosmology and the MG parameters traced, so this calculator is jitted,
+    differentiated (forward and reverse) and vmapped as the others. The cosmology-independent pieces of its loop (the kernel grid,
+    the BAO grid) are built once, at setup. It supports every model of :mod:`fkptjax.mg_jax`, ``beyond_eds`` either way, the full
+    kernels (``fkpt_approximation=False``, the same ``fkptjax.MG_kernels`` call as the eager builder), the template's growth and
+    ``ingredients_provider``. Its growth agrees with the eager builder's to the latter's adaptive-step truncation (about 1e-3 on the
+    multipoles, per fkptjax).
 
-    An earlier version of this class routed model='PHENOM', mg_variant='binning' through
-    ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables_jax`` instead (a diffrax-based ODE solve
-    that kept ``mu1..mu4`` and the cosmology traced, genuinely jit/vmap/grad-able, with
-    ``_is_external=False`` only in that case). That route is deprecated here: every model
-    now shares the one eager builder above, so the full (non-squeezed) beyond-EdS kernel
-    treatment (``fkpt_approximation=False``) and the bispectrum's per-triangle A/B feed
-    (see ``combine_bias_terms_spectrum3_poles``) only need wiring through a single code
-    path. ``Kfuncs_to_tables_jax`` itself is unaffected in ``fkptjax`` -- it remains in use
-    by that package's own validation examples -- it can be selected explicitly with ``use_jax_tables=True``.
+    The eager ``fkptjax.kfuncs_to_tables.Kfuncs_to_tables`` concretizes the MG/cosmology parameters to drive adaptive ODE solves
+    (the original fkptjax_muMG branch's "Wall 2"): with it this calculator is evaluated outside JAX (``pure_callback``, derivatives by
+    finite differences). It builds what the JAX builder lacks (``include_neutrino_corrections=True``, whose transfer table is read
+    from the cosmology's engine, and the EFTCAMB interpolators of HDKI/EFT_DE), and anything with ``use_jax_tables=False``. HS
+    screening is implemented by neither builder (``screening``, ``omegaBD`` are not read).
     """
 
     def __init__(self, k=None, template=None, ells=(0, 2, 4), mu=6,
@@ -3872,7 +3991,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                  k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
                  mg_params_override=None, growth_source='ode', ingredients_provider=None,
                  fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
-                 use_jax_tables=False, **kwargs):
+                 use_jax_tables=None, **kwargs):
         # Nodes (Calculator deps, Parameters) and their update() live in __init__.
         if k is None:
             k = np.linspace(0.01, 0.2, 101)
@@ -3923,7 +4042,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                       mg_params_override=None, growth_source='ode',
                       ingredients_provider=None,
                       fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
-                      use_jax_tables=False, **kwargs):
+                      use_jax_tables=None, **kwargs):
         # Non-node setup only.  fkptjax imports folps internally: assert the JAX backend now.
         _import_folps()
         self._model = str(model)
@@ -3963,15 +4082,13 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         # on every call. Its accuracy is separate from the live-kernel validation.
         self._ingredients_provider = ingredients_provider
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
-        self._fkpt_kmin = float(min(1e-3, float(np.min(self.k))))
-        self._fkpt_kmax = float(max(1.0, float(np.max(self.k))))
+        self._fkpt_kmin = min(1e-3, float(np.min(self.k)))
+        self._fkpt_kmax = max(1.0, float(np.max(self.k)))
         self._fkpt_Nk_kernel = int(min(len(self.k), 120))
         # Expose the loop quadrature for reproducible convergence checks.
         self._fkpt_nquad_steps = int(fkpt_nquad_steps)
         self._fkpt_NQ = int(fkpt_nq)
         self._fkpt_NR = int(fkpt_nr)
-        # Optional JAX table builder; the wrapper retains external-callback semantics.
-        self._use_jax_tables = bool(use_jax_tables)
 
         model_u = self._model.strip().upper()
         variant_u = (self._mg_variant or '').strip().upper()
@@ -3996,14 +4113,20 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         if self._growth_source not in ('ode', 'template'):
             raise ValueError(f"growth_source must be 'ode' or 'template', got {growth_source!r}")
 
-        # Kfuncs_to_tables_jax (the JAX/diffrax binning route) is deprecated as this
-        # class's production path: every model, including PHENOM/binning, now goes
-        # through the eager Kfuncs_to_tables builder below. This keeps a single code
-        # path to wire the full (non-squeezed) beyond-EdS kernel treatment through
-        # (both here and for the bispectrum), instead of maintaining it in two
-        # builders. Kfuncs_to_tables_jax itself is untouched in fkptjax (still used by
-        # its own validation examples); it can be selected explicitly with ``use_jax_tables=True``.
-        self._is_external = True
+        # The tables are built in JAX (see Notes), but for what that builder lacks, which the eager one builds outside JAX.
+        unsupported = [option for option, asked in [('include_neutrino_corrections=True', self._include_neutrino_corrections),
+                                                    ("model='HDKI', mg_variant='EFT_DE'", model_u == 'HDKI' and variant_u in ('EFT_DE', 'EFTDE'))] if asked]
+        if use_jax_tables is None:
+            use_jax_tables = not unsupported
+        elif use_jax_tables and unsupported:
+            raise NotImplementedError(f'use_jax_tables=True does not support {" and ".join(unsupported)}: leave use_jax_tables=None, or set it to False')
+        self._use_jax_tables = bool(use_jax_tables)
+        self._is_external = not self._use_jax_tables
+        if self._use_jax_tables:
+            # The kernel and BAO grids depend on k and the loop settings only; built on concrete values, they keep the builder traceable.
+            from fkptjax.kfuncs_to_tables import build_jax_static_ctx
+            self._static_ctx = build_jax_static_ctx(self.template.k, kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
+                                                    nquadSteps=self._fkpt_nquad_steps, NQ=self._fkpt_NQ, NR=self._fkpt_NR)
 
     def _mg_kwargs(self):
         """FKPT MG keyword arguments relevant to the chosen model/variant.
@@ -4066,10 +4189,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             )
             missing = [name for name in required if out.get(name) is None]
             if missing:
-                raise ValueError(
-                    "HDKI/EFT_DE requires the EFTCAMB interpolators: "
-                    + ', '.join(missing)
-                )
+                raise ValueError(f"HDKI/EFT_DE requires the EFTCAMB interpolators: {', '.join(missing)}")
         return out
 
     def __call__(self):
@@ -4110,19 +4230,19 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             mg_kwargs['fk'] = jnp.full_like(self.template.k, self.template.f0)
 
         from fkptjax.kfuncs_to_tables import Kfuncs_to_tables, Kfuncs_to_tables_jax
-        _table_builder = Kfuncs_to_tables_jax if self._use_jax_tables else Kfuncs_to_tables
+        table_builder = Kfuncs_to_tables_jax if self._use_jax_tables else Kfuncs_to_tables
         if self._growth_source == 'template':
             # Fail loudly on an fkptjax that predates the external-f(k) feature:
             # **mg_kwargs would otherwise raise a bare TypeError, or worse, a
             # permissive **kwargs signature would swallow fk and silently keep
             # solving the ODE -- exactly the inconsistency this option removes.
             import inspect
-            _sig = inspect.signature(_table_builder).parameters
-            _missing = [p for p in ('fk', 'f0') if p not in _sig]
-            if _missing:
+            signature_params = inspect.signature(table_builder).parameters
+            missing = [name for name in ('fk', 'f0') if name not in signature_params]
+            if missing:
                 raise NotImplementedError(
                     f"growth_source='template' needs an fkptjax whose "
-                    f"{_table_builder.__name__} accepts {_missing}; the installed one "
+                    f"{table_builder.__name__} accepts {missing}; the installed one "
                     f"does not. Update fkptjax or use growth_source='ode'.")
         ingredients_fn = None
         if self._beyond_eds and not self._fkpt_approximation and self._ingredients_provider is not None:
@@ -4137,13 +4257,9 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             ingredients_fn = provider.bind(**bind_kwargs)
 
         if self._use_jax_tables:
-            if neutrino_correction is not None:
-                raise NotImplementedError(
-                    "use_jax_tables=True does not support neutrino_correction "
-                    "(Kfuncs_to_tables_jax only accepts NeutrinoTransferCorrection-like "
-                    "objects for that, untested here) -- use --no-include-neutrino-"
-                    "corrections or use_jax_tables=False.")
-            table_w, table_now, kernel_constants = _table_builder(
+            # HS screening is read by neither builder; the JAX one takes no such argument.
+            jax_mg_kwargs = {name: value for name, value in mg_kwargs.items() if name not in ('screening', 'omegaBD')}
+            table_w, table_now, kernel_constants = table_builder(
                 k=self.template.k, pk=self.template.pk_dd, pk_now=self.template.pknow_dd,
                 z=float(self.template.z), Om=Om,
                 kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
@@ -4151,12 +4267,12 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                 xnow=xnow, f0_kmax=1e-3,
                 beyond_eds=self._beyond_eds, fkpt_approximation=self._fkpt_approximation,
                 model=self._model, mg_variant=self._mg_variant,
-                return_kernel_constants=True,
+                return_kernel_constants=True, static_ctx=self._static_ctx,
                 ingredients_fn=ingredients_fn,
-                **mg_kwargs,
+                **jax_mg_kwargs,
             )
         else:
-            table_w, table_now, kernel_constants = _table_builder(
+            table_w, table_now, kernel_constants = table_builder(
                 k=self.template.k, pk=self.template.pk_dd, pk_now=self.template.pknow_dd,
                 z=float(self.template.z), Om=Om,
                 kmin=self._fkpt_kmin, kmax=self._fkpt_kmax, Nk_kernel=self._fkpt_Nk_kernel,
@@ -4274,7 +4390,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
 
         mg_kernel_fn = None
         if self._beyond_eds and not self._fkpt_approximation:
-            from fkptjax import MG_kernels as _mgk
+            from fkptjax import MG_kernels as mg_kernels
 
             model_u = self._model.strip().upper()
             variant_u = (self._mg_variant or '').strip().upper()
@@ -4298,7 +4414,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                 # on the 36 x 16 x 3 triangle mesh gives absolute RK4-vs-adaptive
                 # differences <3e-7 in A/B and <9e-7 in Ap/Bp. Relative derivative
                 # errors alone are misleading near their zero crossings.
-                A, B, Ap, Bp = _mgk.A_B_grid(kf, k1, k2, P, xnow, xstop, solver='rk4', n_steps=64)
+                A, B, Ap, Bp = mg_kernels.A_B_grid(kf, k1, k2, P, xnow, xstop, solver='rk4', n_steps=64)
                 return A, Ap, B, Bp
 
         # `mg_kernel_fn` is only threaded through folps' Sugiyama_Bell (the `use_fk` branch of
@@ -4322,24 +4438,14 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             **kwargs,
         )
 
-    @staticmethod
-    def _resolve_cosmo_provider(cosmo, method):
-        """Return an object exposing the requested cosmology method."""
-        for candidate in (
-            cosmo,
-            getattr(cosmo, '_cosmo', None),
-            getattr(cosmo, 'cosmo', None),
-        ):
-            if candidate is not None and hasattr(candidate, method):
-                return candidate
-        return None
-
     def _get_neutrino_correction(self, cosmo, *, xnow):
         """Build the internal massive-neutrino FKPT source correction."""
         if not self._include_neutrino_corrections:
             return None
 
-        provider = self._resolve_cosmo_provider(cosmo, 'get_transfer')
+        # The object exposing get_transfer() is the cosmology itself or the cosmology it wraps.
+        provider = next((candidate for candidate in (cosmo, getattr(cosmo, '_cosmo', None), getattr(cosmo, 'cosmo', None))
+                         if candidate is not None and hasattr(candidate, 'get_transfer')), None)
         if provider is None:
             raise AttributeError(
                 "include_neutrino_corrections=True requires a "
@@ -4535,16 +4641,6 @@ def _jaxeffort_training_ranges(model='velocileptors_rept_mnuw0wacdm', basis='cos
     return training_ranges
 
 
-def _jaxeffort_truncate_priors(params, model='velocileptors_rept_mnuw0wacdm'):
-    """Intersect each parameter's prior in *params* (in place) with the jaxeffort training
-    ranges: outside them :class:`JAXEffortPTSpectrum2Poles` violates its training-range
-    constraint (a hard wall for a sampler) — an effective prior truncation regardless; making it
-    explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
-    gives a profiler the box as its bounds."""
-    from ...parameter import truncate_priors as truncate_priors_to_ranges
-    return truncate_priors_to_ranges(params, _jaxeffort_training_ranges(model=model, basis='cosmo'))
-
-
 class JAXEffortPTSpectrum2Poles(Calculator):
     r"""
     Bias-independent PT component tables from a JAXEffort emulator.
@@ -4607,9 +4703,23 @@ class JAXEffortPTSpectrum2Poles(Calculator):
 
     @classmethod
     def truncate_priors(cls, params, model='velocileptors_rept_mnuw0wacdm'):
-        """Intersect each parameter's prior in *params* (in place) with the jaxeffort training
-        ranges, and return *params*; see :func:`_jaxeffort_truncate_priors`."""
-        return _jaxeffort_truncate_priors(params, model=model)
+        """Intersect each parameter's prior in *params* (in place) with the jaxeffort training ranges, and return *params*.
+        Outside them the jaxeffort calculators violate their training-range constraint (a hard wall for a sampler), an effective prior
+        truncation regardless; making it explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
+        gives a profiler the box as its bounds."""
+        from ...parameter import truncate_priors as truncate_priors_to_ranges
+        return truncate_priors_to_ranges(params, _jaxeffort_training_ranges(model=model, basis='cosmo'))
+
+    def snap_flatten(self):
+        """Return, as children, the redshift and the fiducial distances (and amplitude) at it, and as aux the model and multipoles, which
+        select the networks and their input box, and whether the amplitude ratio is computed."""
+        children = (self.z, self._DH_fid, self._DM_fid) + ((self._sigma8_z_fid,) if self._with_amplitude else ())
+        return children, (self._model, self.ells, self._with_amplitude)
+
+    def snap_unflatten(self, children):
+        self.z, self._DH_fid, self._DM_fid = children[:3]
+        if self._with_amplitude:
+            self._sigma8_z_fid, = children[3:]
 
     def __init__(self, z=0.5, k=None, ells=(0, 2, 4), tracers=None, cosmo=None, fiducial='DESI',
                  model='velocileptors_rept_mnuw0wacdm', with_amplitude=False, params=None, **kwargs):
@@ -4634,17 +4744,6 @@ class JAXEffortPTSpectrum2Poles(Calculator):
                       model='velocileptors_rept_mnuw0wacdm', with_amplitude=False, params=None, **kwargs):
         self._model = str(model)
         self._with_amplitude = bool(with_amplitude)
-        requirements = {
-            'background.efunc':                        [{'z': self.z}],
-            'background.comoving_transverse_distance': [{'z': self.z}],
-            'background.growth_factor':                [{'z': self.z}],
-            'background.growth_rate':                  [{'z': self.z}],
-            **{f'params.{name}': None for name in _JAXEFFORT_THETA_NAMES[1:]},
-        }
-        if self._with_amplitude:
-            # Amplitude ratio for the physical (sigma8-normalized) bias basis.
-            requirements['fourier.sigma8_z'] = [{'of': 'delta_cb', 'z': self.z}]
-        self.cosmo.add_requirements(requirements)
         import jaxeffort
         self._emulators = [jaxeffort.trained_emulators[self._model][str(ell)] for ell in self.ells]
         self._kgrid = np.asarray(self._emulators[0].P11.k_grid)
@@ -4701,15 +4800,15 @@ class JAXEffortPTSpectrum2Poles(Calculator):
         return self.table
 
     def tree_flatten(self):
+        # The redshift is not an output: the tracer reads it at build, so pts at different redshifts run together.
         children = [self.table, self.f, self.qpar, self.qper, self.A]
-        aux = {'z': self.z, 'k': self.k, 'ells': self.ells}
+        aux = {'k': self.k, 'ells': self.ells}
         return children, aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
         obj.table, obj.f, obj.qpar, obj.qper, obj.A = children
-        obj.z = aux['z']
         obj.k = aux['k']
         obj.ells = aux['ells']
         return obj
@@ -4785,9 +4884,20 @@ class JAXEffortTracerSpectrum2Poles(Calculator):
 
     @classmethod
     def truncate_priors(cls, params, model='velocileptors_rept_mnuw0wacdm'):
-        """Intersect each parameter's prior in *params* (in place) with the jaxeffort training
-        ranges, and return *params*; see :func:`_jaxeffort_truncate_priors`."""
-        return _jaxeffort_truncate_priors(params, model=model)
+        """Intersect each parameter's prior in *params* (in place) with the jaxeffort training ranges, and return *params*.
+        Outside them the jaxeffort calculators violate their training-range constraint (a hard wall for a sampler), an effective prior
+        truncation regardless; making it explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
+        gives a profiler the box as its bounds."""
+        from ...parameter import truncate_priors as truncate_priors_to_ranges
+        return truncate_priors_to_ranges(params, _jaxeffort_training_ranges(model=model, basis='cosmo'))
+
+    def snap_flatten(self):
+        """Return, as children, the per-tracer stochastic settings, and as aux the output grid, the multipoles and the model (which select
+        the bias combinations, the emulator k grid and the Legendre coefficients), the prior basis and the multipole projector."""
+        return (self._fsat, self._sigv, self._nbar), (self.k, self.ells, self._model, self._prior_basis, self._to_poles)
+
+    def snap_unflatten(self, children):
+        self._fsat, self._sigv, self._nbar = children
 
     def __init__(self, k=None, ells=None, z=None, pt=None, cosmo=None, prior_basis='standard', model='velocileptors_rept_mnuw0wacdm', tracers=None, params=None, fiducial='DESI', **kwargs):
         self._prior_basis = str(prior_basis)
@@ -4855,7 +4965,7 @@ class JAXEffortTracerSpectrum2Poles(Calculator):
         jac, kap, muap = _ap_k_mu(self.k[:, None], self._to_poles.mu, qpar, qper)  # (n_k, n_mu)
         pkmu = jnp.zeros_like(kap)
         for leg_coeffs, pole in zip(self._legendre_coeffs, poles):
-            pole_at_kap = interpax.interp1d(kap.ravel(), self._kgrid, pole, method='cubic', extrap=True).reshape(kap.shape)
+            pole_at_kap = interp1d(kap.ravel(), self._kgrid, pole, method='cubic').reshape(kap.shape)
             pkmu = pkmu + pole_at_kap * jnp.polyval(leg_coeffs, muap)
         pkmu = jac * pkmu
         self.poles = self._to_poles(pkmu)
@@ -4953,12 +5063,6 @@ def _comet_ranges_to_cosmo(params_ranges):
     return limits
 
 
-def _comet_warn_prior_ranges(cosmo, params_ranges):
-    """Warn when a varied cosmological parameter's prior extends beyond the comet emulator
-    training range: such samples violate its training-range constraint (see :func:`_warn_prior_beyond_ranges`)."""
-    _warn_prior_beyond_ranges(cosmo, _comet_ranges_to_cosmo(params_ranges), 'comet emulator')
-
-
 def _comet_training_ranges(model='VDG_infty', basis='cosmo'):
     """Return the comet emulator's training ranges (``PTEmu.params_ranges``) as
     ``{parameter name: (low, high)}``.
@@ -4975,38 +5079,15 @@ def _comet_training_ranges(model='VDG_infty', basis='cosmo'):
     """
     if basis not in ('cosmo', 'emulator'):
         raise ValueError(f"basis must be 'cosmo' or 'emulator', got {basis!r}")
-    params_ranges = {name: (float(low), float(high)) for name, (low, high) in _load_comet_model(model).params_ranges.items()}
+    from comet.PTEmu import PTEmu
+    params_ranges = {name: (float(low), float(high)) for name, (low, high) in PTEmu(model=model, use_Mpc=False).params_ranges.items()}
     if basis == 'emulator':
         return params_ranges
     return _comet_ranges_to_cosmo(params_ranges)
 
 
-def _comet_truncate_priors(params, model='VDG_infty'):
-    """Intersect each parameter's prior in *params* (in place) with the comet training
-    ranges: outside them the COMET calculators violate their training-range constraint (a hard
-    wall for a sampler) — an effective prior truncation regardless; making it explicit keeps prior
-    draws (e.g. the initial particles of nested / SMC samplers) inside, and gives a profiler the
-    box as its bounds."""
-    from ...parameter import truncate_priors as truncate_priors_to_ranges
-    return truncate_priors_to_ranges(params, _comet_training_ranges(model=model, basis='cosmo'))
-
-
 _CONVERSION_COMET = {'wc': 'omega_cdm', 'wb': 'omega_b', 'h': 'h', 'ns': 'n_s', 'As': 'A_s', 'Mnu': 'm_ncdm_tot',
                      'w0': 'w0_fld', 'wa': 'wa_fld', 'Ok': 'Omega_k'}
-
-
-def _load_comet_model(model, use_mpc=False, clip=True):
-    """Return a fresh PTEmu instance for *model*.
-
-    Each call creates a new instance with independent mutable state (params,
-    Pk_lin, Pk_ratios, …) so that separate PT nodes never share state.
-    The expensive read-only data (FITS training tables and pickle GP objects)
-    is cached at the comet-emu file level and shared across instances.
-    *clip*: PTEmu clips its inputs to the training ranges (default), or extrapolates
-    (``clip=False``); passed only when False, so a comet without the option still loads.
-    """
-    from comet.PTEmu import PTEmu
-    return PTEmu(model=model, use_Mpc=use_mpc, **({} if clip else {'clip': False}))
 
 
 def _comet_ap_params(cosmo_base, cosmo_fid, z, use_mpc=False, xp=None):
@@ -5029,43 +5110,12 @@ def _comet_ap_params(cosmo_base, cosmo_fid, z, use_mpc=False, xp=None):
     return qpar, qper
 
 
-def _comet_growth_rate(cosmo_base, z, xp=None):
-    """Growth rate f(z), squeezed; dtype follows *xp* (jnp → JAX arrays, np → numpy).
-
-    The physical-basis amplitude rescaling A = sigma8(z) / sigma8_ref(z) is computed from comet's
-    own emulated linear P(k) (see ``PTEmu.sigmaR_from_pklin``), matching FOLPSD's
-    ``A = pt.sigma8 / pt.sigma8_fid``.  The former sqrt(As/As_fid) * D(z)/D_fid(z) is *not* that
-    quantity once the transfer-function shape moves, so it is deliberately not offered here.
-    """
-    if xp is None:
-        xp = jnp
-    return xp.squeeze(cosmo_base.growth_rate(z))
-
-
 def _cosmo_to_comet(cosmo):
     comet_cosmo = {}
     for comet_name, name in _CONVERSION_COMET.items():
         comet_cosmo[comet_name] = cosmo[name]
     comet_cosmo['As'] *= 1e9  # comet uses As in units of 1e-9
     return comet_cosmo
-
-
-def _comet_setup_cosmo(cosmo, fiducial):
-    """Create (if needed) the CosmoprimoCosmology dep shared by COMET calculators."""
-    if cosmo is None:
-        cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial=fiducial)
-    return cosmo
-
-
-def _comet_register_cosmo_requirements(cosmo):
-    """Register params.* requirements on the cosmo dep.  Call from __post_init__.
-
-    'params.<name>' is needed for 'A_s'/'m_ncdm_tot' (derived quantities, not raw free
-    Parameters of CosmoprimoCosmology) to stay jit-safe — see CosmoprimoCosmology's
-    docstring / __getitem__.  No background/fourier requirements: qpar/qper/sigma8 come
-    entirely from comet's own JAX-native background/growth code.
-    """
-    cosmo.add_requirements({f'params.{name}': None for name in _CONVERSION_COMET.values()})
 
 
 def _comet_params_to_cosmology(params, z, de_model, backend='jax'):
@@ -5103,7 +5153,11 @@ def _comet_setup_fiducial(cosmo, z, model, fiducial, use_mpc=False, backend='jax
     if (w0_fixed, wa_fixed) == (True, True): de_model = 'lambda'
     elif (w0_fixed, wa_fixed) == (False, True): de_model = 'w0'
     else: de_model = 'w0wa'
-    md = _load_comet_model(model, use_mpc=use_mpc, clip=clip)
+    from comet.PTEmu import PTEmu
+    # PTEmu clips its inputs to the training ranges (default), or extrapolates them (clip=False, a keyword only our comet fork has).
+    # The expensive read-only data (FITS training tables and pickle GP objects) is cached at the comet-emu file level and shared
+    # across instances.
+    md = PTEmu(model=model, use_Mpc=use_mpc, **({} if clip else {'clip': False}))
     fid_comet = _cosmo_to_comet(fiducial) | dict(z=float(z))
     cosmo_fid = _comet_params_to_cosmology(fid_comet, z, de_model, backend=backend)
     return de_model, md, fid_comet, cosmo_fid
@@ -5132,28 +5186,31 @@ def _comet_redshift_smearing(redshift_smearing, tracers=None, backend='jax'):
 
 
 def _comet_spectrum2_extra_damping(redshift_smearing):
-    """Compose the single-field kernel into comet's ``extra_damping`` for the power spectrum.
+    """Return comet's ``extra_damping`` keyword for the power spectrum, composing the single-field kernel (nothing without one).
 
     The two galaxies of a pair are displaced independently, hence :math:`D^2`. comet calls
     this with the observed (pre-AP) :math:`k\\mu`, so the composition is the same one
     :meth:`FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum2_poles` applies to ``pkmu``.
     """
+    # The keyword exists only on our comet fork: upstream has no `extra_damping` parameter, so passing it unconditionally would break
+    # every call against upstream comet. Omitting it when there is no kernel (redshift smearing off) keeps both working.
     if redshift_smearing is None:
-        return None
-    return lambda kmu: redshift_smearing.apply(kmu)**2
+        return {}
+    return {'extra_damping': lambda kmu: redshift_smearing.apply(kmu)**2}
 
 
 def _comet_spectrum3_extra_damping(redshift_smearing):
-    """Compose the single-field kernel into comet's ``extra_damping`` for the bispectrum.
+    """Return comet's ``extra_damping`` keyword for the bispectrum, composing the single-field kernel (nothing without one).
 
     One factor per field -- the three galaxies are displaced independently, unlike a pair,
     which gives :math:`D^2` above. comet calls this with the observed (pre-AP)
     :math:`k_i \\mu_i`, matching the folps convention in :func:`_patch_folps_bispectrum`.
+    As for the power spectrum, the keyword is omitted when there is no kernel.
     """
     if redshift_smearing is None:
-        return None
+        return {}
     apply = redshift_smearing.apply
-    return lambda k1mu1, k2mu2, k3mu3: apply(k1mu1) * apply(k2mu2) * apply(k3mu3)
+    return {'extra_damping': lambda k1mu1, k2mu2, k3mu3: apply(k1mu1) * apply(k2mu2) * apply(k3mu3)}
 
 
 class COMETPTSpectrum2Poles(Calculator):
@@ -5186,9 +5243,12 @@ class COMETPTSpectrum2Poles(Calculator):
 
     @classmethod
     def truncate_priors(cls, params, model='VDG_infty'):
-        """Intersect each parameter's prior in *params* (in place) with the comet training
-        ranges, and return *params*; see :func:`_comet_truncate_priors`."""
-        return _comet_truncate_priors(params, model=model)
+        """Intersect each parameter's prior in *params* (in place) with the comet training ranges, and return *params*.
+        Outside them the COMET calculators violate their training-range constraint (a hard wall for a sampler), an effective prior
+        truncation regardless; making it explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
+        gives a profiler the box as its bounds."""
+        from ...parameter import truncate_priors as truncate_priors_to_ranges
+        return truncate_priors_to_ranges(params, _comet_training_ranges(model=model, basis='cosmo'))
 
     def __init__(self, z=1.0, k=None, ells=(0, 2, 4), tracers=None, cosmo=None, fiducial='DESI', model='VDG_infty', params=None, backend='jax',
                  redshift_smearing=None, s_ratio='sigma8', clip=True, **kwargs):
@@ -5205,36 +5265,37 @@ class COMETPTSpectrum2Poles(Calculator):
         if ells is None:
             ells = (0, 2, 4)
         self.ells = tuple(ells)
-        self.cosmo = _comet_setup_cosmo(cosmo, fiducial)  # Calculator dep; _trace_graph discovers it from __dict__
+        self.cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial=fiducial) if cosmo is None else cosmo  # Calculator dep
         self._backend = backend
+        if backend == 'numpy':
+            self._is_external = True
         self.redshift_smearing = _comet_redshift_smearing(redshift_smearing, tracers=tracers, backend=backend)
 
     def __post_init__(self, z=1.0, k=None, ells=None, tracers=None, fiducial='DESI', model='VDG_infty', params=None,
                       redshift_smearing=None, s_ratio='sigma8', clip=True, **kwargs):
-        _comet_register_cosmo_requirements(self.cosmo)
         self._use_mpc = False
         self._model = model
         self._s_ratio = s_ratio   # checked by _comet_s_ratio_radius, below
         self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
             self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
-        _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
+        _warn_prior_beyond_ranges(self.cosmo, _comet_ranges_to_cosmo(self._md.params_ranges), 'comet emulator')
         # Reference amplitude for the physical-basis rescaling S = sigma_R(z)/sigma_R_ref(z),
         # taken from comet's own emulated linear P(k) so that S carries the full
         # transfer-function shape response.  Computed once here (concrete, never traced).
         self._sigma_ref_fid = _comet_sigma_ref_fid(self._md, self._s_ratio, self._fid_comet, self.z, self._de_model)
 
     def __call__(self):
-        _use_jax = (self._backend == 'jax')
-        xp = jnp if _use_jax else np
-        _wrap = jnp.asarray if _use_jax else float
-        params = {k: _wrap(v) for k, v in _cosmo_to_comet(self.cosmo).items()}
+        use_jax = (self._backend == 'jax')
+        xp = jnp if use_jax else np
+        to_array = jnp.asarray if use_jax else float
+        params = {name: to_array(value) for name, value in _cosmo_to_comet(self.cosmo).items()}
         params['z'] = float(self.z)
         avir = self.avir.value if 'VDG' in self._model else None
         md = self._md
         cosmo_base = _comet_params_to_cosmology(params, self.z, self._de_model, backend=self._backend)
 
         qpar, qper = _comet_ap_params(cosmo_base, self._cosmo_fid, self.z, use_mpc=self._use_mpc, xp=xp)
-        f = _comet_growth_rate(cosmo_base, self.z, xp=xp)
+        f = xp.squeeze(cosmo_base.growth_rate(self.z))
         self.qpar, self.qper, self.f = qpar, qper, f
 
         # table shape: (ndiagrams, nells, nk) -- the 19 PT diagrams + 3 noise templates, plus
@@ -5244,14 +5305,14 @@ class COMETPTSpectrum2Poles(Calculator):
         # Pass dummy zero bias params so PX_ell runs the full diagram decomposition
         # without any bias combination (each diagram is independent of bias coefficients).
         if avir is not None:
-            params['avir'] = _wrap(avir)
-        params |= {k: _wrap(v) for k, v in
+            params['avir'] = to_array(avir)
+        params |= {name: to_array(value) for name, value in
                    dict(b1=1.0, b2=0.0, g2=0.0, g21=0.0, c0=0.0, c2=0.0, c4=0.0, cnlo=0.0,
                         NP0=0.0, NP20=0.0, NP22=0.0).items()}
-        q_tr_lo = (_wrap(qper), _wrap(qpar))
+        q_tr_lo = (to_array(qper), to_array(qpar))
         px = md.PX_ell(self.k, params, list(self.ells), X_list=list(self._diagrams),
                        de_model=self._de_model, q_tr_lo=q_tr_lo, ell_for_recon=[0, 2, 4, 6],
-                       **_comet_extra_damping_kwargs(_comet_spectrum2_extra_damping(self.redshift_smearing)))
+                       **_comet_spectrum2_extra_damping(self.redshift_smearing))
         # px['ell0'] etc. each shape (nk, nX); asarray(list(...)) → (nell, nk, nX);
         # moveaxis(2→0) → (nX, nell, nk)
         self.table = xp.moveaxis(xp.asarray(list(px.values())), 2, 0)
@@ -5266,10 +5327,10 @@ class COMETPTSpectrum2Poles(Calculator):
         # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
         # The numpy (external) path still masks to NaN.
         violation = _comet_range_violation(md, self.training_range, params, xp=xp)
-        if not _use_jax:
+        if not use_jax:
             self.table, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
                                                                   for value in (self.table, self.qpar, self.qper, self.A, self.f)]
-        if _use_jax:
+        if use_jax:
             md.clear_jax_state()
 
     def tree_flatten(self):
@@ -5285,16 +5346,6 @@ class COMETPTSpectrum2Poles(Calculator):
         obj.k = aux['k']
         obj.ells = aux['ells']
         return obj
-
-
-def _comet_extra_damping_kwargs(kernel):
-    """`{'extra_damping': kernel}`, or nothing when there is no kernel.
-
-    The keyword exists only on our comet fork; upstream has no `extra_damping` parameter, so
-    passing it unconditionally would break every call against upstream comet. Omitting it when it
-    is None keeps both working, and it is None whenever redshift smearing is off.
-    """
-    return {} if kernel is None else {'extra_damping': kernel}
 
 
 def _comet_conventions(conventions):
@@ -5337,7 +5388,11 @@ def _comet_sigma_ref_fid(md, s_ratio, fid_comet, z, de_model):
 
 
 def _comet_amplitude(md, s_ratio, h, use_mpc, sigma_ref_fid):
-    """S = sigma_R(z) / sigma_R_fid(z) from the linear P(k) the emulator has just produced."""
+    """S = sigma_R(z) / sigma_R_fid(z) from the linear P(k) the emulator has just produced.
+
+    It matches FOLPSD's ``A = pt.sigma8 / pt.sigma8_fid``. The former sqrt(As/As_fid) * D(z)/D_fid(z) is not that quantity once the
+    transfer-function shape moves.
+    """
     R = _comet_s_ratio_radius(s_ratio, h, use_mpc)
     return md.sigmaR_from_pklin(R, md.Pk_lin, h=None if use_mpc else h) / sigma_ref_fid
 
@@ -5517,12 +5572,15 @@ class COMETTracerSpectrum2Poles(Calculator):
 
     @classmethod
     def truncate_priors(cls, params, model='VDG_infty'):
-        """Intersect each parameter's prior in *params* (in place) with the comet training
-        ranges, and return *params*; see :func:`_comet_truncate_priors`."""
-        return _comet_truncate_priors(params, model=model)
+        """Intersect each parameter's prior in *params* (in place) with the comet training ranges, and return *params*.
+        Outside them the COMET calculators violate their training-range constraint (a hard wall for a sampler), an effective prior
+        truncation regardless; making it explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
+        gives a profiler the box as its bounds."""
+        from ...parameter import truncate_priors as truncate_priors_to_ranges
+        return truncate_priors_to_ranges(params, _comet_training_ranges(model=model, basis='cosmo'))
 
-    def __init__(self, z=None, k=None, ells=None, tracers=None, pt=None, cosmo=None, fiducial='DESI', model='VDG_infty', prior_basis='EggScoSmi+Comet', nbar=1e-4, params=None, fsat=None, sigv=None, rvir=None, backend='jax',
-                 redshift_smearing=None, conventions=None, clip=True):
+    def __init__(self, z=None, k=None, ells=None, tracers=None, pt=None, cosmo=None, fiducial='DESI', model='VDG_infty', prior_basis='EggScoSmi+Comet', nbar=1e-4, params=None,
+                 fsat=None, sigv=None, rvir=None, backend='jax', redshift_smearing=None, conventions=None, clip=True):
         vc = type(self).propose_params(tracers=tracers, prior_basis=prior_basis, model=model,
                                        conventions=conventions)
         if params is not None:
@@ -5537,13 +5595,13 @@ class COMETTracerSpectrum2Poles(Calculator):
             # No separate PT calculator dependency: own the cosmology dep directly
             # and evaluate comet's Pell() (monolithic, bias-combined) in __call__,
             # instead of sharing PX_ell()'s decomposed table + a coeff/einsum
-            # recombination -- see _call_direct(). avir is then owned by *this*
+            # recombination -- see the direct path of __call__. avir is then owned by *this*
             # calculator (there is no PT to route it to).
             if len(avir_vc):
                 assign_params(self, avir_vc, tracers)
             # out-of-training-range violation, read by the Posterior (hard or soft wall)
             self.training_range = _comet_training_constraints(tracers, 'spectrum2', model=model)
-            self.cosmo = _comet_setup_cosmo(cosmo, fiducial)  # Calculator dep; _trace_graph discovers it from __dict__
+            self.cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial=fiducial) if cosmo is None else cosmo  # Calculator dep
             self.pt = None
             if backend == 'numpy':
                 self._is_external = True
@@ -5560,10 +5618,8 @@ class COMETTracerSpectrum2Poles(Calculator):
             pt_kwargs = {name: value for name, value in dict(z=z, cosmo=cosmo, redshift_smearing=self.redshift_smearing).items() if value is not None}
             self.pt.update(**pt_kwargs, k=k, ells=ells, tracers=tracers, fiducial=fiducial, model=model)
 
-    def __post_init__(self, z=None, k=None, ells=None, tracers=None, pt=None, cosmo=None, fiducial='DESI', model='VDG_infty', prior_basis='EggScoSmi+Comet', nbar=1e-4, fsat=None, sigv=None, rvir=None, params=None,
-                      redshift_smearing=None, conventions=None, clip=True, **kwargs):
-        if self._direct:
-            _comet_register_cosmo_requirements(self.cosmo)
+    def __post_init__(self, z=None, k=None, ells=None, tracers=None, pt=None, cosmo=None, fiducial='DESI', model='VDG_infty', prior_basis='EggScoSmi+Comet', nbar=1e-4,
+                      fsat=None, sigv=None, rvir=None, params=None, redshift_smearing=None, conventions=None, clip=True, **kwargs):
         self._comet_conventions = _comet_conventions(conventions)
         self._s_ratio = 'sigma8'   # the pt=False path's amplitude ratio; the PT path uses its PT's
         self._nbar = float(nbar)
@@ -5579,7 +5635,7 @@ class COMETTracerSpectrum2Poles(Calculator):
             self._use_mpc = False
             self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
                 self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
-            _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
+            _warn_prior_beyond_ranges(self.cosmo, _comet_ranges_to_cosmo(self._md.params_ranges), 'comet emulator')
             # Reference sigma8 for the physical-basis rescaling S = sigma8(z)/sigma8_ref(z), taken
             # from comet's own emulated linear P(k) so that S carries the full transfer-function
             # shape response.  Computed once here (concrete, never traced).
@@ -5590,7 +5646,53 @@ class COMETTracerSpectrum2Poles(Calculator):
 
     def __call__(self):
         if self._direct:
-            return self._call_direct()
+            # pt=False path: PTEmu.Pell() (monolithic, bias-combined -- no PX_ell() diagram decomposition) evaluated directly from this calculator's own cosmology dep, bypassing COMETPTSpectrum2Poles
+            # entirely.
+            use_jax = (self._backend == 'jax')
+            xp = jnp if use_jax else np
+            to_array = jnp.asarray if use_jax else np.asarray
+            cosmo_params = {name: to_array(value) for name, value in _cosmo_to_comet(self.cosmo).items()}
+            cosmo_params['z'] = float(self.z)
+            avir = self.avir.value if 'VDG' in self._model else None
+            md = self._md
+            cosmo_base = _comet_params_to_cosmology(cosmo_params, self.z, self._de_model, backend=self._backend)
+            qpar, qper = _comet_ap_params(cosmo_base, self._cosmo_fid, self.z, use_mpc=self._use_mpc, xp=xp)
+            f = xp.squeeze(cosmo_base.growth_rate(self.z))
+            self.qpar, self.qper, self.f, self.h = qpar, qper, f, self.cosmo['h']
+
+            # rescale_counterterms=False: PTEmu.Pell() applies h²/h⁴ rescaling to
+            # c0/c2/c4/cnlo internally, so we must not pre-scale them; likewise its stochastic
+            # term (P2d_stoch) is added outside the spline, already in (Mpc/h)^3 units, so
+            # NP0/NP20/NP22 must be passed without the h³/h⁵ rescaling either.  Only the
+            # 1/nbar normalization is applied here (PTEmu.nbar = 1.0 makes its own a no-op).
+            # A must be known before _get_canonical_params(), which rescales the bias by it, so on the
+            # direct paths the linear spectrum is evaluated first (sigmaR_fixed does that itself);
+            # the pt paths can instead reuse the Pk_lin their table call has already produced.
+            self.A = _comet_amplitude_fixed(self._md, self._s_ratio, cosmo_params, self.z, self._de_model,
+                                            self._use_mpc, self._sigma_ref_fid)
+            canonical = self._get_canonical_params(rescale_counterterms=False)
+            pell_params = dict(cosmo_params.items())
+            # c6 / NP4 are taken as is by our comet fork's Pell in any counterterm basis (zero outside DESIct).
+            for name in ('b1', 'b2', 'g2', 'g21', 'c0', 'c2', 'c4', 'cnlo', 'NP0', 'NP20', 'NP22', 'c6', 'NP4'):
+                pell_params[name] = to_array(canonical[name])
+            if avir is not None:
+                pell_params['avir'] = avir
+            poles = md.Pell(self.k, pell_params, list(self.ells),
+                            de_model=self._de_model, q_tr_lo=(qper, qpar),
+                            ell_for_recon=[0, 2, 4, 6],
+                            **_comet_spectrum2_extra_damping(self.redshift_smearing))
+            # Pell returns {'ell0': ndarray(nk,), 'ell2': ..., ...}; assemble (nell, nk).
+            self.poles = xp.stack([xp.asarray(poles[f'ell{ell}']) for ell in self.ells], axis=0)
+            # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
+            # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
+            # The numpy (external) path still masks to NaN.
+            violation = _comet_range_violation(md, self.training_range, cosmo_params, xp=xp)
+            if not use_jax:
+                self.poles, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
+                                                                      for value in (self.poles, self.qpar, self.qper, self.A, self.f)]
+            if use_jax:
+                md.clear_jax_state()
+            return self.poles
         params = self._get_canonical_params()
         b1, b2, g2, g21, c0, c2, c4, cnlo, NP0, NP20, NP22, c6, NP4 = (params[name] for name in ('b1', 'b2', 'g2', 'g21', 'c0', 'c2', 'c4', 'cnlo',
                                                                                                     'NP0', 'NP20', 'NP22', 'c6', 'NP4'))
@@ -5600,56 +5702,6 @@ class COMETTracerSpectrum2Poles(Calculator):
             NP0, NP20, NP22, c6, NP4,
         ])
         self.poles = jnp.einsum('b,blk->lk', coeff, self.pt.table)
-        return self.poles
-
-    def _call_direct(self):
-        """pt=False path: PTEmu.Pell() (monolithic, bias-combined -- no PX_ell()
-        diagram decomposition) evaluated directly from this calculator's own
-        cosmology dep, bypassing COMETPTSpectrum2Poles entirely."""
-        _use_jax = (self._backend == 'jax')
-        xp = jnp if _use_jax else np
-        _wrap = jnp.asarray if _use_jax else np.asarray
-        cosmo_params = {k: _wrap(v) for k, v in _cosmo_to_comet(self.cosmo).items()}
-        cosmo_params['z'] = float(self.z)
-        avir = self.avir.value if 'VDG' in self._model else None
-        md = self._md
-        cosmo_base = _comet_params_to_cosmology(cosmo_params, self.z, self._de_model, backend=self._backend)
-        qpar, qper = _comet_ap_params(cosmo_base, self._cosmo_fid, self.z, use_mpc=self._use_mpc, xp=xp)
-        f = _comet_growth_rate(cosmo_base, self.z, xp=xp)
-        self.qpar, self.qper, self.f, self.h = qpar, qper, f, self.cosmo['h']
-
-        # rescale_counterterms=False: PTEmu.Pell() applies h²/h⁴ rescaling to
-        # c0/c2/c4/cnlo internally, so we must not pre-scale them; likewise its stochastic
-        # term (P2d_stoch) is added outside the spline, already in (Mpc/h)^3 units, so
-        # NP0/NP20/NP22 must be passed without the h³/h⁵ rescaling either.  Only the
-        # 1/nbar normalization is applied here (PTEmu.nbar = 1.0 makes its own a no-op).
-        # A must be known before _get_canonical_params(), which rescales the bias by it, so on the
-        # direct paths the linear spectrum is evaluated first (sigmaR_fixed does that itself);
-        # the pt paths can instead reuse the Pk_lin their table call has already produced.
-        self.A = _comet_amplitude_fixed(self._md, self._s_ratio, cosmo_params, self.z, self._de_model,
-                                        self._use_mpc, self._sigma_ref_fid)
-        canonical = self._get_canonical_params(rescale_counterterms=False)
-        pell_params = dict(cosmo_params.items())
-        # c6 / NP4 are taken as is by our comet fork's Pell in any counterterm basis (zero outside DESIct).
-        for name in ('b1', 'b2', 'g2', 'g21', 'c0', 'c2', 'c4', 'cnlo', 'NP0', 'NP20', 'NP22', 'c6', 'NP4'):
-            pell_params[name] = _wrap(canonical[name])
-        if avir is not None:
-            pell_params['avir'] = avir
-        poles = md.Pell(self.k, pell_params, list(self.ells),
-                        de_model=self._de_model, q_tr_lo=(qper, qpar),
-                        ell_for_recon=[0, 2, 4, 6],
-                        **_comet_extra_damping_kwargs(_comet_spectrum2_extra_damping(self.redshift_smearing)))
-        # Pell returns {'ell0': ndarray(nk,), 'ell2': ..., ...}; assemble (nell, nk).
-        self.poles = xp.stack([xp.asarray(poles[f'ell{m}']) for m in self.ells], axis=0)
-        # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
-        # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
-        # The numpy (external) path still masks to NaN.
-        violation = _comet_range_violation(md, self.training_range, cosmo_params, xp=xp)
-        if not _use_jax:
-            self.poles, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
-                                                                  for value in (self.poles, self.qpar, self.qper, self.A, self.f)]
-        if _use_jax:
-            md.clear_jax_state()
         return self.poles
 
     def _get_canonical_params(self, rescale_counterterms=True, only=None):
@@ -5772,7 +5824,7 @@ class COMETTracerSpectrum2Poles(Calculator):
             if rescale_counterterms:
                 # comet emulator evalutes in Mpc unit, and then spline interpolation converts (k, diagram) to (h/Mpc, Mpc^3/h^3) unit,
                 # however, counterterm diagram evaluates ~k^2 P_L or ~k^4 P_L so we need additionally convert k from 1/Mpc to h/Mpc unit here.
-                # Skipped when rescale_counterterms=False (pt=False/_call_direct()): eval_pell_from_raw_params()'s
+                # Skipped when rescale_counterterms=False (pt=False, the direct path of __call__): eval_pell_from_raw_params()'s
                 # get_bias_coeff(..., h=h_rescale) already applies this same h-rescaling internally -- applying it
                 # here too would double-count it.
                 c0, c2, c4, c6 = c0 / h**2, c2 / h**2, c4 / h**2, c6 / h**2
@@ -5782,7 +5834,7 @@ class COMETTracerSpectrum2Poles(Calculator):
                 NP0 = NP0 / h**3
                 NP20, NP22 = NP20 / h**5, NP22 / h**5
                 NP4 = NP4 / h**7
-            # rescale_counterterms=False (pt=False/_call_direct()): PTEmu.Pell() adds its
+            # rescale_counterterms=False (pt=False, the direct path of __call__): PTEmu.Pell() adds its
             # stochastic term (P2d_stoch) *outside* the spline, i.e. already in (Mpc/h)^3 units,
             # so NP0/NP20/NP22 must be passed unscaled -- unlike the counterterms, whose h^2/h^4
             # comes from the Pctr_* spline columns.
@@ -5797,47 +5849,6 @@ class COMETTracerSpectrum2Poles(Calculator):
         obj = object.__new__(cls)
         obj.poles = children[0]
         return obj
-
-
-def _comet_bispectrum_setup(md):
-    """Select comet's EFT bispectrum counterterms: the IvaPhiNis ones, Z1 -> Z1 - cB1 k^2 mu^2 - cB2 k^2 mu^4
-    (comet's default is EggLeeSco's single cnloB).  VDG_infty has no bispectrum counterterm."""
-    if 'EFT' in md.model:
-        md.change_cnloB_type('IvaPhiNis')
-
-
-def _comet_bispectrum_diagrams(md):
-    """The diagrams of ``BX_ell_Sugi`` for *md*'s model and counterterms, and the coefficient of each.
-
-    Read off comet's ``BispectrumNum`` tables, so they follow its model and counterterm choice.  The
-    coefficient of a diagram is a tuple of terms, each a tuple of comet's coefficient factors ('b1',
-    'cB1', 'NP0', '1/nbar', ...) to be multiplied.  ``Bnoise_NP0b1*`` has the same kernel as its
-    ``Bnoise_MB0b1*`` partner, so it is folded into it: one column, coefficient (MB0 + NP0) b1 ...
-    For VDG_infty this is the 14 diagrams of the former hard-coded list, in the same order.
-    """
-    bispectrum = md.BispNum
-    names = list(bispectrum.tree_diagrams + bispectrum.stoch_diagrams)
-    terms = {name: [bispectrum._diagram_factors_of(name)] for name in names}
-    for name in list(names):
-        partner = name.replace('NP0b1', 'MB0b1')
-        if partner != name and partner in terms:
-            terms[partner] += terms.pop(name)
-            names.remove(name)
-    return tuple(names), tuple(tuple(terms[name]) for name in names)
-
-
-def _comet_bispectrum_coeffs(diagram_terms, values):
-    """Coefficients of the diagrams (see :func:`_comet_bispectrum_diagrams`), from the factor *values*."""
-    coeffs = []
-    for terms in diagram_terms:
-        coeff = 0.
-        for factors in terms:
-            product = 1.
-            for factor in factors:
-                product = product * values[factor]
-            coeff = coeff + product
-        coeffs.append(jnp.asarray(coeff))
-    return jnp.stack(coeffs)
 
 
 class COMETPTSpectrum3Poles(Calculator):
@@ -5860,9 +5871,12 @@ class COMETPTSpectrum3Poles(Calculator):
 
     @classmethod
     def truncate_priors(cls, params, model='VDG_infty'):
-        """Intersect each parameter's prior in *params* (in place) with the comet training
-        ranges, and return *params*; see :func:`_comet_truncate_priors`."""
-        return _comet_truncate_priors(params, model=model)
+        """Intersect each parameter's prior in *params* (in place) with the comet training ranges, and return *params*.
+        Outside them the COMET calculators violate their training-range constraint (a hard wall for a sampler), an effective prior
+        truncation regardless; making it explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
+        gives a profiler the box as its bounds."""
+        from ...parameter import truncate_priors as truncate_priors_to_ranges
+        return truncate_priors_to_ranges(params, _comet_training_ranges(model=model, basis='cosmo'))
 
     def __init__(self, z=1.0, k=None, ells=None, tracers=None, cosmo=None, fiducial='DESI', model='VDG_infty', params=None, quad_deg=(7, 20, 5), mu12_transform='k3', backend='jax',
                  redshift_smearing=None, s_ratio='sigma8', clip=True):
@@ -5878,8 +5892,8 @@ class COMETPTSpectrum3Poles(Calculator):
         self.k = np.atleast_2d(np.asarray(k, dtype='f8'))
         if ells is None:
             ells = ((0, 0, 0), (2, 0, 2))
-        self.ells = tuple(tuple(int(e) for e in ell) for ell in ells)
-        self.cosmo = _comet_setup_cosmo(cosmo, fiducial)  # Calculator dep; _trace_graph discovers it from __dict__
+        self.ells = tuple(tuple(int(ell_component) for ell_component in ell) for ell in ells)
+        self.cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial=fiducial) if cosmo is None else cosmo  # Calculator dep
         self._backend = backend
         if backend == 'numpy':
             self._is_external = True
@@ -5887,16 +5901,30 @@ class COMETPTSpectrum3Poles(Calculator):
 
     def __post_init__(self, z=1.0, k=None, ells=None, tracers=None, fiducial='DESI', model='VDG_infty', params=None, quad_deg=(7, 20, 5), mu12_transform='k3',
                       redshift_smearing=None, s_ratio='sigma8', clip=True, **kwargs):
-        _comet_register_cosmo_requirements(self.cosmo)
         self._use_mpc = False
         self._model = model
         self._s_ratio = s_ratio   # checked by _comet_s_ratio_radius, below
         self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
             self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
-        _comet_bispectrum_setup(self._md)
-        # The table's diagrams and their coefficients, read by COMETTracerSpectrum3Poles.
-        self._diagrams, self._diagram_terms = _comet_bispectrum_diagrams(self._md)
-        _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
+        # comet's EFT bispectrum counterterms are the IvaPhiNis ones, Z1 -> Z1 - cB1 k^2 mu^2 - cB2 k^2 mu^4 (comet's default is
+        # EggLeeSco's single cnloB). VDG_infty has no bispectrum counterterm.
+        if 'EFT' in self._md.model:
+            self._md.change_cnloB_type('IvaPhiNis')
+        # The diagrams of ``BX_ell_Sugi`` for the model and counterterms, and the coefficient of each, read by COMETTracerSpectrum3Poles.
+        # They are read off comet's ``BispectrumNum`` tables, so they follow its model and counterterm choice. The coefficient of a
+        # diagram is a tuple of terms, each a tuple of comet's coefficient factors ('b1', 'cB1', 'NP0', '1/nbar', ...) to be multiplied.
+        # ``Bnoise_NP0b1*`` has the same kernel as its ``Bnoise_MB0b1*`` partner, so it is folded into it: one column, coefficient
+        # (MB0 + NP0) b1 ... For VDG_infty these are the 14 diagrams of the former hard-coded list, in the same order.
+        bispectrum = self._md.BispNum
+        diagrams = list(bispectrum.tree_diagrams + bispectrum.stoch_diagrams)
+        terms = {name: [bispectrum._diagram_factors_of(name)] for name in diagrams}
+        for name in list(diagrams):
+            partner = name.replace('NP0b1', 'MB0b1')
+            if partner != name and partner in terms:
+                terms[partner] += terms.pop(name)
+                diagrams.remove(name)
+        self._diagrams, self._diagram_terms = tuple(diagrams), tuple(tuple(terms[name]) for name in diagrams)
+        _warn_prior_beyond_ranges(self.cosmo, _comet_ranges_to_cosmo(self._md.params_ranges), 'comet emulator')
         # Reference sigma8 for the physical-basis rescaling S = sigma8(z)/sigma8_ref(z), taken
         # from comet's own emulated linear P(k) so that S carries the full transfer-function
         # shape response.  Computed once here (concrete, never traced).
@@ -5905,33 +5933,33 @@ class COMETPTSpectrum3Poles(Calculator):
         self.mu12_transform = mu12_transform
 
     def __call__(self):
-        _use_jax = (self._backend == 'jax')
-        xp = jnp if _use_jax else np
-        _wrap = jnp.asarray if _use_jax else float
-        params = {k: _wrap(v) for k, v in _cosmo_to_comet(self.cosmo).items()}
+        use_jax = (self._backend == 'jax')
+        xp = jnp if use_jax else np
+        to_array = jnp.asarray if use_jax else float
+        params = {name: to_array(value) for name, value in _cosmo_to_comet(self.cosmo).items()}
         params['z'] = float(self.z)
         avir = self.avir.value if 'VDG' in self._model else None
         md = self._md
         cosmo_base = _comet_params_to_cosmology(params, self.z, self._de_model, backend=self._backend)
 
         qpar, qper = _comet_ap_params(cosmo_base, self._cosmo_fid, self.z, use_mpc=self._use_mpc, xp=xp)
-        f = _comet_growth_rate(cosmo_base, self.z, xp=xp)
+        f = xp.squeeze(cosmo_base.growth_rate(self.z))
         self.qpar, self.qper, self.f, self.h = qpar, qper, f, self.cosmo['h']
 
         if avir is not None:
-            params['avirB'] = _wrap(avir)
+            params['avirB'] = to_array(avir)
         # Dummy bias and counterterm values: the diagrams are bias-stripped, so they do not depend on them.
-        params |= {k: _wrap(v) for k, v in
+        params |= {name: to_array(value) for name, value in
                    dict(b1=1.0, b2=0.0, g2=0.0, NP0=0.0, NB0=0.0, MB0=0.0, cB1=0.0, cB2=0.0).items()}
         diagrams = list(self._diagrams)
         parts = md.BX_ell_Sugi(self.k, params, ell=list(self.ells), X_list=diagrams,
                                 de_model=self._de_model, q_tr_lo=(qper, qpar),
                                 quad_deg=self.quad_deg, mu12_transform=self.mu12_transform,
-                                **_comet_extra_damping_kwargs(_comet_spectrum3_extra_damping(self.redshift_smearing)))
+                                **_comet_spectrum3_extra_damping(self.redshift_smearing))
         # With X_list provided, parts = {(l1,l2,L): ndarray(npair, ndiag)} (nparams=1 already squeezed).
         # Build table of shape (ndiag, nell, npair).
         self.table = xp.stack(
-            [xp.stack([xp.asarray(parts[ll])[:, ix] for ll in self.ells], axis=0) for ix in range(len(diagrams))], axis=0)
+            [xp.stack([xp.asarray(parts[ell])[:, diagram_idx] for ell in self.ells], axis=0) for diagram_idx in range(len(diagrams))], axis=0)
         self.h = self.cosmo['h']
         # Physical-basis amplitude rescaling from the linear P(k) the emulator has just produced
         # -- no second evaluation.  Replaces sqrt(As/As_fid) * D/D_fid, which is the same quantity
@@ -5942,10 +5970,10 @@ class COMETPTSpectrum3Poles(Calculator):
         # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
         # The numpy (external) path still masks to NaN.
         violation = _comet_range_violation(md, self.training_range, params, xp=xp)
-        if not _use_jax:
+        if not use_jax:
             self.table, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
                                                                   for value in (self.table, self.qpar, self.qper, self.A, self.f)]
-        if _use_jax:
+        if use_jax:
             md.clear_jax_state()
 
     def tree_flatten(self):
@@ -5979,7 +6007,7 @@ class COMETTracerSpectrum3Poles(Calculator):
     @classmethod
     def propose_params(cls, tracers=None, prior_basis='EggScoSmi+Comet', model='VDG_infty',
                        conventions=None):
-        comet_conventions = _comet_conventions(conventions)
+        _comet_conventions(conventions)  # it raises on unknown conventions
         # Both naming conventions: comet's native names and, in the physical bases, FOLPSD's
         # ('b2' doubles as comet's own b2 and the renamed b2d).  b3/btd is not needed at tree level.
         relevant = ['b1', 'b2', 'g2', 'bG2', 'b1t', 'b2t', 'b4t', 'b2d', 'bk2', 'bs',
@@ -5999,7 +6027,7 @@ class COMETTracerSpectrum3Poles(Calculator):
                 Parameter('MB0', value=0.0, prior=None, ref=dict(dist='norm', loc=0.0, scale=0.1), latex=R'M^B_{0}'),
             ]
         if 'EFT' in model:
-            # comet's IvaPhiNis counterterms, Z1 -> Z1 - cB1 k^2 mu^2 - cB2 k^2 mu^4 (see _comet_bispectrum_setup).
+            # comet's IvaPhiNis counterterms, Z1 -> Z1 - cB1 k^2 mu^2 - cB2 k^2 mu^4 (see COMETPTSpectrum3Poles.__post_init__).
             if 'physical' in prior_basis:
                 # FOLPSD's c1 / c2, with its priors and normalization (c2 fixed, as there).
                 extra += [
@@ -6023,12 +6051,15 @@ class COMETTracerSpectrum3Poles(Calculator):
 
     @classmethod
     def truncate_priors(cls, params, model='VDG_infty'):
-        """Intersect each parameter's prior in *params* (in place) with the comet training
-        ranges, and return *params*; see :func:`_comet_truncate_priors`."""
-        return _comet_truncate_priors(params, model=model)
+        """Intersect each parameter's prior in *params* (in place) with the comet training ranges, and return *params*.
+        Outside them the COMET calculators violate their training-range constraint (a hard wall for a sampler), an effective prior
+        truncation regardless; making it explicit keeps prior draws (e.g. the initial particles of nested / SMC samplers) inside, and
+        gives a profiler the box as its bounds."""
+        from ...parameter import truncate_priors as truncate_priors_to_ranges
+        return truncate_priors_to_ranges(params, _comet_training_ranges(model=model, basis='cosmo'))
 
-    def __init__(self, z=None, k=None, pt=None, cosmo=None, fiducial='DESI', ells=None, tracers=None, model='VDG_infty', prior_basis='EggScoSmi+Comet', fsat=None, sigv=None, rvir=None, nbar=1e-4, params=None, quad_deg=(7, 20, 5), mu12_transform='k3', backend='jax',
-                 redshift_smearing=None, conventions=None, clip=True):
+    def __init__(self, z=None, k=None, pt=None, cosmo=None, fiducial='DESI', ells=None, tracers=None, model='VDG_infty', prior_basis='EggScoSmi+Comet', fsat=None, sigv=None,
+                 rvir=None, nbar=1e-4, params=None, quad_deg=(7, 20, 5), mu12_transform='k3', backend='jax', redshift_smearing=None, conventions=None, clip=True):
         vc = type(self).propose_params(tracers=tracers, prior_basis=prior_basis, model=model,
                                        conventions=conventions)
         if params is not None:
@@ -6044,13 +6075,13 @@ class COMETTracerSpectrum3Poles(Calculator):
             # No separate PT calculator dependency: own the cosmology dep directly
             # and evaluate comet's Bell_Sugi() (monolithic, bias-combined) in
             # __call__, instead of sharing BX_ell_Sugi()'s decomposed table + a
-            # coeff/einsum recombination -- see _call_direct(). avir is then
+            # coeff/einsum recombination -- see the direct path of __call__. avir is then
             # owned by *this* calculator (there is no PT to route it to).
             if len(avir_vc):
                 assign_params(self, avir_vc, tracers)
             # out-of-training-range violation, read by the Posterior (hard or soft wall)
             self.training_range = _comet_training_constraints(tracers, 'spectrum3', model=model)
-            self.cosmo = _comet_setup_cosmo(cosmo, fiducial)  # Calculator dep; _trace_graph discovers it from __dict__
+            self.cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial=fiducial) if cosmo is None else cosmo  # Calculator dep
             self.pt = None
             if backend == 'numpy':
                 self._is_external = True
@@ -6066,10 +6097,8 @@ class COMETTracerSpectrum3Poles(Calculator):
             pt_kwargs = {name: value for name, value in dict(z=z, cosmo=cosmo, redshift_smearing=self.redshift_smearing).items() if value is not None}
             self.pt.update(**pt_kwargs, k=k, ells=ells, tracers=tracers, fiducial=fiducial, model=model, quad_deg=quad_deg, mu12_transform=mu12_transform)
 
-    def __post_init__(self, z=None, k=None, pt=None, cosmo=None, fiducial='DESI', ells=None, tracers=None, model='VDG_infty', prior_basis='EggScoSmi+Comet', fsat=None, sigv=None, rvir=None, nbar=1e-4, params=None, quad_deg=(7, 20, 5), mu12_transform='k3',
-                      redshift_smearing=None, conventions=None, clip=True, **kwargs):
-        if self._direct:
-            _comet_register_cosmo_requirements(self.cosmo)
+    def __post_init__(self, z=None, k=None, pt=None, cosmo=None, fiducial='DESI', ells=None, tracers=None, model='VDG_infty', prior_basis='EggScoSmi+Comet', fsat=None, sigv=None,
+                      rvir=None, nbar=1e-4, params=None, quad_deg=(7, 20, 5), mu12_transform='k3', redshift_smearing=None, conventions=None, clip=True, **kwargs):
         self._comet_conventions = _comet_conventions(conventions)
         self._s_ratio = 'sigma8'   # the pt=False path's amplitude ratio; the PT path uses its PT's
         self._nbar = float(nbar)
@@ -6081,12 +6110,14 @@ class COMETTracerSpectrum3Poles(Calculator):
         if self._direct:
             self.z = float(1.0 if z is None else z)
             self.k = np.atleast_2d(np.asarray(np.column_stack([np.linspace(0.01, 0.1, 11)] * 2) if k is None else k, dtype='f8'))
-            self.ells = tuple(tuple(int(e) for e in ell) for ell in (((0, 0, 0), (2, 0, 2)) if ells is None else ells))
+            self.ells = tuple(tuple(int(ell_component) for ell_component in ell) for ell in (((0, 0, 0), (2, 0, 2)) if ells is None else ells))
             self._use_mpc = False
             self._de_model, self._md, self._fid_comet, self._cosmo_fid = _comet_setup_fiducial(
                 self.cosmo, self.z, model, fiducial, use_mpc=self._use_mpc, backend=self._backend, clip=clip)
-            _comet_bispectrum_setup(self._md)
-            _comet_warn_prior_ranges(self.cosmo, self._md.params_ranges)
+            # comet's EFT bispectrum counterterms, as in COMETPTSpectrum3Poles.
+            if 'EFT' in self._md.model:
+                self._md.change_cnloB_type('IvaPhiNis')
+            _warn_prior_beyond_ranges(self.cosmo, _comet_ranges_to_cosmo(self._md.params_ranges), 'comet emulator')
             # Reference sigma8 for the physical-basis rescaling S = sigma8(z)/sigma8_ref(z), taken
             # from comet's own emulated linear P(k) so that S carries the full transfer-function
             # shape response.  Computed once here (concrete, never traced).
@@ -6096,66 +6127,72 @@ class COMETTracerSpectrum3Poles(Calculator):
         else:
             self.k = self.pt.k
             self.ells = self.pt.ells
-            # Coefficients of the PT table's diagrams (static), see _comet_bispectrum_diagrams.
+            # Coefficients of the PT table's diagrams (static), see COMETPTSpectrum3Poles.__post_init__.
             self._diagram_terms = self.pt._diagram_terms
 
     def __call__(self):
         if self._direct:
-            return self._call_direct()
+            # pt=False path: PTEmu.Bell_Sugi() (monolithic, bias-combined -- no BX_ell_Sugi() diagram decomposition) evaluated directly from this calculator's own cosmology dep -- see
+            # the direct path of COMETTracerSpectrum2Poles.__call__.
+            use_jax = (self._backend == 'jax')
+            xp = jnp if use_jax else np
+            to_array = jnp.asarray if use_jax else np.asarray
+            cosmo_params = {name: to_array(value) for name, value in _cosmo_to_comet(self.cosmo).items()}
+            avir = self.avir.value if 'VDG' in self._model else None
+            md = self._md
+            cosmo_base = _comet_params_to_cosmology(cosmo_params, self.z, self._de_model, backend=self._backend)
+            qpar, qper = _comet_ap_params(cosmo_base, self._cosmo_fid, self.z, use_mpc=self._use_mpc, xp=xp)
+            f = xp.squeeze(cosmo_base.growth_rate(self.z))
+            self.qpar, self.qper, self.f, self.h = qpar, qper, f, self.cosmo['h']
+
+            # rescale_counterterms=True (default): NP0/NB0/MB0 are nbar-normalised but NOT
+            # h³-rescaled (no h-rescaling comment on these in _get_canonical_params applies
+            # to bispectrum params), ready to pass directly to PTEmu.Bell_Sugi() which
+            # uses them as-is (PTEmu.nbar = 1.0 so its internal 1/nbar division is a no-op).
+            # A must be known before _get_canonical_params(), which rescales the bias by it, so on the
+            # direct paths the linear spectrum is evaluated first (sigmaR_fixed does that itself);
+            # the pt paths can instead reuse the Pk_lin their table call has already produced.
+            self.A = _comet_amplitude_fixed(self._md, self._s_ratio, cosmo_params, self.z, self._de_model,
+                                            self._use_mpc, self._sigma_ref_fid)
+            canonical = self._get_canonical_params()
+            bell_params = dict(cosmo_params.items())
+            bell_params['z'] = float(self.z)
+            for name in ('b1', 'b2', 'g2', 'NP0', 'NB0', 'MB0', 'cB1', 'cB2'):
+                bell_params[name] = to_array(canonical[name])
+            if avir is not None:
+                bell_params['avirB'] = to_array(avir)
+
+            parts = md.Bell_Sugi(self.k, bell_params, ell=list(self.ells),
+                                 de_model=self._de_model, q_tr_lo=(self.qper, self.qpar),
+                                 quad_deg=self.quad_deg, mu12_transform=self.mu12_transform,
+                                 **_comet_spectrum3_extra_damping(self.redshift_smearing))
+            # JAX path returns {ll: jnp(npair,)} (squeezed); numpy path returns {ll: ndarray(npair,1)};
+            # xp.squeeze handles both shapes uniformly.
+            self.poles = xp.stack([xp.squeeze(xp.asarray(parts[ell])) for ell in self.ells], axis=0)
+            # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
+            # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
+            # The numpy (external) path still masks to NaN.
+            violation = _comet_range_violation(md, self.training_range, cosmo_params, xp=xp)
+            if not use_jax:
+                self.poles, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
+                                                                      for value in (self.poles, self.qpar, self.qper, self.A, self.f)]
+            if use_jax:
+                md.clear_jax_state()
+            return self.poles
         params = self._get_canonical_params()
+        # The coefficient of each diagram is the sum of the products of its factors (see COMETPTSpectrum3Poles.__post_init__).
         # NP0, NB0 and MB0 are already divided by nbar (resp. nbar^2).
-        coeff = _comet_bispectrum_coeffs(self._diagram_terms, params | {'1/nbar': 1.0})
-        self.poles = jnp.einsum('b,blk->lk', coeff, self.pt.table)
-        return self.poles
-
-    def _call_direct(self):
-        """pt=False path: PTEmu.Bell_Sugi() (monolithic, bias-combined -- no
-        BX_ell_Sugi() diagram decomposition) evaluated directly from this
-        calculator's own cosmology dep -- see COMETTracerSpectrum2Poles._call_direct()."""
-        _use_jax = (self._backend == 'jax')
-        xp = jnp if _use_jax else np
-        _wrap = jnp.asarray if _use_jax else np.asarray
-        cosmo_params = {k: _wrap(v) for k, v in _cosmo_to_comet(self.cosmo).items()}
-        avir = self.avir.value if 'VDG' in self._model else None
-        md = self._md
-        cosmo_base = _comet_params_to_cosmology(cosmo_params, self.z, self._de_model, backend=self._backend)
-        qpar, qper = _comet_ap_params(cosmo_base, self._cosmo_fid, self.z, use_mpc=self._use_mpc, xp=xp)
-        f = _comet_growth_rate(cosmo_base, self.z, xp=xp)
-        self.qpar, self.qper, self.f, self.h = qpar, qper, f, self.cosmo['h']
-
-        # rescale_counterterms=True (default): NP0/NB0/MB0 are nbar-normalised but NOT
-        # h³-rescaled (no h-rescaling comment on these in _get_canonical_params applies
-        # to bispectrum params), ready to pass directly to PTEmu.Bell_Sugi() which
-        # uses them as-is (PTEmu.nbar = 1.0 so its internal 1/nbar division is a no-op).
-        # A must be known before _get_canonical_params(), which rescales the bias by it, so on the
-        # direct paths the linear spectrum is evaluated first (sigmaR_fixed does that itself);
-        # the pt paths can instead reuse the Pk_lin their table call has already produced.
-        self.A = _comet_amplitude_fixed(self._md, self._s_ratio, cosmo_params, self.z, self._de_model,
-                                        self._use_mpc, self._sigma_ref_fid)
-        canonical = self._get_canonical_params()
-        bell_params = dict(cosmo_params.items())
-        bell_params['z'] = float(self.z)
-        for name in ('b1', 'b2', 'g2', 'NP0', 'NB0', 'MB0', 'cB1', 'cB2'):
-            bell_params[name] = _wrap(canonical[name])
-        if avir is not None:
-            bell_params['avirB'] = _wrap(avir)
-
-        parts = md.Bell_Sugi(self.k, bell_params, ell=list(self.ells),
-                             de_model=self._de_model, q_tr_lo=(self.qper, self.qpar),
-                             quad_deg=self.quad_deg, mu12_transform=self.mu12_transform,
-                             **_comet_extra_damping_kwargs(_comet_spectrum3_extra_damping(self.redshift_smearing)))
-        # JAX path returns {ll: jnp(npair,)} (squeezed); numpy path returns {ll: ndarray(npair,1)};
-        # xp.squeeze handles both shapes uniformly.
-        self.poles = xp.stack([xp.squeeze(xp.asarray(parts[ll])) for ll in self.ells], axis=0)
-        # PTEmu clipped its GP inputs (clip=True, the default) or extrapolated (clip=False): the outputs are finite outside the training domain; the
-        # distances outside are the `training_range` Constraints, hard or soft walls in the Posterior.
-        # The numpy (external) path still masks to NaN.
-        violation = _comet_range_violation(md, self.training_range, cosmo_params, xp=xp)
-        if not _use_jax:
-            self.poles, self.qpar, self.qper, self.A, self.f = [xp.where(violation == 0., value, xp.nan)
-                                                                  for value in (self.poles, self.qpar, self.qper, self.A, self.f)]
-        if _use_jax:
-            md.clear_jax_state()
+        values = params | {'1/nbar': 1.0}
+        coeffs = []
+        for terms in self._diagram_terms:
+            coeff = 0.
+            for factors in terms:
+                product = 1.
+                for factor in factors:
+                    product = product * values[factor]
+                coeff = coeff + product
+            coeffs.append(jnp.asarray(coeff))
+        self.poles = jnp.einsum('b,blk->lk', jnp.stack(coeffs), self.pt.table)
         return self.poles
 
     def _get_canonical_params(self, rescale_counterterms=True, only=None):
@@ -6369,16 +6406,16 @@ class _ScaledEmulator(CalculatorEmulator):
         # `build` ran the pipeline to trace it, so the calculator carries real state here and the
         # routing's constants can be read off it once -- rather than on the first `compute`,
         # which a training restored entirely from a checkpoint never reaches.
-        import jax
-
         # `self.calculator`, not the argument: `CalculatorEmulator.__init__` emulates a *copy*
         # (so that tracing the tree does not supersede a graph the caller already built on it),
         # and it is that copy `build` ran.  The argument was never called, so its state is
         # whatever it held before -- for a FOLPS pt, no `table` at all.
+        # The fiducial normalisation and the fiducial h are constants of the emulator -- the same
+        # at every node by construction -- so they are read once and kept.  Taking `sigma8_fid` from
+        # the run-time provider instead would pair two conventions that need not agree.
         children = jax.tree_util.tree_leaves(self.calculator.tree_flatten()[0])
-        self._set_fiducial(
-            {name: np.asarray(leaf) for name, leaf in zip(self.children_leafnames, children)},
-            {param.name: param.value for param in self.graph.params if not param.derived})
+        self._sigma8_fid = {name: np.asarray(leaf) for name, leaf in zip(self.children_leafnames, children)}['sigma8_fid']
+        self._h_fid = float(self.calculator.template._fiducial.h)
         # Resolve the preconditioning against the space, shadowing the class attribute.  A
         # template that does not vary `h` has none to precondition, and leaving the class value
         # standing is not merely wasteful: `emulator_namespace` reads the parameter, which is a
@@ -6600,7 +6637,7 @@ class _ScaledEmulator(CalculatorEmulator):
                                     for emulator, calculator in zip(providers, calculators)]
 
                 class _Providers(Calculator):
-                    # registers the requirements of every provider on the shared cosmology at build
+                    # it holds every provider, read at build
 
                     def __init__(self, providers=()):
                         self.providers = list(providers)
@@ -6615,10 +6652,9 @@ class _ScaledEmulator(CalculatorEmulator):
                     def tree_unflatten(cls, aux, children):
                         return object.__new__(cls)
 
+                # the build registers on the shared cosmology what the providers read, which the emulator below trains on (see
+                # CalculatorEmulator: it hands its copy of the cosmology the registry of this build)
                 build(_Providers(providers=scalar_providers))
-                # pinned as the pipeline does (cosmo.desilike.emulators.emulate_cosmology): a build of the cosmology alone starts its
-                # registry empty
-                cosmo.update(requirements=cosmo.get_requirements())
                 # As the tables' training: over the same MPI ranks (else each rank repeats every node), resumable next to its checkpoint
                 checkpoint = kwargs.get('checkpoint')
                 if checkpoint is not None:
@@ -6648,16 +6684,6 @@ class _ScaledEmulator(CalculatorEmulator):
             return
         template = self.calculator.template
         self.graph_scalars = _compile_scalars(template.clone() if self._scalars_cls is None else self._scalars_provider(template))
-
-    def _set_fiducial(self, values, params):
-        """Latch what the routing needs, from the state `build` left on the calculator.
-
-        The fiducial normalisation and the fiducial h are constants of the emulator -- the same
-        at every node by construction -- so they are read once and kept.  Taking `sigma8_fid` from
-        the run-time provider instead would pair two conventions that need not agree.
-        """
-        self._sigma8_fid = values['sigma8_fid']
-        self._h_fid = float(self.calculator.template._fiducial.h)
 
     # ── state ─────────────────────────────────────────────────────────────────
     def __getstate__(self):
@@ -6692,14 +6718,39 @@ class _ScaledEmulator(CalculatorEmulator):
         self._state_cosmology = state.get('emulator_cosmology', None)
         self._scalars_anchors = state.get('scalars_anchors', None)
 
-    def _ap_kmu(self, qpar, qper):
-        """``(jac, kap, muap)`` on the calculator's own (k, mu) grid.
+    def snap_flatten(self):
+        """Return the trained arrays of the engines, the fiducial amplitude (sigma8 at the tracer's redshift) and the h the scalars are divided
+        by, in which two tracers' (or redshifts') emulators differ, and the rest of what prediction reads. See
+        :meth:`~desilike.emulators.api.CalculatorEmulator.snap_flatten`.
 
-        Identical for every pt that keeps a distorted grid, so it lives here rather than being
-        repeated -- it was, verbatim, in the power-spectrum and fkpt emulators.
+        Deployed with ``cosmology='pipeline'``, the scalars come from the pipeline's
+        :class:`~desilike.theories.galaxy_clustering.template.ScalingScalars`, a dependency, so the aux leaves out what computes them otherwise
+        (the embedded cosmology, the redshift and fiducial it is anchored at); else it holds the compiled provider. The runtime caches (the
+        layout, made from the aux, the template of the deployment) are not part of it.
+
+        Returns
+        -------
+        snap : tuple or None
+            ``((children, sigma8_fid, h_fid), (aux, deployed cosmology, compiled scalar provider))``, *children* and *aux* those of the base
+            class; ``None`` as the base class.
         """
-        aux = self.aux
-        return _ap_k_mu(np.asarray(aux['k'])[:, None], np.asarray(aux['mu']), qpar, qper)
+        snap = super().snap_flatten()
+        if snap is None:
+            return None
+        children, aux = snap
+        for name in ['sigma8_fid', 'h_fid']:
+            aux.pop(name)
+        graph_scalars = None
+        if self._deployed_cosmology == 'pipeline':
+            for name in ['emulator_cosmology', 'scalars_anchors']:
+                aux.pop(name)
+        else:
+            graph_scalars = self.graph_scalars
+        return (children, self._sigma8_fid, self._h_fid), (aux, self._deployed_cosmology, graph_scalars)
+
+    def snap_unflatten(self, children):
+        children, self._sigma8_fid, self._h_fid = children
+        super().snap_unflatten(children)
 
     def transform(self, values, params):
         raise NotImplementedError
@@ -6734,7 +6785,7 @@ class _ScaledEmulator(CalculatorEmulator):
         # The grid q's carry the dilation; the exposed qpar / qper stay at the engine values --
         # the physical_aap normalization reads those, and feeding it dilated q's injects a
         # spurious s^3.
-        jac, kap, muap = self._ap_kmu(scalars['qpar'] / scale, scalars['qper'] / scale)
+        jac, kap, muap = _ap_k_mu(np.asarray(self.aux['k'])[:, None], np.asarray(self.aux['mu']), scalars['qpar'] / scale, scalars['qper'] / scale)
         placed = {'kap': kap, 'muap': muap, 'jac': jac,
                   'qpar': scalars['qpar'], 'qper': scalars['qper'],
                   'sigma8': scalars['sigma8'], 'fsigma8': scalars['fsigma8'],
@@ -6758,6 +6809,48 @@ class _ScaledEmulator(CalculatorEmulator):
         trailing ``f0``.  The children name themselves, so nothing else belongs here.
         """
         return {}
+
+
+@functools.cache
+def _folpsd_emulated_combine_bias_terms(h_name, h_fid, powers, order, sn1_power):
+    """Return the ``combine_bias_terms_spectrum2_poles`` that `FOLPSDEmulator.emulator_namespace` adds, dividing the run-time nuisance
+    parameters (in the order *order*) by their dilation s-powers *powers*, with ``s = h / h_fid``, h the parameter *h_name*.
+
+    One function is made per set of values: the deployments reading the same values hold the same function, and run as one snap group,
+    as a function is equal to itself only (aux data compare as JAX compares them).
+    """
+
+    def combine_bias_terms_spectrum2_poles(self, pars, bias_scheme, damping, *, pars_b=None,
+                                           cross_nuisance=None, **kwargs):
+        folpsv2 = _import_folps()
+        calculator = folpsv2.RSDMultipolesPowerSpectrumCalculator(model='FOLPSD')
+        scale = self.emulator_params[h_name].value / h_fid
+        vectors = [pars] if pars_b is None else [pars, pars_b]
+        converted = []
+        for vector in vectors:
+            vector = list(calculator.set_bias_scheme(pars=vector, bias_scheme=bias_scheme))
+            if len(vector) != len(order):
+                raise ValueError(f'folps returned {len(vector)} nuisance parameters, expected {len(order)} {order}')
+            converted.append([par / scale**power if power else par for par, power in zip(vector, powers)])
+        cross_options = {}
+        if pars_b is not None:
+            # Pair nuisance is already in Folps convention; its 8 entries omit the four biases.
+            if len(cross_nuisance) != 8:
+                raise ValueError('cross_nuisance must contain 8 Folps parameters')
+            pair = [par / scale**power if power else par for par, power in zip(cross_nuisance, powers[4:])]
+            cross_options = dict(pars_b=converted[1], cross_nuisance=pair)
+        if kwargs.get('sn1') is not None:
+            # sn1 * jac * kap^2 is built at run time from the dilated kap and jac, as folps' k^2 shot term
+            # (alphashot2) is: same powers, s^2 from kap^2 and s^3 from jac / nbar. Left undivided it carries a
+            # spurious (h / h_fid)^5 -- 21% at h = 0.70 -- an h-dependence of the amplitude that is not in the model.
+            kwargs['sn1'] = kwargs['sn1'] / scale**sn1_power
+        if kwargs.get('sn4') is not None:
+            # sn4 * jac * (kap muap)^4: s^4 from kap^4 (muap is dilation-invariant), s^3 from jac
+            kwargs['sn4'] = kwargs['sn4'] / scale**(sn1_power + 2)
+        return FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum2_poles(
+            self, converted[0], 'folps', damping, **cross_options, **kwargs)
+
+    return combine_bias_terms_spectrum2_poles
 
 
 class FOLPSDEmulator(_ScaledEmulator):
@@ -6871,47 +6964,13 @@ class FOLPSDEmulator(_ScaledEmulator):
         """
         if not self.precondition:
             return {}
-        emulator, h_fid = self, self._h_fid
         from desilike.theories.primordial_cosmology import find_conflicts
 
         # whatever this pipeline calls h: `emulator_params` is keyed by its names
         h_name = find_conflicts('h', self.space.params)[0]
-        powers = [self._nuisance_scale_powers.get(name, 0)
-                  for name in self._nuisance_names]
-        order = self._nuisance_names
-        sn1_power = self._nuisance_scale_powers['alphashot2']
-
-        def combine_bias_terms_spectrum2_poles(self, pars, bias_scheme, damping, *, pars_b=None,
-                                               cross_nuisance=None, **kwargs):
-            folpsv2 = _import_folps()
-            calculator = folpsv2.RSDMultipolesPowerSpectrumCalculator(model='FOLPSD')
-            scale = self.emulator_params[h_name].value / h_fid
-            vectors = [pars] if pars_b is None else [pars, pars_b]
-            converted = []
-            for vector in vectors:
-                vector = list(calculator.set_bias_scheme(pars=vector, bias_scheme=bias_scheme))
-                if len(vector) != len(order):
-                    raise ValueError(f'folps returned {len(vector)} nuisance parameters, expected {len(order)} {order}')
-                converted.append([par / scale**power if power else par for par, power in zip(vector, powers)])
-            cross_options = {}
-            if pars_b is not None:
-                # Pair nuisance is already in Folps convention; its 8 entries omit the four biases.
-                if len(cross_nuisance) != 8:
-                    raise ValueError('cross_nuisance must contain 8 Folps parameters')
-                pair = [par / scale**power if power else par for par, power in zip(cross_nuisance, powers[4:])]
-                cross_options = dict(pars_b=converted[1], cross_nuisance=pair)
-            if kwargs.get('sn1') is not None:
-                # sn1 * jac * kap^2 is built at run time from the dilated kap and jac, as folps' k^2 shot term
-                # (alphashot2) is: same powers, s^2 from kap^2 and s^3 from jac / nbar. Left undivided it carries a
-                # spurious (h / h_fid)^5 -- 21% at h = 0.70 -- an h-dependence of the amplitude that is not in the model.
-                kwargs['sn1'] = kwargs['sn1'] / scale**sn1_power
-            if kwargs.get('sn4') is not None:
-                # sn4 * jac * (kap muap)^4: s^4 from kap^4 (muap is dilation-invariant), s^3 from jac
-                kwargs['sn4'] = kwargs['sn4'] / scale**(sn1_power + 2)
-            return FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum2_poles(
-                self, converted[0], 'folps', damping, **cross_options, **kwargs)
-
-        return {'combine_bias_terms_spectrum2_poles': combine_bias_terms_spectrum2_poles}
+        powers = tuple(self._nuisance_scale_powers.get(name, 0) for name in self._nuisance_names)
+        method = _folpsd_emulated_combine_bias_terms(h_name, self._h_fid, powers, tuple(self._nuisance_names), self._nuisance_scale_powers['alphashot2'])
+        return {'combine_bias_terms_spectrum2_poles': method}
 
     def set_children_leafnames(self):
         """``kap, muap, jac``, the two tables column by column, then the scalars."""
@@ -7071,10 +7130,6 @@ class LPTEmulator(_ScaledEmulator):
                       'chi': 0, 'X13': 2, 'Y13': 2, 'X22': 2, 'Y22': 2, 'V1': 3, 'V3': 3, 'T': 3, 'X10': 2, 'Y10': 2, 'U3': 1, 'U11': 1,
                       'U20': 1, 'Us2': 1, 'Ub3': 1, 'theta': 0}
 
-    def _qint(self):
-        options = dict(self.aux['options'])
-        return np.logspace(-options['extrap_max'], -options['extrap_min'], options['N'])
-
     def transform(self, values, params):
         """Dilate the q-functions to the reference frame and divide the amplitude out; drop the scalars."""
         from velocileptors.LPT.lpt_rsd_jax import QFUNC_DEGREES
@@ -7083,7 +7138,8 @@ class LPTEmulator(_ScaledEmulator):
             scale, amplitude = self._preconditioning(values, params)
         else:
             scale, amplitude = 1., (values['sigma8'] / values['sigma8_fid'])**2
-        qint = self._qint()
+        options = dict(self.aux['options'])
+        qint = np.logspace(-options['extrap_max'], -options['extrap_min'], options['N'])
         for name, value in values.items():
             if not name.startswith('table.'): continue
             short = name.split('.')[-1]
@@ -7102,7 +7158,8 @@ class LPTEmulator(_ScaledEmulator):
             amplitude = (scalars['sigma_mpc'] / self._sigma8_fid)**2
         else:
             scale, amplitude = 1., (scalars['sigma8'] / self._sigma8_fid)**2
-        qint = self._qint()
+        options = dict(self.aux['options'])
+        qint = np.logspace(-options['extrap_max'], -options['extrap_min'], options['N'])
         # the derived cosmology parameters come from the run-time provider (`compute_scalars`), not from this grid: see `supplied_derived_names`
         out = {}
         for name, value in values.items():
@@ -7158,10 +7215,6 @@ class _LPTTableEmulator(_ScaledEmulator):
         self._shape_defaults = {name: float(self.graph_params[name].value) if name in self.graph_params else float(fiducial[name])
                                 for name in ['omega_b', 'omega_cdm', 'h', 'n_s']}
 
-    def _shape(self, params, name):
-        """Parameter ``name`` at ``params``, else its default (:attr:`_shape_defaults`)."""
-        return params.get(name, self._shape_defaults[name])
-
     @staticmethod
     def _drag_radius(omega_b, omega_cdm, h, m_ncdm=0.06):
         """r_d [Mpc/h], Aubourg et al. (2015) eq. 16 (N_eff 3.04), in closed form."""
@@ -7170,7 +7223,7 @@ class _LPTTableEmulator(_ScaledEmulator):
 
     def _dilation(self, params):
         """s = r_d / r_d,fid (closed form) at ``params``."""
-        omega_b, omega_cdm, h = (self._shape(params, name) for name in ['omega_b', 'omega_cdm', 'h'])
+        omega_b, omega_cdm, h = (params.get(name, self._shape_defaults[name]) for name in ['omega_b', 'omega_cdm', 'h'])
         return self._drag_radius(omega_b, omega_cdm, h, m_ncdm=self._m_ncdm) / self._r_drag_fid
 
     @staticmethod
@@ -7188,7 +7241,7 @@ class _LPTTableEmulator(_ScaledEmulator):
         rest of the frame being in :math:`k\,r_d`) times :math:`(k / 0.05)^{n_s - n_{s,\mathrm{fid}}}` at the true ``k_true`` [h/Mpc].
         Fitted as is, the linear power misses its tilt at low k (held-out 1e-2, to 1.8 at k = 5e-4); so conditioned, 2.7e-4 (7.5e-4 at most,
         at k ~ 0.2, whatever the degree: a linear interpolation of the template, see :meth:`_template_power`; cubic, 3e-5, 1e-4 at most)."""
-        h, n_s = self._shape(params, 'h'), self._shape(params, 'n_s')
+        h, n_s = (params.get(name, self._shape_defaults[name]) for name in ['h', 'n_s'])
         return jacobian * (h / self._h_fid)**3 * (k_true / 0.05)**(n_s - self._n_s_fid)
 
     def training_graph(self, calculator):
@@ -7223,7 +7276,8 @@ class _LPTTableEmulator(_ScaledEmulator):
         """From the training graph's outputs at a node (:meth:`training_graph`): the pt's q-functions, the template's linear power (k, P),
         sigma8, sigma8_fid, the dilation, the calculator's derived parameters, and whether a constraint is violated."""
         qfuncs, k_template, pk_template, sigma8, sigma8_fid = outputs
-        violated = any(np.any(np.asarray(derived[name]) > 0.) for name in derived if name in self._constraint_names)
+        constraint_names = set(get_params(self.graph, filter='constraint').names())
+        violated = any(np.any(np.asarray(derived[name]) > 0.) for name in derived if name in constraint_names)
         # the dilation from the node's parameters (their graph values when fixed), as at prediction
         dilation = float(self._dilation(params))
         return qfuncs, np.asarray(k_template), np.asarray(pk_template), np.asarray(sigma8), np.asarray(sigma8_fid), dilation, derived, violated
@@ -7255,8 +7309,9 @@ class LPTRealSpaceEmulator(_LPTTableEmulator):
     at the :math:`A^2` nodes from the rescaled q-functions. Up to ``k_switch`` the table is emulated in the reference frame dilated by
     :math:`s` (:math:`s^3 T(k / s)`), on the grid ``k_reference``, read at :math:`k s` by a not-a-knot cubic spline in log k; above, in the
     true k up to ``k_max`` and held constant beyond; at an amplitude node where stage 2 turns non-finite below ``k_max`` (high amplitudes,
-    from k ~ 2.9 h/Mpc at ln A = 0.4), held constant beyond its last finite k, as the angular bases hold the exact table. The columns 1, :math:`b_1`, :math:`b_1^2` and Zel'dovich are divided by :math:`A^2 P_\mathrm{lin}` (in each
-    part's frame), the linear power being emulated with them (in log over :meth:`_LPTTableEmulator._linear_baseline`).
+    from k ~ 2.9 h/Mpc at ln A = 0.4), held constant beyond its last finite k, as the angular bases hold the exact table. The columns 1, :math:`b_1`,
+    :math:`b_1^2` and Zel'dovich are divided by :math:`A^2 P_\mathrm{lin}` (in each part's frame), the linear power being emulated with them (in log over
+    :meth:`_LPTTableEmulator._linear_baseline`).
 
     Parameters
     ----------
@@ -7320,7 +7375,9 @@ class LPTRealSpaceEmulator(_LPTTableEmulator):
             last = max(int(np.argmin(finite[node_index])) - 1, 0)  # the last finite index of the leading finite run
             tables_high[node_index, last + 1:] = tables_high[node_index, last]
         values = {'nodes.low': dilation**3 * np.asarray(tables_low), 'nodes.high': tables_high, 'sigma8': sigma8, 'sigma8_fid': sigma8_fid}
-        values.update(self._linear_power(k_template, pk_template, amplitude, dilation))
+        # The template's linear power at A = 1, in the dilated frame on `k_reference` and in the true k in (`k_switch`, `k_max`].
+        values.update({'plin.low': dilation**3 * self._template_power(k_template, pk_template, self.k_reference / dilation) / amplitude,
+                       'plin.high': self._template_power(k_template, pk_template, k_high) / amplitude})
         values.update({f'{DERIVED}{name}': np.asarray(derived[name]) for name in self.derived_names})
         # outside a dependency's training box (a violated constraint): non-finite, so that the training refuses the node
         if violated:
@@ -7332,13 +7389,6 @@ class LPTRealSpaceEmulator(_LPTTableEmulator):
         k = np.asarray(self.aux['k'])
         return {'low': self._linear_baseline(params, self.k_reference / dilation, dilation**3),
                 'high': self._linear_baseline(params, k[(k > self.k_switch) & (k <= self.k_max)], 1.)}
-
-    def _linear_power(self, k_template, pk_template, amplitude, dilation):
-        """The node outputs ``plin.low``, ``plin.high``: the template's linear power at A = 1, in the dilated frame on ``k_reference``
-        and in the true k in (``k_switch``, ``k_max``]."""
-        k = np.asarray(self.aux['k'])
-        return {'plin.low': dilation**3 * self._template_power(k_template, pk_template, self.k_reference / dilation) / amplitude,
-                'plin.high': self._template_power(k_template, pk_template, k[(k > self.k_switch) & (k <= self.k_max)]) / amplitude}
 
     def transform(self, values, params):
         """Divide the linear columns by A^2 P_lin at each amplitude node; the linear power itself is emulated, in log over
@@ -7475,28 +7525,24 @@ class LPTRSDTableEmulator(_LPTTableEmulator):
         tables = np.asarray(self._stage2({name: jnp.asarray(value) for name, value in qfuncs.items()}, jnp.asarray(self.amplitude_nodes / amplitude),
                                          jnp.asarray(growth), jnp.asarray(k_table / dilation))) * dilation**3  # (namplitude, nnu, nk, 13)
         # not 'nodes': the training checkpoint stores its own 'nodes' next to the outputs
-        values = {'tables': tables, 'sigma8': sigma8, 'sigma8_fid': sigma8_fid} | self._linear_power(k_template, pk_template, amplitude, dilation)
+        # 'plin' is the template's linear power at A = 1, in the reference frame (on `k_table` / s, times s^3).
+        values = {'tables': tables, 'sigma8': sigma8, 'sigma8_fid': sigma8_fid,
+                  'plin': dilation**3 * self._template_power(k_template, pk_template, k_table / dilation) / amplitude}
         values.update({f'{DERIVED}{name}': np.asarray(derived[name]) for name in self.derived_names})
         # outside a dependency's training box (a violated constraint): non-finite, so that the training refuses the node
         if violated:
             values = {name: np.full_like(np.asarray(value, dtype='f8'), np.nan) for name, value in values.items()}
         return values
 
-    def _linear_power(self, k_template, pk_template, amplitude, dilation):
-        """The node output ``plin``: the template's linear power at A = 1, in the reference frame (on ``k_table`` / s, times s^3)."""
-        return {'plin': dilation**3 * self._template_power(k_template, pk_template, np.asarray(self.aux['k_table']) / dilation) / amplitude}
-
-    def _plin_baseline(self, params, dilation):
-        """:meth:`_linear_baseline` on the reference frame's grid (true k = ``k_table`` / s, Jacobian s^3)."""
-        return self._linear_baseline(params, np.asarray(self.aux['k_table']) / dilation, dilation**3)
-
     def transform(self, values, params):
         """Divide the linear columns by their linear forms at each amplitude node and the node's f; the linear power itself is
-        emulated, in log over :meth:`_linear_baseline`; drop the scalars."""
+        emulated, in log over :meth:`_linear_baseline` (on the reference frame's grid, true k = ``k_table`` / s, Jacobian s^3); drop the
+        scalars."""
         out = {name: value for name, value in values.items() if name.startswith(DERIVED)}
         plin = np.asarray(values['plin'])
         out['tables'] = np.asarray(values['tables']) / np.asarray(self._linear_forms(plin, params['f']))
-        out['plin'] = np.log(plin / self._plin_baseline(params, float(self._dilation(params))))
+        dilation = float(self._dilation(params))
+        out['plin'] = np.log(plin / self._linear_baseline(params, np.asarray(self.aux['k_table']) / dilation, dilation**3))
         return out
 
     def inverse_transform(self, values, params):
@@ -7504,7 +7550,7 @@ class LPTRSDTableEmulator(_LPTTableEmulator):
         in A^2; the dilation and the scalars from the provider."""
         amplitude, dilation, scalars = self._amplitude_and_dilation(params)
         growth = params['f']
-        plin = jnp.exp(values['plin']) * self._plin_baseline(params, dilation)
+        plin = jnp.exp(values['plin']) * self._linear_baseline(params, np.asarray(self.aux['k_table']) / dilation, dilation**3)
         tables = values['tables'] * self._linear_forms(plin, growth)
         table = jnp.tensordot(lagrange_weights(self.amplitude_nodes, amplitude), tables, axes=1)  # (nnu, nk, 13)
         inside = (amplitude >= self.amplitude_range[0]) & (amplitude <= self.amplitude_range[1])
@@ -7726,7 +7772,15 @@ class GeoFPTAXPTSpectrum2Poles(Calculator):
         """Return a proposed (empty) :class:`~desilike.parameter.VariableCollection`: this
         calculator owns no parameters; cosmological parameters come from the ``template`` dependency."""
         return propose_params_multitracer([], tracers)
-    
+
+    def snap_flatten(self):
+        """Return, as children, the template's redshift, and as aux the output wavenumbers and the integration grid, from which the
+        static 1-loop kernel is made."""
+        return (self._z,), (self.k, self._q)
+
+    def snap_unflatten(self, children):
+        self._z, = children
+
     def __init__(self, k=None, template=None, tracers=None, params=None, **kwargs):
         # Nodes (Calculator deps) and their update() live in __init__.
         vc = type(self).propose_params(tracers=tracers)
@@ -7760,7 +7814,9 @@ class GeoFPTAXPTSpectrum2Poles(Calculator):
         
         # Compute the static 1-loop kernel
         self._kernel13_d = pt_kernel(self.k, self._q, self._wq)
-    
+        # The template's redshift, which is not part of its outputs: read here, so that each calculator of a snap group has its own
+        self._z = float(self.template.z)
+
     def __call__(self):
         from geofptax.kernels import pt_pk_1loop
         
@@ -7771,7 +7827,7 @@ class GeoFPTAXPTSpectrum2Poles(Calculator):
         self.sigma8 = self.template.sigma8
         self.fsigma8 = self.template.fsigma8
         self.sigma8_fid = self.template.sigma8_fid
-        self.z = float(self.template.z)
+        self.z = self._z
         #self.h = self.template.h if hasattr(self.template, 'h') else self.template.cosmo['h']
         
         # 1. Interpolate linear power spectrum to the integration grid
@@ -7863,7 +7919,14 @@ class GeoFPTAXTracerSpectrum3Poles(Calculator):
                 Parameter('sigma_B', value=5., prior=None, ref=dict(dist='norm', loc=5., scale=1.), latex=r'\sigma_B'),
             ]
         return propose_params_multitracer(auto_params, tracers)
-    
+
+    def snap_flatten(self):
+        """Return, as children, the number density, and as aux the wavenumbers, multipoles, basis, prior basis and integration options."""
+        return (self._nbar,), (self.k, self.ells, self.basis, self._prior_basis, self._num_points, self._geo_expansion)
+
+    def snap_unflatten(self, children):
+        self._nbar, = children
+
     def __init__(self, k=None, pt=None, ells=None, template=None, basis='sugiyama',
                  geo_expansion='poly', prior_basis='physical_aap',
                  tracers=None, params=None, **kwargs):
@@ -7919,7 +7982,7 @@ class GeoFPTAXTracerSpectrum3Poles(Calculator):
                 ells = ((0, 0, 0), (2, 0, 2))
             else:  # scoccimarro
                 ells = ((0, 0, 0), (2, 0, 0))
-        self.ells = tuple(tuple(int(e) for e in ell) for ell in ells)
+        self.ells = tuple(tuple(int(ell_component) for ell_component in ell) for ell in ells)
         
         # PT dependency
         if pt is None:

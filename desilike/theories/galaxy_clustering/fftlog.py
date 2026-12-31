@@ -6,14 +6,9 @@ Only the subset needed for :class:`PowerToCorrelation` is included.
 """
 
 import numpy as np
-from scipy.special import loggamma as numpy_loggamma
 import jax
 from jax import numpy as jnp
-
-
-def _loggamma(x):
-    result_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
-    return jax.pure_callback(numpy_loggamma, result_shape, x)
+from cosmoprimo.fftlog import jax_loggamma as _loggamma
 
 
 def pad(array, pad_width, axis=-1, extrap=0):

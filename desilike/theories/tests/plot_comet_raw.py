@@ -98,17 +98,17 @@ print('--- raw PTEmu.Pell (no desilike) ---')
 print(f'  P0(k=0.1) = {np.interp(0.1, k, pk_raw[0]):.4f}  (desilike: {np.interp(0.1, k, pk_comet[0]):.4f})')
 print(f'  P0(k=0.1) Kaiser = {np.interp(0.1, k, pk_kaiser[0]):.4f}')
 
-# --- Manual reproduction of _call_direct with numpy backend ---
+# --- Manual reproduction of the direct path of __call__ with numpy backend ---
 # This isolates whether the issue is in the param conversion or in the JAX backend.
 from desilike.theories.galaxy_clustering.full_shape import (
     _cosmo_to_comet, _comet_params_to_cosmology,
     _comet_ap_params, _comet_growth_amplitude,
-    _load_comet_model,
 )
 
 params_manual = {k: float(v) for k, v in _cosmo_to_comet(theory_comet.cosmo).items()}
 params_manual['z'] = float(Z)
-md_manual = _load_comet_model('VDG_infty', use_mpc=False)
+from comet.PTEmu import PTEmu
+md_manual = PTEmu(model='VDG_infty', use_Mpc=False)
 
 cosmo_base_manual = _comet_params_to_cosmology(params_manual, Z, theory_comet._de_model, backend='numpy')
 cosmo_fid_manual  = _comet_params_to_cosmology(
@@ -120,7 +120,7 @@ AsD_m, f_m     = _comet_growth_amplitude(cosmo_base_manual, cosmo_fid_manual, Z)
 A_AP_m = 1.0 / (float(qper_m)**2 * float(qpar_m))
 b1_m   = B1P / (float(AsD_m) * A_AP_m**0.5)
 
-print('--- manual _call_direct (numpy backend) ---')
+print('--- manual direct path of __call__ (numpy backend) ---')
 print(f'  qpar={float(qpar_m):.6f}  qper={float(qper_m):.6f}  AsD={float(AsD_m):.6f}  f={float(f_m):.6f}')
 print(f'  b1_canonical = {b1_m:.6f}')
 

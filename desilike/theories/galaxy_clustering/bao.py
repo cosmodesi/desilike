@@ -25,7 +25,7 @@ ResummedBAOWigglesTracerCorrelation2Poles
 
 import numpy as np
 import jax.numpy as jnp
-import interpax
+from cosmoprimo.jax import interp1d
 from scipy import special, integrate
 
 from ...base import Calculator
@@ -41,12 +41,11 @@ def _interp_loglog(k_query, k_knots, pk_knots):
     """Cubic spline interpolation of pk in log10(k)-pk space.
 
     Accepts any shape for k_query; k_knots and pk_knots must be 1-D.
-    Uses constant extrapolation beyond the knot range.
+    The end pieces are continued beyond the knot range.
     """
     shape = jnp.shape(k_query)
     flat = jnp.ravel(k_query)
-    result = interpax.interp1d(jnp.log10(flat), jnp.log10(k_knots), pk_knots,
-                                method='cubic', extrap=True)
+    result = interp1d(jnp.log10(flat), jnp.log10(k_knots), pk_knots, method='cubic')
     return jnp.reshape(result, shape)
 
 
@@ -59,6 +58,7 @@ class ProjectToPoles:
     """
 
     def __init__(self, mu=20, ells=(0, 2, 4)):
+        self._definition = (int(mu), tuple(int(ell) for ell in ells))
         # Symmetric GL quadrature: 2*mu nodes on [-1,1], keep upper half [0,1].
         x_full, w_full = np.polynomial.legendre.leggauss(2 * mu)
         x = x_full[mu:]
@@ -70,6 +70,14 @@ class ProjectToPoles:
     def __call__(self, pkmu):
         """Sum over mu: pkmu (n_k, n_mu) -> spectrum (n_ells, n_k)."""
         return jnp.sum(pkmu * self.wmu[:, None, :], axis=-1)
+
+    def __eq__(self, other):
+        """Return whether *other* projects the same, with as many mu nodes onto the same multipoles: the calculators holding equal
+        projectors in their snap aux run as one snap group."""
+        return type(other) is type(self) and self._definition == other._definition
+
+    def __hash__(self):
+        return hash(self._definition)
 
 
 # ── damped BAO multipoles ─────────────────────────────────────────────────────
@@ -184,6 +192,16 @@ class DampedBAOWigglesPTSpectrum2Poles(Calculator):
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
         self._mu = self._to_poles.mu  # shape (n_mu,), GL nodes in [0, 1]
 
+    def snap_flatten(self):
+        """Return the reconstruction smoothing radius as children, and as aux the grids and options ``__call__`` reads."""
+        # See `Calculator.snap_flatten`. The pts of the tracers of a pipeline, each reading its own template, run as one vmapped call in
+        # traced graphs. `_mu` is the projector's.
+        return (self.smoothing_radius,), (self.k, self.ells, self.mode, self.model, self._to_poles)
+
+    def snap_unflatten(self, children):
+        """Set the smoothing radius of one member of a snap group."""
+        self.smoothing_radius, = children
+
     def __call__(self):
         template = self.template
         k = self.k[:, None]   # (n_k, 1)  — broadcast with mu
@@ -206,7 +224,8 @@ class DampedBAOWigglesPTSpectrum2Poles(Calculator):
             # product of the two fields' Lorentzian kernels: an auto spectrum gets the kernel squared
             return 1. / ((1. + 0.5 * (sigmas[0] * k * mu) ** 2) * (1. + 0.5 * (sigmas[1] * k * mu) ** 2))
 
-        # AP-distorted coordinates; shapes (n_k, n_mu).
+        # AP-distorted coordinates; shapes (n_k, n_mu). They are computed from the template's outputs, which the members of a snap group
+        # read each from its own template (the parameters of a template are not batched with the pts reading it).
         _jac, kap, muap = template.ap_k_mu(k, mu)
         pknowap = _interp_loglog(kap, template.k, template.pknow_dd)
         pkap = _interp_loglog(kap, template.k, template.pk_dd)
@@ -364,28 +383,32 @@ class ResummedBAOWigglesPTSpectrum2Poles(Calculator):
         self._shotnoise = float(shotnoise)
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
         self._mu = self._to_poles.mu
-
-    def _sigma_base(self):
-        """Compute damping-scale integrals from the fiducial no-wiggle PK.
-
-        Uses scipy (numpy ops); runs at Python execution time (once at JIT trace).
-        Returns numpy scalars (sigma_nl2, sigma_dd2, sigma_x2_or_None, sigma_sn2).
-        """
-        k = self.template.k            # numpy, set in template.__post_init__
-        pknow = self.template._pknow_dd_fid  # numpy, set in template.__post_init__
-        q = self.template._rs_drag_fid  # float, set in template.__post_init__
-        j0 = special.jn(0, q * k)
+        # The damping scales, from the template's fiducial no-wiggle spectrum (its __post_init__ has run): the damping-scale integrals,
+        # computed with scipy at build, as floats (sigma_nl2, sigma_dd2, sigma_x2 or None, sigma_sn2).
+        k_template, pknow = self.template.k, self.template._pknow_dd_fid
+        j0 = special.jn(0, self.template._rs_drag_fid * k_template)
         if self.mode:
-            sk = np.exp(-0.5 * (k * self.smoothing_radius) ** 2)
+            smoothing_kernel = np.exp(-0.5 * (k_template * self.smoothing_radius) ** 2)
         else:
-            sk = np.zeros_like(k)
-        skc = 1. - sk
+            smoothing_kernel = np.zeros_like(k_template)
+        smoothing_complement = 1. - smoothing_kernel
         norm = 1. / (3. * np.pi ** 2)
-        sigma_nl2 = norm * float(integrate.simpson((1. - j0) * pknow, x=k))
-        sigma_dd2 = norm * float(integrate.simpson((1. - j0) * skc ** 2 * pknow, x=k))
-        sigma_x2 = norm * float(integrate.simpson((1. - j0) * skc * pknow, x=k)) if self.mode == 'reciso' else None
+        sigma_nl2 = norm * float(integrate.simpson((1. - j0) * pknow, x=k_template))
+        sigma_dd2 = norm * float(integrate.simpson((1. - j0) * smoothing_complement ** 2 * pknow, x=k_template))
+        sigma_x2 = norm * float(integrate.simpson((1. - j0) * smoothing_complement * pknow, x=k_template)) if self.mode == 'reciso' else None
         sigma_sn2 = 1. / (self.smoothing_radius * 6. * np.pi ** 1.5)
-        return sigma_nl2, sigma_dd2, sigma_x2, sigma_sn2
+        self._sigmas = sigma_nl2, sigma_dd2, sigma_x2, sigma_sn2
+
+    def snap_flatten(self):
+        """Return the smoothing radius, the shot noise and the damping scales as children, and as aux the grids and options ``__call__``
+        reads."""
+        # See `Calculator.snap_flatten`. The damping scales come from each tracer's fiducial template, so the pts of the tracers of a
+        # pipeline run as one vmapped call in traced graphs, each with its own. `_mu` is the projector's.
+        return (self.smoothing_radius, self._shotnoise, self._sigmas), (self.k, self.ells, self.mode, self.model, self._to_poles)
+
+    def snap_unflatten(self, children):
+        """Set the smoothing radius, the shot noise and the damping scales of one member of a snap group."""
+        self.smoothing_radius, self._shotnoise, self._sigmas = children
 
     def __call__(self):
         template = self.template
@@ -394,12 +417,13 @@ class ResummedBAOWigglesPTSpectrum2Poles(Calculator):
 
         f = self.dbeta * template.f
 
+        # AP distortion from the template's outputs, which the members of a snap group read each from its own template.
         _jac, kap, muap = template.ap_k_mu(k, mu)
         pknow_ap = _interp_loglog(kap, template.k, template.pknow_dd)
         pk_ap = _interp_loglog(kap, template.k, template.pk_dd)
 
-        # Damping scales: numpy at trace time, become JIT constants.
-        sigma_nl2, sigma_dd2_base, sigma_x2, sigma_sn2 = self._sigma_base()
+        # Damping scales, computed at build from the fiducial template.
+        sigma_nl2, sigma_dd2_base, sigma_x2, sigma_sn2 = self._sigmas
         sigma_dd2 = sigma_dd2_base + self._shotnoise * sigma_sn2 / self.b1 ** 2
 
         # Resummed BAO wiggles evaluated at AP-distorted (kap, muap).
@@ -613,9 +637,9 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
         # Separate broadband params (al*) from PT params; route each to the right owner.
         # We bypass assign_params for bb_params because some basenames (e.g. al0_0) are valid
         # identifiers and would be split out of the list, breaking matrix row-index correspondence.
-        bb_basenames = {p.basename for p in _bb_spectrum_auto_params(_ells, broadband)}
-        bb_vc = VariableCollection([p for p in vc if p.basename in bb_basenames])
-        pt_vc = VariableCollection([p for p in vc if p.basename not in bb_basenames])
+        bb_basenames = {param.basename for param in _bb_spectrum_auto_params(_ells, broadband)}
+        bb_vc = VariableCollection([param for param in vc if param.basename in bb_basenames])
+        pt_vc = VariableCollection([param for param in vc if param.basename not in bb_basenames])
         self.bb_params = list(bb_vc)
         if k is None:
             k = np.linspace(0.01, 0.2, 101)
@@ -632,7 +656,7 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
         kp_val = float(kp) if kp is not None else 2. * np.pi / self.pt.template._rs_drag_fid
         kernel = None if 'power' in broadband else broadband[:3]  # 'pcs2', 'pcs-sym' -> 'pcs'
         if kernel is not None:
-            pk_now_at = lambda ki: float(np.interp(ki, self.pt.template.k, self.pt.template._pknow_dd_fid))
+            pk_now_at = lambda k: float(np.interp(k, self.pt.template.k, self.pt.template._pknow_dd_fid))
         # Build one matrix row per param, grouped by ell.
         # Basename format: 'al{ell}_{pow_or_ik}' (e.g. 'al0_-2', 'al2_1').
         rows_per_ell = [[] for _ in _ells]
@@ -652,6 +676,16 @@ class _BAOWigglesTracerSpectrum2Poles(Calculator):
                 rows_per_ell[ill].append(w * pk_now_at(float(np.clip(val * kp_val, self.k[0], self.k[-1]))))
         self._bb_ell_matrices = [np.stack(rows) if rows else np.zeros((0, len(self.k))) for rows in rows_per_ell]
         self._bb_ell_param_indices = param_indices_per_ell
+
+    def snap_flatten(self):
+        """Return the broadband basis matrices as children, and as aux k, the multipoles and the parameter each basis row is weighted by."""
+        # See `Calculator.snap_flatten`. A kernel basis is scaled by the tracer's fiducial no-wiggle spectrum, so the matrices may differ
+        # between the tracers of a pipeline, which run as one vmapped call in traced graphs.
+        return (self._bb_ell_matrices,), (self.k, self.ells, self._bb_ell_param_indices)
+
+    def snap_unflatten(self, children):
+        """Set the broadband basis matrices of one member of a snap group."""
+        self._bb_ell_matrices, = children
 
     def __call__(self):
         broadband = jnp.zeros((len(self.ells), len(self.k)))
@@ -755,7 +789,16 @@ class SpectrumToCorrelation:
             extrap_high = (pole[-1] + slope_high * self.logk_high) * self.damp_high
             tmp.append(jnp.concatenate([interp_mid, extrap_high]))
         s_arr, corr_arr = self.fftlog(jnp.vstack(tmp))
-        return jnp.stack([jnp.interp(self.s, ss, cc) for ss, cc in zip(s_arr, corr_arr)])
+        return jnp.stack([jnp.interp(self.s, s_row, corr_row) for s_row, corr_row in zip(s_arr, corr_arr)])
+
+    def __eq__(self, other):
+        """Return whether *other* transforms the same, at the same separations, multipoles and input wavenumbers: the calculators holding
+        equal transforms in their snap aux run as one snap group."""
+        return (type(other) is type(self) and self.ells == other.ells and np.array_equal(self.s, other.s)
+                and np.array_equal(self.kin, other.kin))
+
+    def __hash__(self):
+        return hash((self.ells, self.s.tobytes(), self.kin.tobytes()))
 
 
 # ── bare correlation function multipoles ─────────────────────────────────────
@@ -782,6 +825,12 @@ class _BAOWigglesPTCorrelation2Poles(Calculator):
     def __post_init__(self, s=None, pt=None, ells=(0, 2)):
         # Non-node setup only.
         self._to_correlation = SpectrumToCorrelation(s=self.s, ells=self.ells, kin=np.geomspace(1e-4, 0.6, 300))
+
+    def snap_flatten(self):
+        """Return no children and, as aux, the separations, the multipoles and the FFTLog transform ``__call__`` reads."""
+        # See `Calculator.snap_flatten`. `__call__` transforms its pt's outputs, so the correlations of the tracers of a pipeline run as one
+        # vmapped call in traced graphs if they have the same separations.
+        return (), (self.s, self.ells, self._to_correlation)
 
     def __call__(self):
         self.poles = self._to_correlation(self.pt.poles)
@@ -887,13 +936,13 @@ class _BAOWigglesTracerCorrelation2Poles(Calculator):
             vc = VariableCollection(params)
 
         # Separate broadband params from PT params; route each to the right owner.
-        bb_basenames = {p.basename for p in _bb_correlation_auto_params(_ells, broadband)}
-        pt_vc = VariableCollection([p for p in vc if p.basename not in bb_basenames])
+        bb_basenames = {param.basename for param in _bb_correlation_auto_params(_ells, broadband)}
+        pt_vc = VariableCollection([param for param in vc if param.basename not in bb_basenames])
 
         if 'power' in broadband or broadband == 'even-power':
             # Power-law: al params live on this class; pt is a bare PT.
             # Store as ordered list; _trace_graph discovers them via self.bb_params.
-            bb_vc = VariableCollection([p for p in vc if p.basename in bb_basenames])
+            bb_vc = VariableCollection([param for param in vc if param.basename in bb_basenames])
             self.bb_params = list(bb_vc)
             if pt is None:
                 pt = self._default_pt_cls(tracers=tracers, params=pt_vc if len(pt_vc) else None, **kwargs)
@@ -902,8 +951,8 @@ class _BAOWigglesTracerCorrelation2Poles(Calculator):
         else:
             # Kernel: al params + PT params go to the inner tracer spectrum dep; bl params stay here.
             # pt (if provided) is a bare PT, forwarded to the tracer spectrum — matching bak.
-            al_vc = VariableCollection([p for p in vc if p.basename in bb_basenames and p.basename.startswith('al') and not p.fixed])
-            bl_vc = VariableCollection([p for p in vc if p.basename in bb_basenames and p.basename.startswith('bl')])
+            al_vc = VariableCollection([param for param in vc if param.basename in bb_basenames and param.basename.startswith('al') and not param.fixed])
+            bl_vc = VariableCollection([param for param in vc if param.basename in bb_basenames and param.basename.startswith('bl')])
             self.pt = self._default_tracer_cls(broadband=broadband, tracers=tracers, pt=pt, params=al_vc + pt_vc, **kwargs)
             self.pt.update(k=np.geomspace(1e-4, 0.6, 300), ells=_ells)
             # bl params: real-space correction; stored as list so _trace_graph discovers them.
@@ -934,6 +983,17 @@ class _BAOWigglesTracerCorrelation2Poles(Calculator):
         self._bb_ell_matrices = [np.stack(rows) if rows else np.zeros((0, len(self.s))) for rows in rows_per_ell]
         self._bb_ell_param_indices = param_indices_per_ell
         self._bb_params_flat = bb_params_flat
+
+    def snap_flatten(self):
+        """Return the broadband basis matrices as children, and as aux the separations, the multipoles, the parameter each basis row is
+        weighted by and the FFTLog transform."""
+        # See `Calculator.snap_flatten`. The tracers of a pipeline run as one vmapped call in traced graphs. `_bb_params_flat` holds this
+        # calculator's own parameters, whose values the batched call sets.
+        return (self._bb_ell_matrices,), (self.s, self.ells, self._bb_ell_param_indices, self._to_correlation)
+
+    def snap_unflatten(self, children):
+        """Set the broadband basis matrices of one member of a snap group."""
+        self._bb_ell_matrices, = children
 
     def __call__(self):
         xi_bare = self._to_correlation(self.pt.poles)

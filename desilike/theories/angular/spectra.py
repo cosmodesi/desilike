@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from cosmoprimo import constants
 
 from desilike.base import Calculator
+from desilike.parameter import Variable
 from desilike.emulators.api import CalculatorEmulator
 from desilike.theories.primordial_cosmology import CosmoprimoCosmology
 from . import limber
@@ -130,13 +131,12 @@ class KappaKappaSpectrum(Calculator):
         # (cosmoprimo integrates its growth from z ~ 400) and as 1 / (1 + z) beyond, where W_kappa -> 0 anyway
         self._z_lookup = np.expm1(np.linspace(0., np.log1p(1500.), 4096))
         self._z_growth = np.expm1(np.linspace(np.log1p(self._z_nonlinear_max), np.log1p(400.), 128))
-        self.cosmo.add_requirements({
-            'fourier.pk': [{'of': 'phi_plus_psi', 'z': self._z_nonlinear, 'k': self._k, 'non_linear': True},
-                           {'of': 'phi_plus_psi', 'z': self._z_nonlinear_max, 'k': self._k}],
-            'background.comoving_radial_distance': [{'z': self._z_lookup}],
-            'background.growth_factor': [{'z': self._z_growth}],
-            'thermodynamics.z_star': None,
-            'params.Omega_k': None})
+
+    def snap_flatten(self):
+        """Return no children, and the multipoles, the redshift bounds, the quadrature order and the grids (aux): the redshift bounds set
+        the grids, so that spectra of one pipeline run as one vmapped call in traced graphs only with the same settings (see
+        :meth:`Calculator.snap_flatten`)."""
+        return (), (self.ell, self._ell_nodes, self._z_min, self._z_nonlinear_max, self._order, self._k, self._z_nonlinear, self._z_lookup, self._z_growth)
 
     @classmethod
     def get_emulator_cls(cls):
@@ -244,14 +244,22 @@ class MagnificationSpectrum(Calculator):
         count = max(NONLINEAR_NODE_MINIMUM, int(np.ceil(NONLINEAR_NODE_DENSITY * (np.log1p(self._z_source[1]) - np.log1p(z_low)))))
         nodes = np.expm1(np.linspace(np.log1p(z_low), np.log1p(self._z_source[1]), count))
         self._z_nonlinear = nodes if zeff is None else np.unique(np.concatenate([nodes, [float(zeff)]]))
+        # the spline in redshift on these nodes, a linear map of the data, computed here and batched with the nodes, as KappaGalaxyBasis's
+        self._z_nonlinear_basis = limber.cubic_spline_basis(np.log1p(self._z_nonlinear))
         self._z_lookup = np.expm1(np.linspace(0., np.log1p(1500.), 4096))
-        requirements = {'fourier.pk': [{'of': 'phi_plus_psi', 'z': self._z_nonlinear, 'k': self._k, 'non_linear': True}],
-                        'background.comoving_radial_distance': [{'z': self._z_lookup}],
-                        'background.efunc': [{'z': self._z_lookup}],
-                        'params.Omega_k': None}
-        if self.kind == 'kappa':
-            requirements['thermodynamics.z_star'] = None
-        self.cosmo.add_requirements(requirements)
+
+    def snap_flatten(self):
+        """Return the source redshift distribution, its bounds and normalization, the lower redshift of the projection and the redshift
+        nodes of the non-linear power with their spline basis (children), and the multipoles, the kind, the quadrature order and the k and
+        lookup grids (aux): the magnification spectra of a pipeline's bins run as one vmapped call in traced graphs when their redshift grids
+        have the same sizes (see :meth:`Calculator.snap_flatten`)."""
+        children = (self._z_nodes, self._nz_nodes, self._z_source, self._nz_normalization, self._z_foreground_min, self._z_nonlinear,
+                    self._z_nonlinear_basis)
+        return children, (self.ell, self.kind, self._order, self._k, self._z_lookup)
+
+    def snap_unflatten(self, children):
+        (self._z_nodes, self._nz_nodes, self._z_source, self._nz_normalization, self._z_foreground_min, self._z_nonlinear,
+         self._z_nonlinear_basis) = children
 
     @classmethod
     def get_emulator_cls(cls):
@@ -284,7 +292,7 @@ class MagnificationSpectrum(Calculator):
             kernel = magnification**2
         k = limber.limber_wavenumbers(self.ell, f_k)
         table = jnp.stack([cosmo.get('fourier.pk', of='phi_plus_psi', z=redshift, k=self._k, non_linear=True) for redshift in self._z_nonlinear])
-        power = limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(z, self._z_nonlinear, table))
+        power = limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(z, self._z_nonlinear, table, basis=self._z_nonlinear_basis))
         # two lensing legs
         self.value = limber.project(weights, kernel, f_k, limber.lensing_leg(k)**2 * power)
         return self.value
@@ -461,6 +469,21 @@ class KappaGalaxyBasis(Calculator):
     #: :class:`MagnificationSpectrum`'s kind of the magnification term
     _magnification_kind = 'kappa'
 
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its cosmology (`get`, at its redshifts), its real-space table, its magnification
+        # spectrum and its instance data: the bases of a pipeline's bins run as one vmapped call in traced graphs, each with its redshift
+        # distribution, effective redshift and fiducial normalizations, when their redshift grids have the same sizes and their models and
+        # grids are the same.
+        children = (self._z_nodes, self._nz_nodes, self._zeff, self._z_source, self._nz_normalization, self._z_nonlinear, self._z_nonlinear_basis,
+                    self._sigma8_fid, self._efunc_fid, self._dm_fid)
+        aux = (self.model, self._magnification, self._redshift_mode, self._order, self._k, self._z_lookup, self.ell_nodes,
+               getattr(self, '_heft_emulator', None))
+        return children, aux
+
+    def snap_unflatten(self, children):
+        (self._z_nodes, self._nz_nodes, self._zeff, self._z_source, self._nz_normalization, self._z_nonlinear, self._z_nonlinear_basis,
+         self._sigma8_fid, self._efunc_fid, self._dm_fid) = children
+
     def __init__(self, ell=None, z=None, nz=None, zeff=None, cosmo=None, method='limber', model='linear', magnification=True, redshift_mode='effective',
                  z_foreground_min=1e-3, order=128, k=None, ell_exact_max=100, ell_log_count=96, engine='camb', fiducial='DESI', pt=None, lpt_options=None, real_space=None,
                  magnification_spectrum=None):
@@ -506,7 +529,7 @@ class KappaGalaxyBasis(Calculator):
         self.model, self._magnification, self._redshift_mode = model, bool(magnification), redshift_mode
         self._z_nodes, self._nz_nodes = np.asarray(z, dtype='f8'), np.asarray(nz, dtype='f8')
         self._zeff, self._order = float(zeff), int(order)
-        self._z_source = (float(self._z_nodes[0]), float(self._z_nodes[-1]))
+        self._z_source = np.array([self._z_nodes[0], self._z_nodes[-1]])  # an array, so that snap batches it
         self._z_foreground_min = float(z_foreground_min)
         z_norm, weights_norm = limber.nodes_and_weights(*self._z_source, order=4 * self._order)
         self._nz_normalization = float(np.sum(weights_norm * limber.piecewise_linear_density(z_norm, self._z_nodes, self._nz_nodes)))
@@ -514,24 +537,15 @@ class KappaGalaxyBasis(Calculator):
         z_low = min(self._z_foreground_min, self._z_source[0])
         count = max(NONLINEAR_NODE_MINIMUM, int(np.ceil(NONLINEAR_NODE_DENSITY * (np.log1p(self._z_source[1]) - np.log1p(z_low)))))
         self._z_nonlinear = np.unique(np.concatenate([np.expm1(np.linspace(np.log1p(z_low), np.log1p(self._z_source[1]), count)), [self._zeff]]))
+        # the spline in redshift on these nodes (limber.spline_in_redshift) is a linear map of the data, computed here and batched with the nodes
+        self._z_nonlinear_basis = limber.cubic_spline_basis(np.log1p(self._z_nonlinear))
         self._z_lookup = np.expm1(np.linspace(0., np.log1p(1500.), 4096))
-        nonlinear = [{'of': 'delta_m', 'z': self._z_nonlinear, 'k': self._k, 'non_linear': True}] if self.model == 'linear' else []
-        self.cosmo.add_requirements({
-            'fourier.pk': nonlinear + [{'of': 'delta_m', 'z': self._z_nonlinear, 'k': self._k}, {'of': 'delta_cb', 'z': self._z_nonlinear, 'k': self._k},
-                                       {'of': 'phi_plus_psi', 'z': self._z_nonlinear, 'k': self._k}],
-            'fourier.sigma8_z': [{'of': 'delta_cb', 'z': self._zeff}],
-            'background.comoving_radial_distance': [{'z': self._z_lookup}],
-            'background.efunc': [{'z': self._z_lookup}, {'z': self._zeff}],
-            'background.comoving_transverse_distance': [{'z': self._zeff}],
-            'thermodynamics.z_star': None,
-            'params.Omega_k': None})
         if self.model == 'heft':
             import warnings
             from aemulus_heft.heft_emu_jax import NNHEFTEmulator
             with warnings.catch_warnings():  # its float32 buffers, filled from float64 weight files
                 warnings.filterwarnings('ignore', message='scatter inputs have incompatible types', category=FutureWarning)
                 self._heft_emulator = NNHEFTEmulator()
-            self.cosmo.add_requirements({f'params.{name}': None for name in ['omega_b', 'omega_cdm', 'w0_fld', 'wa_fld', 'n_s', 'logA', 'h', 'm_ncdm']})
         if self.model == 'lpt':
             template = getattr(self.real_space, 'template', None)  # an emulated table has none: its redshift was checked when it was built
             if template is not None and abs(float(template.z) - self._zeff) > 1e-6:
@@ -553,7 +567,8 @@ class KappaGalaxyBasis(Calculator):
         (k^2 / 2) times the linear Weyl to matter amplitude ratio, (P_{Phi + Psi} / P_mm)^(1/2)."""
         ratio = jnp.sqrt(jnp.stack([cosmo.get('fourier.pk', of='phi_plus_psi', z=redshift, k=self._k) / cosmo.get('fourier.pk', of='delta_m', z=redshift, k=self._k)
                                     for redshift in self._z_nonlinear]))
-        return limber.lensing_leg(k) * limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(z, self._z_nonlinear, ratio))
+        return limber.lensing_leg(k) * limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(z, self._z_nonlinear, ratio,
+                                                                                                          basis=self._z_nonlinear_basis))
 
     def _galaxy_kernel(self, z, log_efunc):
         """The galaxy kernel W_g at ``z``, ``log_efunc`` the log of E(z) on the lookup grid."""
@@ -607,13 +622,14 @@ class KappaGalaxyBasis(Calculator):
             table_cb = table * jnp.stack([jnp.sqrt(cosmo.get('fourier.pk', of='delta_cb', z=redshift, k=self._k) / cosmo.get('fourier.pk', of='delta_m', z=redshift, k=self._k))
                                           for redshift in self._z_nonlinear])
             if self._redshift_mode == 'effective':
-                pk = limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(jnp.array([self._zeff]), self._z_nonlinear, table_cb)[0])
+                pk = limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(jnp.array([self._zeff]), self._z_nonlinear, table_cb,
+                                                                                         basis=self._z_nonlinear_basis)[0])
             else:
-                pk = limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(z, self._z_nonlinear, table_cb))
+                pk = limber.power_law_interpolate(k, self._k, limber.spline_in_redshift(z, self._z_nonlinear, table_cb, basis=self._z_nonlinear_basis))
             projected = project(pk)
             columns, self.counterterm = [projected, projected], project(-0.5 * k**2 * pk)
         elif self.model == 'heft':  # (1, b1^L, b2^L / 2, bs^L)
-            import interpax
+            from cosmoprimo.jax import interp1d
             # the spectra at zeff (effective mode) or at each quadrature node
             z_heft = jnp.array([self._zeff]) if self._redshift_mode == 'effective' else z
             # inputs (ombh2, omch2, w0, n_s, ln(10^10 A_s), H0, m_nu, z): ln(10^10 A_s), whatever the emulator's docstring says; k in h/Mpc,
@@ -626,8 +642,7 @@ class KappaGalaxyBasis(Calculator):
             def cubic_zero_outside(spectrum, k_at):
                 # not-a-knot cubic in k, zero outside the emulator's support (C3's continuation), evaluated at the clipped k so that the branch
                 # not taken carries no NaN
-                value = interpax.CubicSpline(k_native, spectrum, axis=-1, bc_type='not-a-knot', extrapolate=False, check=False)(
-                    jnp.clip(k_at, k_native[0], k_native[-1]))
+                value = interp1d(jnp.clip(k_at, k_native[0], k_native[-1]), k_native, spectrum, method='cubic2')
                 return jnp.where((k_at >= k_native[0]) & (k_at <= k_native[-1]), value, 0.)
 
             if z_heft.size == 1:  # one spectrum, at every quadrature node
@@ -711,6 +726,10 @@ class KappaGalaxySpectrum(Calculator):
         With ``basis=None``, the other arguments of :class:`KappaGalaxyBasis`: ``z``, ``nz``, ``zeff``, ``cosmo``, ``pt``, ``real_space``, ...;
         ignored with a basis.
     """
+    def snap_flatten(self):
+        # See `Calculator.snap_flatten`. `__call__` reads its parameters, its basis's outputs and its instance data, which must be the same:
+        # the bins of a pipeline run as one vmapped call in traced graphs.
+        return (), (self.ell, self._prior_basis, self._b3_basis, self._magnification)
 
     @classmethod
     def propose_params(cls, tracers=None, model='linear', magnification=True):
@@ -911,6 +930,9 @@ class GalaxyGalaxySpectrum(Calculator):
     Parameters are those of :class:`KappaGalaxySpectrum` (``model='lpt'`` only), the basis a :class:`GalaxyGalaxyBasis`, whose ``z, nz``
     are the galaxies' own redshift distribution (the packages' ``dndz``).
     """
+    def snap_flatten(self):
+        # As KappaGalaxySpectrum's: the bins of a pipeline run as one vmapped call in traced graphs (see `Calculator.snap_flatten`).
+        return (), (self.ell, self._prior_basis, self._b3_basis, self._magnification)
 
     @classmethod
     def propose_params(cls, tracers=None, model='lpt', magnification=True):
@@ -1137,7 +1159,24 @@ class LensingResponseCorrectedSpectrum(Calculator):
         # BB read only when a block weights it: a cosmology without BB (e.g. an emulated Cl set with no BB network) serves no 'bb'
         self._uses_bb = any(np.any(derivatives[2] != 0.) for derivatives in [self._response_derivatives, self._n1_primary_derivatives]
                             if derivatives is not None)
-        self.cosmo.add_requirements({'harmonic.lensed_cl': [{'ellmax': self._ellmax}]})
+
+    def snap_flatten(self):
+        """Return the arrays of the correction, ``None`` where not given (children), and the mode, with in mode 'sampled' the legs, what
+        selects the primary CMB spectra, and the calibration and polarization efficiency given as numbers rather than parameters (aux): the
+        corrected spectra of a pipeline run as one vmapped call in traced graphs (see :meth:`Calculator.snap_flatten`)."""
+        children = (self._n1_lensing, self._n1_lensing_fiducial)
+        if self._mode == 'marginalized':
+            return children + (self._factor, self._column_factor, self._fractional, self._offset, self._additive), (self._mode,)
+        children += (self._response_derivatives, self._response_offset, self._n1_primary_derivatives, self._n1_primary_offset)
+        fixed = tuple(None if isinstance(value, Variable) else value for value in (self.calibration, self.polarization_efficiency))
+        return children, (self._mode, self._legs, self._primary_ells, self._n1_primary_ells, self._ellmax, self._uses_bb, fixed)
+
+    def snap_unflatten(self, children):
+        self._n1_lensing, self._n1_lensing_fiducial = children[:2]
+        if self._mode == 'marginalized':
+            self._factor, self._column_factor, self._fractional, self._offset, self._additive = children[2:]
+        else:
+            self._response_derivatives, self._response_offset, self._n1_primary_derivatives, self._n1_primary_offset = children[2:]
 
     def __call__(self):
         raw = jnp.ravel(self.theory.spectrum)
@@ -1182,28 +1221,31 @@ class LensingResponseCorrectedSpectrum(Calculator):
 # its basis map and preconditioner are computed with
 
 
+# The linear power spectrum of baryons + CDM [(Mpc/h)^3] the preconditioners read is the Eisenstein & Hu no-wiggle spectrum at
+# GROWTH_ANCHOR_Z (:func:`_growth_anchor_power`), grown from there with cosmoprimo's ODE growth of cb (:func:`_growth_ratio`, with massive
+# neutrinos and w0wa dark energy in the background, where the engine's approximation is off in w0waCDM), and as 1 / (1 + z) beyond. The
+# ODE's own normalization (D = a at z = 500, where radiation is still ~15% of matter) put sigma8 ~6% below the engine's, and the ODE is
+# not solved beyond z = 500.
+
+#: Redshift where the growth of the linear power spectrum meets the Eisenstein & Hu engine's (matter domination)
+GROWTH_ANCHOR_Z = 100.
+
+
 def _growth_ratio(cosmo, z):
-    """The growth of :func:`_linear_power` at redshifts ``z`` relative to today's of the engine, shape (nz,)."""
+    """The growth of the linear power spectrum at redshifts ``z`` relative to that at :data:`GROWTH_ANCHOR_Z`, shape (nz,)."""
     from cosmoprimo.cosmology import DefaultBackground
-    background, anchor = DefaultBackground(cosmo), 100.
     z = jnp.atleast_1d(z)
-    growth = background.growth_factor(jnp.minimum(z, anchor), mass='cb') / background.growth_factor(anchor, mass='cb')
-    growth = growth * jnp.minimum(1., (1. + anchor) / (1. + z)) * cosmo.get_background().growth_factor(anchor, znorm=0.)
-    return growth / cosmo.get_background().growth_factor(0., znorm=0.)
+    # the growth is unnormalized (znorm=0.), at z and at the anchor at once, in one evaluation of the ODE's spline
+    growth = DefaultBackground(cosmo).growth_factor(jnp.append(jnp.minimum(z, GROWTH_ANCHOR_Z), GROWTH_ANCHOR_Z), mass='cb', znorm=0.)
+    return growth[:-1] / growth[-1] * jnp.minimum(1., (1. + GROWTH_ANCHOR_Z) / (1. + z))
 
 
-def _power_today(cosmo, k):
-    """The Eisenstein & Hu no-wiggle power spectrum [(Mpc/h)^3] of ``cosmo`` today at wavenumbers ``k`` [h/Mpc], shape (nk,)."""
-    return cosmo.get_fourier().pk_interpolator(of='delta_m').to_1d(z=0.)(k)
-
-
-def _linear_power(cosmo, k, z):
-    """The linear power spectrum of baryons + CDM [(Mpc/h)^3] at wavenumbers ``k`` [h/Mpc] and redshifts ``z``, shape (nz, nk): the
-    Eisenstein & Hu no-wiggle spectrum today (:func:`_power_today`), its growth replaced by cosmoprimo's ODE growth of cb (:func:`_growth_ratio`:
-    massive neutrinos and w0wa dark energy in the background; the engine's approximation is off in w0waCDM). The ODE is normalized at
-    z = 100 to the engine's matter-domination growth, 1 / (1 + z) beyond: its own normalization (D = a at z = 500, where radiation is
-    still ~15% of matter) put sigma8 ~6% below the engine's, and it is not solved beyond z = 500."""
-    return _growth_ratio(cosmo, z)[:, None] ** 2 * _power_today(cosmo, k)[None, :]
+def _growth_anchor_power(cosmo, k):
+    """The Eisenstein & Hu no-wiggle power spectrum [(Mpc/h)^3] of ``cosmo`` at :data:`GROWTH_ANCHOR_Z` and wavenumbers ``k`` [h/Mpc],
+    shape (nk,)."""
+    # the interpolator's only redshift is the anchor, so that its numpy-or-jax probe evaluates the same growth as the call
+    z = np.array([GROWTH_ANCHOR_Z])
+    return cosmo.get_fourier().pk_interpolator(of='delta_m', z=z)(k, z=z)[:, 0]
 
 
 #: Wavenumbers [h/Mpc] of the sigma8 integral of :func:`_lensing_amplitude`
@@ -1211,11 +1253,11 @@ AMPLITUDE_K = np.geomspace(1e-4, 50., 512)
 
 
 def _lensing_amplitude(cosmo, linear_power=None):
-    r""":math:`\log(\sigma_8 \Omega_m^{1/4})` of ``cosmo``, :math:`\sigma_8` of baryons + CDM today (:func:`_linear_power`; ``linear_power``
+    r""":math:`\log(\sigma_8 \Omega_m^{1/4})` of ``cosmo``, :math:`\sigma_8` of baryons + CDM today (the linear power spectrum; ``linear_power``
     when given, computed already on :data:`AMPLITUDE_K`)."""
     k = AMPLITUDE_K  # h/Mpc
     if linear_power is None:
-        linear_power = _linear_power(cosmo, k, 0.)[0]
+        linear_power = _growth_ratio(cosmo, 0.)[0] ** 2 * _growth_anchor_power(cosmo, k)
     x = 8. * k
     window = 3. * (np.sin(x) - x * np.cos(x)) / x ** 3
     sigma8 = jnp.sqrt(jnp.trapezoid(linear_power * k ** 3 / (2. * np.pi ** 2) * window ** 2, np.log(k)))
@@ -1230,20 +1272,13 @@ def _comoving_distances(cosmo, z):
 
 #: Wavenumbers [h/Mpc] of the HMcode boost of :func:`limber_preconditioner`, interpolated from there
 PRECONDITIONER_BOOST_K = np.geomspace(1e-4, 30., 128)
-
-
-def _preconditioner_boost_grid(kind):
-    """The name of the redshift grid of the HMcode boost of :func:`limber_preconditioner` for ``kind``: 'kk' or 'magnification'."""
-    return 'kk' if kind == 'kk' else 'magnification'
-
-
-def _preconditioner_boost_redshifts(kind):
-    """The redshifts of the HMcode boost of :func:`limber_preconditioner` for ``kind``, interpolated from there: to 6 for C_L^kk, 3 else."""
-    return np.linspace(1e-3, 6. if _preconditioner_boost_grid(kind) == 'kk' else 3., 12)
+#: Redshifts of the HMcode boost of :func:`limber_preconditioner`, interpolated from there, per grid: to 6 for C_L^kk ('kk'), 3 for the
+#: magnification kernels ('magnification'); the grid of a kind is 'kk' for C_L^kk, 'magnification' else
+PRECONDITIONER_BOOST_REDSHIFTS = {'kk': np.linspace(1e-3, 6., 12), 'magnification': np.linspace(1e-3, 3., 12)}
 
 
 def _preconditioner_log_boost(cosmo, fiducial, z, linear=None):
-    r"""The log of cosmoprimo's HMcode2020 boost (its integration grids reduced) of the linear power of ``cosmo`` (:func:`_linear_power`;
+    r"""The log of cosmoprimo's HMcode2020 boost (its integration grids reduced) of the linear power of ``cosmo`` (the growth ratio squared times the anchor power;
     ``linear`` when given, computed already on :data:`PRECONDITIONER_BOOST_K` x ``z``) at redshifts ``z`` (numpy), shape (nz, nk) on
     :data:`PRECONDITIONER_BOOST_K`. HMcode reads the neutrino mass and CMB temperature of ``fiducial``, a cosmology of no traced parameter
     (it converts them with numpy). HMcode treats each redshift on its own: the boost on several grids is that on their concatenation."""
@@ -1259,7 +1294,7 @@ def _preconditioner_log_boost(cosmo, fiducial, z, linear=None):
 
     k_h, h = PRECONDITIONER_BOOST_K, cosmo['h']
     if linear is None:
-        linear = _linear_power(cosmo, k_h, z)  # (Mpc/h)^3
+        linear = _growth_ratio(cosmo, z)[:, None] ** 2 * _growth_anchor_power(cosmo, k_h)[None, :]  # (Mpc/h)^3
     hmcode = FastHMcode2020({'Omega_m': cosmo['Omega_m'], 'Omega_b': cosmo['Omega_b'], 'Omega_cdm': cosmo['Omega_cdm'], 'Omega_de': 1. - cosmo['Omega_m'],
                              'h': h, 'n_s': cosmo['n_s'], 'w0_fld': cosmo['w0_fld'], 'wa_fld': cosmo['wa_fld'], 'T_cmb': fiducial['T_cmb'],
                              'm_ncdm': fiducial['m_ncdm_tot']})
@@ -1270,16 +1305,9 @@ def _preconditioner_log_boost(cosmo, fiducial, z, linear=None):
 LIMBER_K = np.geomspace(1e-5, 50., 600)
 
 
-def _limber_redshift_grid(kind, nz_z=None):
-    """The redshift grid :func:`limber_preconditioner` integrates the C_ell of ``kind`` on, a key of :func:`_limber_redshifts`: ('log1p', 900.)
-    for C_L^kk, ('linear', the n(z)'s ``nz_z`` maximum) else."""
-    # the lensing kernel to near last scattering, uniform in log(1 + z): cut at z = 6 it missed the lenses beyond, a large share where dark
-    # energy suppresses the late growth (w0 > 0: preconditioner / exact C_L^kk off by up to a factor 3.6, correlated with w0)
-    return ('log1p', 900.) if kind == 'kk' else ('linear', float(np.max(nz_z)))
-
-
 def _limber_redshifts(grid):
-    """The 300 redshifts of the grid ``grid`` (:func:`_limber_redshift_grid`) from 1e-3."""
+    """The 300 redshifts of the grid ``grid``, ``(spacing, z_max)``, from 1e-3: ('log1p', 900.) for C_L^kk, ('linear', the n(z)'s maximum)
+    else (see :meth:`LimberPreconditionerCosmology.register`)."""
     spacing, z_max = grid
     if spacing == 'log1p':
         return np.expm1(np.linspace(np.log1p(1e-3), np.log1p(z_max), 300))
@@ -1288,18 +1316,18 @@ def _limber_redshifts(grid):
 
 def _limber_cosmology(cosmo, z):
     """What :func:`limber_preconditioner` reads of ``cosmo`` on the redshifts ``z``: 'chi_star' and 'chi' the comoving distances [Mpc] to
-    last scattering and to ``z``, 'efunc' H(z) / H0, 'growth_ratio' (:func:`_growth_ratio`), 'power_today' (:func:`_power_today`) on
-    :data:`LIMBER_K` / h."""
+    last scattering and to ``z``, 'efunc' H(z) / H0, 'growth_ratio' (:func:`_growth_ratio`), 'growth_anchor_power' (:func:`_growth_anchor_power`)
+    on :data:`LIMBER_K` / h."""
     background, h = cosmo.get_background(), cosmo['h']
     return {'chi_star': background.comoving_radial_distance(cosmo.get_thermodynamics().z_star) / h, 'chi': background.comoving_radial_distance(z) / h,
-            'efunc': background.efunc(z), 'growth_ratio': _growth_ratio(cosmo, z), 'power_today': _power_today(cosmo, LIMBER_K / h)}
+            'efunc': background.efunc(z), 'growth_ratio': _growth_ratio(cosmo, z), 'growth_anchor_power': _growth_anchor_power(cosmo, LIMBER_K / h)}
 
 
 def limber_preconditioner(kind, cosmo, fiducial, ell, z, nz_z=None, nz_values=None, nell=64, log_boost=None, cosmology=None):
     r"""The Limber C_ell of ``kind`` 'kk' (C_L^kk), 'kmu' (kappa x magnification) or 'mumu' (magnification x magnification) of the n(z)
-    (``nz_z``, ``nz_values``), integrated on the redshifts ``z``, on the linear power of ``cosmo`` (:func:`_linear_power`) with
+    (``nz_z``, ``nz_values``), integrated on the redshifts ``z``, on the linear power of ``cosmo`` with
     cosmoprimo's HMcode2020 boost (:func:`_preconditioner_log_boost`, of ``fiducial``'s neutrino mass and CMB temperature, at
-    :func:`_preconditioner_boost_redshifts`); on ``ell``, computed on ``nell`` log-spaced multipoles and interpolated in log-log.
+    :data:`PRECONDITIONER_BOOST_REDSHIFTS`); on ``ell``, computed on ``nell`` log-spaced multipoles and interpolated in log-log.
     ``log_boost`` and ``cosmology`` (:func:`_limber_cosmology` on ``z``), when given, are computed already, e.g. by a
     :class:`LimberPreconditionerCosmology` for every emulator at once. Not a model of the data but a preconditioner: it carries the
     leading dependence of the C_ell on the cosmology, so that the emulated ratio is nearly flat in it (measured on the linear one, 256
@@ -1316,9 +1344,9 @@ def limber_preconditioner(kind, cosmo, fiducial, ell, z, nz_z=None, nz_values=No
     hubble = cosmology['efunc'] * 100. * h / (constants.c / 1e3)  # H(z) / c [1/Mpc]
     lensing_prefactor = 1.5 * cosmo['Omega_m'] * h ** 2 * (100. / (constants.c / 1e3)) ** 2 * (1. + z) * chi
     kgrid = LIMBER_K  # 1/Mpc
-    power = cosmology['growth_ratio'][:, None] ** 2 * cosmology['power_today'][None, :] / h ** 3  # Mpc^3, _linear_power at kgrid / h
+    power = cosmology['growth_ratio'][:, None] ** 2 * cosmology['growth_anchor_power'][None, :] / h ** 3  # Mpc^3, the linear power at kgrid / h
     # the HMcode boost on a coarse grid (k in h/Mpc, numpy as hmcode wants), interpolated in z and read back on kgrid [1/Mpc] at k / h
-    k_h, z_coarse = PRECONDITIONER_BOOST_K, _preconditioner_boost_redshifts(kind)
+    k_h, z_coarse = PRECONDITIONER_BOOST_K, PRECONDITIONER_BOOST_REDSHIFTS['kk' if kind == 'kk' else 'magnification']
     if log_boost is None:
         log_boost = _preconditioner_log_boost(cosmo, fiducial, z_coarse)  # (nz_coarse, nk_h)
     log_boost = jax.vmap(lambda row: jnp.interp(jnp.log(kgrid / h), jnp.log(k_h), row))(log_boost)  # on kgrid, 1 outside
@@ -1371,9 +1399,9 @@ class LimberPreconditionerCosmology(Calculator):
     z_bases : tuple, default=()
         Redshifts of the 'lensing' basis's second distance.
     boost_grids : tuple, default=()
-        Redshift grids of the HMcode boost, 'kk' and / or 'magnification' (:func:`_preconditioner_boost_redshifts`).
+        Redshift grids of the HMcode boost, 'kk' and / or 'magnification' (:data:`PRECONDITIONER_BOOST_REDSHIFTS`).
     limber_grids : tuple, default=()
-        Redshift grids the Limber integrals are computed on (:func:`_limber_redshift_grid`).
+        Redshift grids the Limber integrals are computed on (:func:`_limber_redshifts`).
 
     Attributes set by ``__call__``
     ------------------------------
@@ -1387,8 +1415,8 @@ class LimberPreconditionerCosmology(Calculator):
         :func:`_limber_cosmology` on each of ``limber_grids``: 'chi', 'efunc' and 'growth_ratio', arrays (300,).
     chi_star : array ()
         The distance [Mpc] to last scattering.
-    limber_power_today : array (nk,)
-        The Eisenstein & Hu power today [(Mpc/h)^3] on :data:`LIMBER_K` / h.
+    limber_growth_anchor_power : array (nk,)
+        The Eisenstein & Hu power at :data:`GROWTH_ANCHOR_Z` [(Mpc/h)^3] on :data:`LIMBER_K` / h.
     """
 
     def __init__(self, cosmo_params=None, basenames=None, anchors=None, z_bases=(), boost_grids=(), limber_grids=()):
@@ -1417,8 +1445,11 @@ class LimberPreconditionerCosmology(Calculator):
         z_bases = set(kwargs.get('z_bases', ())) | ({emulator.z_basis} if emulator.basis == 'lensing' else set())
         boost_grids, limber_grids = set(kwargs.get('boost_grids', ())), set(kwargs.get('limber_grids', ()))
         if emulator.precondition_kind is not None:
-            boost_grids.add(_preconditioner_boost_grid(emulator.precondition_kind))
-            limber_grids.add(_limber_redshift_grid(emulator.precondition_kind, emulator.nz_z))
+            boost_grids.add('kk' if emulator.precondition_kind == 'kk' else 'magnification')
+            # the Limber redshift grid, a key of `_limber_redshifts`: ('log1p', 900.) for C_L^kk, ('linear', the n(z)'s maximum) else; the
+            # lensing kernel to near last scattering, uniform in log(1 + z): cut at z = 6 it missed the lenses beyond, a large share where dark
+            # energy suppresses the late growth (w0 > 0: preconditioner / exact C_L^kk off by up to a factor 3.6, correlated with w0)
+            limber_grids.add(('log1p', 900.) if emulator.precondition_kind == 'kk' else ('linear', float(np.max(emulator.nz_z))))
         self.update(cosmo_params=cosmo_params, basenames=basenames, anchors=anchors, z_bases=tuple(sorted(z_bases)),
                     boost_grids=tuple(sorted(boost_grids)), limber_grids=tuple(sorted(limber_grids)))
 
@@ -1444,16 +1475,17 @@ class LimberPreconditionerCosmology(Calculator):
             shared['amplitude'] = piece('amplitude', _lensing_amplitude)
             shared['distances'][emulator.z_basis] = piece(('distances', emulator.z_basis), lambda cosmo: _comoving_distances(cosmo, emulator.z_basis))
         if emulator.precondition_kind is not None:
-            boost_grid = _preconditioner_boost_grid(emulator.precondition_kind)
+            boost_grid = 'kk' if emulator.precondition_kind == 'kk' else 'magnification'
             shared['log_boosts'][boost_grid] = piece(('log_boost', boost_grid), lambda cosmo: _preconditioner_log_boost(
-                cosmo, emulator._smooth_fiducial, _preconditioner_boost_redshifts(boost_grid)))
-            limber_grid = _limber_redshift_grid(emulator.precondition_kind, emulator.nz_z)
+                cosmo, emulator._smooth_fiducial, PRECONDITIONER_BOOST_REDSHIFTS[boost_grid]))
+            # the Limber redshift grid, as in `register`
+            limber_grid = ('log1p', 900.) if emulator.precondition_kind == 'kk' else ('linear', float(np.max(emulator.nz_z)))
             shared['limber'][limber_grid] = piece(('limber', limber_grid), lambda cosmo: _limber_cosmology(cosmo, jnp.asarray(_limber_redshifts(limber_grid))))
         return shared
 
     def shared_values(self):
         """What :meth:`SpectraBasisEmulator._to_training` and :meth:`SpectraBasisEmulator._limber_preconditioner` take as ``shared``."""
-        limber = {grid: {**values, 'chi_star': self.chi_star, 'power_today': self.limber_power_today}
+        limber = {grid: {**values, 'chi_star': self.chi_star, 'growth_anchor_power': self.limber_growth_anchor_power}
                   for grid, values in zip(self._limber_grids, self.limber)}
         return {'amplitude': self.amplitude, 'distances': dict(zip(self._z_bases, self.distances)),
                 'log_boosts': dict(zip(self._boost_grids, self.log_boosts)), 'limber': limber}
@@ -1463,16 +1495,16 @@ class LimberPreconditionerCosmology(Calculator):
         user = {self._basenames[name]: param.value for name, param in self.cosmo_params.items()}
         cosmo = self._smooth_fiducial.clone(**{name: user.get(name, value) for name, value in self._defaults.items()})
         background, h = cosmo.get_background(), cosmo['h']
-        boost_redshifts = [_preconditioner_boost_redshifts(grid) for grid in self._boost_grids]
+        boost_redshifts = [PRECONDITIONER_BOOST_REDSHIFTS[grid] for grid in self._boost_grids]
         limber_redshifts = [_limber_redshifts(grid) for grid in self._limber_grids]
         # one evaluation of each function on the concatenation of every grid, split after
         boost_sizes, limber_sizes = [z.size for z in boost_redshifts], [z.size for z in limber_redshifts]
         boost_z, limber_z = np.concatenate([np.zeros(0)] + boost_redshifts), np.concatenate([np.zeros(0)] + limber_redshifts)
         growth_ratio = _growth_ratio(cosmo, np.concatenate([[0.], boost_z, limber_z]))  # today: the amplitude's
         boost_growth_ratio, limber_growth_ratio = growth_ratio[1:1 + boost_z.size], growth_ratio[1 + boost_z.size:]
-        power_today = _power_today(cosmo, jnp.concatenate([AMPLITUDE_K, PRECONDITIONER_BOOST_K, LIMBER_K / h]))
-        amplitude_power, boost_power = power_today[:AMPLITUDE_K.size], power_today[AMPLITUDE_K.size:AMPLITUDE_K.size + PRECONDITIONER_BOOST_K.size]
-        self.limber_power_today = power_today[AMPLITUDE_K.size + PRECONDITIONER_BOOST_K.size:]
+        anchor_power = _growth_anchor_power(cosmo, jnp.concatenate([AMPLITUDE_K, PRECONDITIONER_BOOST_K, LIMBER_K / h]))
+        amplitude_power, boost_power = anchor_power[:AMPLITUDE_K.size], anchor_power[AMPLITUDE_K.size:AMPLITUDE_K.size + PRECONDITIONER_BOOST_K.size]
+        self.limber_growth_anchor_power = anchor_power[AMPLITUDE_K.size + PRECONDITIONER_BOOST_K.size:]
         self.amplitude = _lensing_amplitude(cosmo, linear_power=growth_ratio[0] ** 2 * amplitude_power)
         z_star = cosmo.get_thermodynamics().z_star
         chi = background.comoving_radial_distance(jnp.concatenate([jnp.atleast_1d(z_star), jnp.asarray(self._z_bases, dtype='f8'), limber_z])) / h
@@ -1491,14 +1523,14 @@ class LimberPreconditionerCosmology(Calculator):
         return self
 
     def tree_flatten(self):
-        children = [self.amplitude, list(self.distances), list(self.log_boosts), list(self.limber), self.chi_star, self.limber_power_today]
+        children = [self.amplitude, list(self.distances), list(self.log_boosts), list(self.limber), self.chi_star, self.limber_growth_anchor_power]
         return children, {'z_bases': self._z_bases, 'boost_grids': self._boost_grids, 'limber_grids': self._limber_grids}
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
         obj.amplitude, obj.distances, obj.log_boosts, obj.limber = children[0], list(children[1]), list(children[2]), list(children[3])
-        obj.chi_star, obj.limber_power_today = children[4], children[5]
+        obj.chi_star, obj.limber_growth_anchor_power = children[4], children[5]
         obj._z_bases, obj._boost_grids, obj._limber_grids = aux['z_bases'], aux['boost_grids'], aux['limber_grids']
         return obj
 
@@ -1723,10 +1755,11 @@ class SpectraBasisEmulator(CalculatorEmulator):
         """``{leaf name: C_ell}`` of :func:`limber_preconditioner` at the pipeline's parameters ``user`` (by basename); ``shared``, a
         :class:`LimberPreconditionerCosmology`'s values at the same parameters, saves computing the HMcode boost, growth, distances and
         Eisenstein & Hu power."""
-        grid = _limber_redshift_grid(self.precondition_kind, self.nz_z)
+        # the Limber redshift grid and the boost grid, as in `LimberPreconditionerCosmology.register`
+        grid = ('log1p', 900.) if self.precondition_kind == 'kk' else ('linear', float(np.max(self.nz_z)))
         log_boost, cosmology = None, None
         if shared is not None:
-            log_boost, cosmology = shared['log_boosts'][_preconditioner_boost_grid(self.precondition_kind)], shared['limber'][grid]
+            log_boost, cosmology = shared['log_boosts']['kk' if self.precondition_kind == 'kk' else 'magnification'], shared['limber'][grid]
         cl = limber_preconditioner(self.precondition_kind, self._cosmo(user), self._smooth_fiducial, self.aux['ell'], _limber_redshifts(grid),
                                    nz_z=self.nz_z, nz_values=self.nz_values, log_boost=log_boost, cosmology=cosmology)
         return {self.children_leafnames[0]: cl}

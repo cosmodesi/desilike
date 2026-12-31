@@ -22,7 +22,6 @@ Reference: the DESI Y3 C3-CMBx likelihood (``desi_y3_c3_cmbx_lklh_theory.theory.
 import functools
 
 import numpy as np
-import jax
 import jax.numpy as jnp
 
 
@@ -109,9 +108,12 @@ def comoving_transverse_distance(chi, curvature):
     # near K = 0, the series in K chi^2 (accurate to 1e-17): the closed forms go through |K|^(1/2), whose derivative diverges at K = 0
     small = jnp.abs(curvature_chi2) < 1e-3
     series = chi * (1. - curvature_chi2 / 6. + curvature_chi2**2 / 120. - curvature_chi2**3 / 5040.)
-    # the closed forms evaluated at a harmless curvature where small, so that the branch not taken carries no NaN into the gradient
+    # The closed forms are evaluated at a harmless point where small, so that the branch not taken carries no NaN into the gradient. A
+    # placeholder curvature of 1 alone did not do it, as sinh(chi) overflows past chi ~ 710 Mpc/h, and its infinite derivative times the
+    # zero cotangent of the branch not taken gave NaN reverse-mode gradients (every C_ell x CMB-lensing likelihood).
     root_curvature = jnp.sqrt(jnp.abs(jnp.where(small, 1., curvature)))
-    closed = jnp.where(curvature > 0., jnp.sin(root_curvature * chi) / root_curvature, jnp.sinh(root_curvature * chi) / root_curvature)
+    argument = jnp.where(small, 0., root_curvature * chi)
+    closed = jnp.where(curvature > 0., jnp.sin(argument) / root_curvature, jnp.sinh(argument) / root_curvature)
     return jnp.where(small, series, closed)
 
 
@@ -294,7 +296,8 @@ def power_law_interpolate(k, k_table, pk_table):
     # the tails are the end intervals' lines continued: each point reads the line of its interval (the end ones beyond the table), its two
     # values a gather (jnp.interp, row by row, with the tails patched, took 2.4 ms of the 14 ms of ten KappaGalaxyBasis' Weyl ratios, batch of 16)
     log_k_table, log_pk_table, log_k = jnp.log(k_table), jnp.log(pk_table), jnp.log(k)
-    interval = _interval_index(log_k, log_k_table)
+    # the interval of the increasing table each value lies in, from 0 to size - 2 (the end ones beyond)
+    interval = jnp.clip(jnp.searchsorted(log_k_table, log_k, side='right') - 1, 0, log_k_table.shape[-1] - 2)
     if log_pk_table.ndim == 1:
         lower, upper = log_pk_table[interval], log_pk_table[interval + 1]
     else:
@@ -302,11 +305,6 @@ def power_law_interpolate(k, k_table, pk_table):
         lower, upper = jnp.take_along_axis(log_pk_table, interval, axis=-1), jnp.take_along_axis(log_pk_table, interval + 1, axis=-1)
     x_lower, x_upper = log_k_table[interval], log_k_table[interval + 1]
     return jnp.exp(lower + (log_k - x_lower) / (x_upper - x_lower) * (upper - lower))
-
-
-def _interval_index(x, x_table):
-    """The interval of the increasing table ``x_table`` each of ``x`` lies in, from 0 to ``x_table.size - 2`` (the end ones beyond)."""
-    return jnp.clip(jnp.searchsorted(x_table, x, side='right') - 1, 0, x_table.shape[-1] - 2)
 
 
 def local_cubic_stencils(x_table):
@@ -366,7 +364,7 @@ def cubic_projection_matrix(k, k_table, factors):
     """
     stencils, starts = local_cubic_stencils(np.log(k_table))
     log_k, log_k_table = jnp.log(k), jnp.log(jnp.asarray(k_table, dtype='f8'))
-    interval = _interval_index(log_k, log_k_table)
+    interval = jnp.clip(jnp.searchsorted(log_k_table, log_k, side='right') - 1, 0, log_k_table.shape[-1] - 2)  # as in power_law_interpolate
     fraction = (log_k - log_k_table[interval]) / (log_k_table[interval + 1] - log_k_table[interval])
     local = jnp.asarray(stencils)[:, interval]  # (4 powers, nnodes, nell, 4 knots)
     weights = ((local[3] * fraction[..., None] + local[2]) * fraction[..., None] + local[1]) * fraction[..., None] + local[0]
@@ -378,40 +376,61 @@ def cubic_projection_matrix(k, k_table, factors):
     return matrix.reshape(factors.shape[:-2] + (nell, ntable))
 
 
-def cubic_spline(x, x_table, table, extrapolate=True):
+def cubic_spline_basis(x_table):
+    """
+    Return the not-a-knot cubic splines of the unit data vectors on the knots ``x_table``, which are the fixed linear map from the data
+    to the spline's coefficients (:func:`cubic_spline`).
+
+    Parameters
+    ----------
+    x_table : array (n,)
+        Knots, increasing (numpy: fixed).
+
+    Returns
+    -------
+    basis : array (4, n - 1, n)
+        The piecewise-cubic coefficients, highest power first, per interval, of the spline of each unit data vector.
+    """
+    from scipy.interpolate import CubicSpline
+
+    x_table = np.asarray(x_table, dtype='f8')
+    return CubicSpline(x_table, np.eye(x_table.size), bc_type='not-a-knot', extrapolate=True).c
+
+
+def cubic_spline(x, x_table, table, extrapolate=True, basis=None):
     """
     Cubic spline (not-a-knot) of the rows of ``table`` on the fixed knots ``x_table``, evaluated at ``x``: as
     ``scipy.interpolate.CubicSpline`` (and ``interpax.CubicSpline``), without a linear solve at run time.
 
-    The knots being fixed, the spline's coefficients are a fixed linear map of the data, computed once in numpy. ``interpax`` solves a
-    tridiagonal system per column of ``table`` instead, which jax runs on GPU as one cuSPARSE call per column: under a batched likelihood,
-    hundreds of thousands of launches per evaluation, with the GPU idle.
+    The knots being fixed, the spline's coefficients are a fixed linear map of the data (:func:`cubic_spline_basis`), computed once in
+    numpy. ``interpax`` solves a tridiagonal system per column of ``table`` instead, which jax runs on GPU as one cuSPARSE call per column:
+    under a batched likelihood, hundreds of thousands of launches per evaluation, with the GPU idle.
 
     Parameters
     ----------
     x : float, array
         Where to evaluate.
     x_table : array (n,)
-        Knots, increasing (numpy: fixed).
+        Knots, increasing (numpy: fixed; traced when ``basis`` is given, e.g. a calculator's knots batched by snap).
     table : array (n, ...)
         Values, first axis on ``x_table``.
     extrapolate : bool, default=True
         Continue the end intervals' cubics beyond the knots; else NaN there.
+    basis : array (4, n - 1, n), default=None
+        :func:`cubic_spline_basis` of ``x_table``, computed beforehand; by default computed here.
 
     Returns
     -------
     values : array
         ``x``'s shape, then ``table``'s trailing ones.
     """
-    from scipy.interpolate import CubicSpline
-
-    x_table = np.asarray(x_table, dtype='f8')
-    # the piecewise-cubic coefficients (highest power first, per interval) of the splines of the unit data vectors
-    basis = CubicSpline(x_table, np.eye(x_table.size), bc_type='not-a-knot', extrapolate=True).c  # (4, n - 1, n)
+    if basis is None:
+        basis = cubic_spline_basis(x_table)
+    x_table = jnp.asarray(x_table, dtype='f8')
     coefficients = jnp.tensordot(jnp.asarray(basis), table, axes=([2], [0]))  # (4, n - 1, ...)
     x = jnp.asarray(x)
-    interval = _interval_index(x, jnp.asarray(x_table))
-    offset = (x - jnp.asarray(x_table)[interval]).reshape(x.shape + (1,) * (coefficients.ndim - 2))
+    interval = jnp.clip(jnp.searchsorted(x_table, x, side='right') - 1, 0, x_table.shape[-1] - 2)  # as in power_law_interpolate
+    offset = (x - x_table[interval]).reshape(x.shape + (1,) * (coefficients.ndim - 2))
     local = coefficients[:, interval]  # (4,) + x's shape + the rows' shape
     values = ((local[0] * offset + local[1]) * offset + local[2]) * offset + local[3]
     if extrapolate:
@@ -420,7 +439,7 @@ def cubic_spline(x, x_table, table, extrapolate=True):
     return jnp.where(outside, jnp.nan, values)
 
 
-def spline_in_redshift(z, z_table, pk_table):
+def spline_in_redshift(z, z_table, pk_table, basis=None):
     r"""
     Cubic spline (not-a-knot) of :math:`\ln P` in :math:`\ln(1 + z)`, from the rows of ``pk_table`` on ``z_table`` to ``z``; the end
     intervals' cubics continue beyond the table.
@@ -430,16 +449,19 @@ def spline_in_redshift(z, z_table, pk_table):
     z : float, array
         Redshifts to interpolate at.
     z_table : array (nz,)
-        Redshifts of the table (fixed).
+        Redshifts of the table (fixed; traced when ``basis`` is given).
     pk_table : array (nz, ...)
         Positive spectra, first axis on ``z_table``.
+    basis : array (4, nz - 1, nz), default=None
+        :func:`cubic_spline_basis` of :math:`\ln(1 + z)` on ``z_table``, computed beforehand; by default computed here.
 
     Returns
     -------
     pk : array
         ``z``'s shape, then ``pk_table``'s trailing ones.
     """
-    return jnp.exp(cubic_spline(jnp.log1p(jnp.asarray(z)), np.log1p(np.asarray(z_table, dtype='f8')), jnp.log(pk_table)))
+    log_z_table = np.log1p(np.asarray(z_table, dtype='f8')) if basis is None else jnp.log1p(jnp.asarray(z_table, dtype='f8'))
+    return jnp.exp(cubic_spline(jnp.log1p(jnp.asarray(z)), log_z_table, jnp.log(pk_table), basis=basis))
 
 
 def limber_wavenumbers(ell, f_k):

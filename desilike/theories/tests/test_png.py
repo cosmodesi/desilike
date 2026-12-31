@@ -276,6 +276,55 @@ class TestPNGTracerVelocitySpectrum2Poles:
             _check(_eval(theory, 'poles'), f'PNGTracerVelocitySpectrum2Poles method={method}')
 
 
+# ── snap ──────────────────────────────────────────────────────────────────────
+
+_SNAP_THEORIES = ['PNGTracerSpectrum2Poles', 'PNGTracerVelocitySpectrum2Poles']
+
+
+@pytest.mark.parametrize('name', _SNAP_THEORIES)
+def test_snap_matches_unsnapped(name):
+    """The theories of two tracers at two redshifts, their templates on one cosmology (alpha(k) with the growth factor at each redshift,
+    the number densities differing), run as one vmapped call in traced graphs: the unsnapped graph's value and gradient."""
+    from desilike.base import Likelihood, build, get_params
+    from desilike.context import override
+    from desilike.theories import galaxy_clustering
+    from desilike.theories.galaxy_clustering import DirectSpectrum2Template
+    from desilike.theories.primordial_cosmology import CosmoprimoCosmology
+
+    class SquaredPoles(Likelihood):
+        """Minus the sum of the squared poles: what reads the theories downstream, the roots not being snapped."""
+
+        def __init__(self, theories):
+            self.theories = list(theories)
+
+        def __call__(self):
+            self.logpdf = -sum(jnp.sum(theory.poles**2) for theory in self.theories)
+            return self.logpdf
+
+    cosmo = CosmoprimoCosmology(engine='eisenstein_hu', fiducial='DESI')
+    cls = getattr(galaxy_clustering, name)
+    theories = []
+    for tracer, z, nbar in [('LRG1', 0.5, 5e-4), ('LRG2', 0.8, 2e-4)]:
+        template = DirectSpectrum2Template(z=z, engine='eisenstein_hu', cosmo=cosmo)
+        # The velocity spectrum has no tracer namespace nor number density: its parameters are shared by the two.
+        options = dict(tracers=tracer, nbar=nbar) if name == 'PNGTracerSpectrum2Poles' else {}
+        theories.append(cls(k=np.linspace(0.02, 0.2, 40), method='transfer', template=template, **options))
+    likelihood = SquaredPoles(theories)
+    pipe = build(likelihood)
+    assert name in {type(plan['members'][0]).__name__ for plan in pipe._snap_plans}
+    values = {param.name: param.value * (1. + 0.01 * np.sin(param_idx + 1.)) if param.value else 0.01 * np.sin(param_idx + 1.)
+              for param_idx, param in enumerate(get_params(likelihood)) if param.varied}
+    values['fnl_loc'] = 20.
+    function = lambda values: pipe(values)
+    with override(pipe, snap=False):
+        reference_value = jax.jit(function)(values)
+        reference_gradient = jax.jit(jax.grad(function))(values)
+    np.testing.assert_allclose(jax.jit(function)(values), reference_value, rtol=1e-10)
+    gradient = jax.jit(jax.grad(function))(values)
+    for param_name in values:
+        np.testing.assert_allclose(gradient[param_name], reference_gradient[param_name], rtol=1e-8, atol=1e-12 * np.abs(reference_value), err_msg=param_name)
+
+
 if __name__ == '__main__':
     TestAlphaPNG().test_prim_shape_finite_decreasing()
     TestAlphaPNG().test_transfer_shape_finite_decreasing()

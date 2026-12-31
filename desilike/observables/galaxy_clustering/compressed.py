@@ -301,7 +301,7 @@ class ShapeFitCompressionObservable(BaseCompressionObservable):
         if n_varied is None:
             n_varied = getattr(theory, '_n_varied', None)
         if n_varied is None:
-            n_varied = kwargs.get('n_varied', None)
+            n_varied = kwargs.get('n_varied')
         self._n_varied = None if n_varied is None else bool(n_varied)
         # Restore the automatic coupling that main's ShapeFitPowerSpectrumTemplate had
         # (``self.n_varied = self.init.params['dn'].varied``) and the old compression

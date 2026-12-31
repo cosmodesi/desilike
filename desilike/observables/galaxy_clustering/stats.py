@@ -18,7 +18,7 @@ import lsstypes as types
 from matplotlib import pyplot as plt
 
 from ...base import Calculator, Parameter, Variable, build, copy, replace, get_params as _get_params
-from ...base import _iter_nodes
+from ...base import walk
 from ...theories.galaxy_clustering.template import Spectrum2Template
 from ... import plotting
 
@@ -35,13 +35,13 @@ def _compute_flattheory_nobao(observable):
     Raises :class:`ValueError` if no template is found (i.e. the theory does not support
     BAO wiggle removal).
     """
-    if not any(isinstance(calc, Spectrum2Template) for calc in _iter_nodes(observable.theory)):
+    if not any(isinstance(calc, Spectrum2Template) for calc in walk(observable.theory)):
         raise ValueError(
             'Cannot compute no-BAO theory: no Spectrum2Template instance found in theory dependency tree.')
     # Copy the whole observable (its theory tree included) so that replacing the template
     # below does not mutate the original observable or its theory.
     nobao_observable = copy(observable, level=None)
-    template_node = next(calc for calc in _iter_nodes(nobao_observable.theory)
+    template_node = next(calc for calc in walk(nobao_observable.theory)
                          if isinstance(calc, Spectrum2Template))
     replace(nobao_observable, template_node, template_node.clone(only_now=True))
     nobao_graph = build(nobao_observable)
@@ -50,11 +50,6 @@ def _compute_flattheory_nobao(observable):
     nobao_graph(current_params)
     return np.asarray(nobao_observable.flattheory)
 
-
-def _make_list(array, nitems=1):
-    if not isinstance(array, (list, tuple)):
-        array = [array] * nitems
-    return list(array)
 
 
 def _format_clustering_data_window_covariance(data, window, covariance,
@@ -73,7 +68,7 @@ def _format_clustering_data_window_covariance(data, window, covariance,
         for name, value in {coord_name: coords, 'ells': ells}.items():
             if value is None:
                 raise ValueError(f'when input data is an array or None, provide {name}')
-        coords = _make_list(coords, len(ells))
+        coords = list(coords) if isinstance(coords, (list, tuple)) else [coords] * len(ells)
         csizes = tuple(len(coord) for coord in coords)
         if data is None:
             data = np.zeros(sum(csizes), dtype='f8')

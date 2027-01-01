@@ -11,11 +11,14 @@ from desilike.graph import _watched_classes
 def _snapping_classes():
     """Return the names of the public desilike calculator classes whose ``snap_flatten`` is not :class:`Calculator`'s, their own or inherited.
 
-    Every module of the package but the tests is imported first, so that every class is defined.
+    Every module of the package but the tests is imported first, so that every class is defined; except those that need an optional package that is not installed.
     """
     for module_info in pkgutil.walk_packages(desilike.__path__, 'desilike.'):
         if '.tests' not in module_info.name:
-            importlib.import_module(module_info.name)
+            try:
+                importlib.import_module(module_info.name)
+            except ModuleNotFoundError as exc:
+                if exc.name.split('.')[0] == 'desilike': raise
     names, stack = set(), [Calculator]
     while stack:
         for subclass in stack.pop().__subclasses__():

@@ -17,6 +17,7 @@ dependencies = [
     "numpy>=1.18.0",
     "scipy",
     "pyyaml",
+    "requests",
     "mpi4py",
     "jax",
     "cosmoprimo @ git+https://github.com/cosmodesi/cosmoprimo",
@@ -26,6 +27,8 @@ dependencies = [
 tests = [
     "matplotlib",
     "tabulate",
+    "getdist",
+    "iminuit",
     "emcee",
     "pyclass @ git+https://github.com/adematti/pyclass",
     "folps @ git+https://github.com/cosmodesi/FolpsD",

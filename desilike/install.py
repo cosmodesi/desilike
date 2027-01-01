@@ -205,10 +205,19 @@ def source(fn):
     held (measured: ``import camb`` gave the conda site-packages' CAMB 1.6.6 instead of the environment's CAMB 2.0.4).
     """
     import subprocess
-    result = subprocess.run(['bash', '-c', f'source {fn} && env'], capture_output=True, text=True, check=False)
-    for line in result.stdout.split('\n'):
+    # Bytes, decoded by hand, not ``text=True``: ``env`` prints the *whole* environment of the
+    # child shell, and under a Slurm launcher that environment is not guaranteed to be valid
+    # UTF-8 -- on a 64-rank, 4-node srun step two ranks received an environment variable holding
+    # a stray high byte (0xca, 0xd8), ``text=True`` raised UnicodeDecodeError while importing
+    # desilike, those two ranks died, and the other 62 waited in an MPI collective until the
+    # 3-hour time limit (2026-09-09). 'surrogateescape' is how os.environ itself represents such
+    # bytes on POSIX, so the round trip into ``os.environ`` below is lossless for every other key.
+    result = subprocess.run(['bash', '-c', f'source {fn} && env'], capture_output=True, check=False)
+    for line in result.stdout.decode('utf-8', errors='surrogateescape').split('\n'):
         try:
-            key, value = line.split('=')
+            # ``split('=', 1)``: a value may itself contain '=' (a PS1, a Slurm variable), and the
+            # plain split then raised ValueError and silently dropped the variable.
+            key, value = line.split('=', 1)
             if key == 'PYTHONPATH':
                 new_paths = [path for path in value.split(':') if path and path not in sys.path]
                 for path in new_paths[::-1]: _insert_first(sys.path, path)

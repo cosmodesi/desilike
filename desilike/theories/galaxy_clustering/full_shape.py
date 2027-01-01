@@ -3492,14 +3492,12 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
     folpsv2 = _import_folps()
     if geometric_k and interpolation_method == 'linear':
         # k_pkl_pklnw_fk[0] is geometric (folps' get_linear k): folps then reads the interpolation bracket off log k instead of a binary
-        # search over the angular mesh; a folps without 'linear_geometric' interpolates linearly, as for 'linear'
+        # search over the angular mesh
         interpolation_method = 'linear_geometric'
     f0 = jnp.asarray(f0)
     bpars = jnp.asarray(pars)
 
     ells, provided = _resolve_spectrum3_multipoles(multipoles, basis=basis)
-    # only what is not folps' default, which older versions of folps do not take
-    sugiyama_options = {} if quadrature == 'legendre' else {'quadrature': quadrature}
 
     if calculator_cls is None:
         calculator_cls = folpsv2.BispectrumCalculator_fk if use_fk else folpsv2.BispectrumCalculator
@@ -3550,7 +3548,7 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
             renormalize=renormalized,
             interpolation_method=interpolation_method,
             mg_kernel_fn=mg_kernel_fn,
-            **sugiyama_options,
+            quadrature=quadrature,
         )
     else:
         result = bispectrum.Sugiyama_Bell(
@@ -3566,7 +3564,7 @@ def _get_spectrum3poles_folps(pars, k1k2, k_pkl_pklnw_fk,
             bias_scheme=bias_scheme,
             renormalize=renormalized,
             interpolation_method=interpolation_method,
-            **sugiyama_options,
+            quadrature=quadrature,
         )
 
     toret = []
@@ -3672,8 +3670,7 @@ class FOLPSTracerSpectrum3Poles(Calculator):
         1.98 -> 0.089, p99 0.90 -> 0.037). To reproduce older runs, take ``quadrature='legendre'`` with one of these.
     quadrature : str, default='mapped'
         Rule of the angular integration in the Sugiyama basis: 'legendre' for Gauss-Legendre rules, or 'mapped', with errors on the bispectrum
-        5 to 20 times smaller for 5 times fewer evaluations, since (k1, k2) and (k2, k1) are evaluated once; see ``folps.get_angular_quadrature``.
-        With a version of folps that does not have it, 'legendre' is used, with a warning.
+        5 to 20 times smaller for 5 times fewer evaluations, since (k1, k2) and (k2, k1) are evaluated once; see ``folps.get_sugiyama_quadrature``.
     renormalized : bool, default=True
     interpolation_method : str, default='linear'
     redshift_smearing : callable or None, default=None
@@ -3794,9 +3791,6 @@ class FOLPSTracerSpectrum3Poles(Calculator):
         self._fsat = float(fsat) if fsat is not None else settings['fsat']
         self._sigv = float(sigv) if sigv is not None else settings['sigv']
         quadrature = str(quadrature)
-        if quadrature == 'mapped' and self._basis != 'scoccimarro' and not hasattr(_import_folps(), 'get_angular_quadrature'):
-            warnings.warn("this version of folps does not have quadrature='mapped': using 'legendre'; update folps, or set quadrature='legendre'", stacklevel=2)
-            quadrature = 'legendre'
         precision = tuple(precision or {'mapped': (4, 12, 4), 'legendre': (4, 16, 4)}[quadrature])
         if self._basis == 'scoccimarro':
             if len(precision) == 3:

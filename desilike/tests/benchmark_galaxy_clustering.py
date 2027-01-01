@@ -570,7 +570,7 @@ def main(test=('folps_multi', 'folps_multi_emu', 'folps_vs_emu')):
         # Extract the group_fn from the first (and only) group
         for (group_alpha_names, group_alpha_sizes, group_alpha_shapes,
              group_theory_pipe, comp_meta, marg_local, best_local,
-             prior_prec, prior_center, stage_i_pipe, stage_i_ids) in posterior.root._groups:
+             prior_prec, prior_center, stage_i_ids) in posterior.root._groups:
             n_g = sum(group_alpha_sizes)
             group_params = {p.name: jnp.asarray(float(p.value)) for p in group_theory_pipe.params}
             alpha_vec = jnp.concatenate([jnp.ravel(jnp.asarray(group_params[name])) for name in group_alpha_names])
@@ -653,15 +653,14 @@ def main(test=('folps_multi', 'folps_multi_emu', 'folps_vs_emu')):
                 print(f'  jit(jacfwd n={n_tangents}):             {dt:9.4f} ms   (+{dt - dt_primal:6.2f} ms JVP)')
 
             # Two-stage: run Stage i (cosmo+PT) once outside linearize; JVP only through Stage ii (Tracer+obs).
-            if stage_i_pipe is not None and stage_i_ids:
-                stage_i_params = {p.name: group_params[p.name] for p in stage_i_pipe.params}
-
+            if stage_i_ids:
                 def make_jit_two_stage(n_tangents, _n_g=n_g, _pipe=group_theory_pipe, _params=group_params,
                                        _names=group_alpha_names, _s1_ids=stage_i_ids,
-                                       _s1_pipe=stage_i_pipe, _s1_params=stage_i_params):
+                                       _s1_pipe=posterior.root._unsolved_pipe, _s1_order=posterior.root._stage_i_order):
                     @jax.jit
                     def fn(alpha_vec):
-                        s1_flat = _s1_pipe(_s1_params)
+                        _, _, leaves = _s1_pipe(_params)
+                        s1_flat = tuple(leaf for node_id, node_leaves in zip(_s1_order, leaves) if node_id in _s1_ids for leaf in node_leaves)
 
                         def thin_fn(av, _s1_flat=s1_flat):
                             p = {**_params, **{name: av[alpha_idx] for alpha_idx, name in enumerate(_names)}}

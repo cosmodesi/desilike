@@ -803,6 +803,21 @@ class TestPyBird:
         assert base.shape == (len(theory.ells), len(s))
         _check_sensitivity(run, base, 'PyBirdTracerCorrelation2Poles', b1=2.0)
 
+    @pytest.mark.parametrize('name, coordinate', [('PyBirdTracerSpectrum2Poles', {'k': np.linspace(0.02, 0.2, 10)}),
+                                                  ('PyBirdTracerCorrelation2Poles', {'s': np.linspace(50., 150., 11)})])
+    def test_cosmology(self, name, coordinate):
+        """A graph called at another cosmology, of another growth rate, gives the poles of a graph built at that cosmology."""
+        from desilike import build
+        from desilike.theories import CosmoprimoCosmology
+        from desilike.theories.galaxy_clustering import DirectSpectrum2Template, full_shape
+        poles = []
+        for omega_cdm in [0.12, 0.14]:
+            cosmo = CosmoprimoCosmology(engine='eisenstein_hu')
+            cosmo.params['omega_cdm'].update(value=omega_cdm)
+            pipe = build(getattr(full_shape, name)(template=DirectSpectrum2Template(cosmo=cosmo, z=0.5), **coordinate))
+            poles.append(np.asarray(pipe({'omega_cdm': 0.14})))
+        assert np.allclose(poles[0], poles[1], rtol=1e-8, atol=1e-8 * np.max(np.abs(poles[1])))
+
     def test_emulated(self):
         """PyBirdPTSpectrum2Poles / PyBirdPTCorrelation2Poles emulated in spectrum and correlation."""
         from desilike import build

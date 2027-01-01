@@ -1797,7 +1797,7 @@ class PyBirdPTSpectrum2Poles(Calculator):
                           km=self.km, kr=self.kr, nd=1e-4, eft_basis='eftoflss',
                           halohalo=True, with_cf=False, with_time=True,
                           accboost=float(accboost), optiresum=(with_resum == 'opti'),
-                          with_uvmatch=False, exact_time=False, quintessence=False,
+                          exact_time=False, quintessence=False,
                           with_tidal_alignments=False, nonequaltime=False, keep_loop_pieces_independent=False)
         self._nonlinear = NonLinear(load_matrix=False, save_matrix=False, NFFT=256 * int(fftaccboost), fftbias=fftbias, co=self._co)
         # NOTE: theory prediction is sensitive to the chosen value of LambdaIR, better to check with the author
@@ -1836,7 +1836,7 @@ class PyBirdPTSpectrum2Poles(Calculator):
                  self.sigma8, self.sigma8_fid, self.qpar, self.qper],
                 {'k': self.k, 'ells': self.ells, 'km': self.km, 'kr': self.kr,
                  'eft_basis': self._pt.eft_basis,
-                 'with_stoch': self._with_stoch, 'with_nnlo': self._with_nnlo, 'co': self._co})
+                 'with_stoch': self._with_stoch, 'with_nnlo': self._with_nnlo})
 
     @classmethod
     def tree_unflatten(cls, aux, children):
@@ -1849,8 +1849,6 @@ class PyBirdPTSpectrum2Poles(Calculator):
         pt.with_stoch = aux['with_stoch']
         pt.with_nnlo_counterterm = aux['with_nnlo']
         pt.with_bias = False
-        pt.co = aux['co']
-        pt.with_tidal_alignments = pt.co.with_tidal_alignments
         obj._pt = pt
         obj.k = aux['k']
         obj.ells = aux['ells']
@@ -1858,7 +1856,6 @@ class PyBirdPTSpectrum2Poles(Calculator):
         obj.kr = aux['kr']
         obj._with_stoch = aux['with_stoch']
         obj._with_nnlo = aux['with_nnlo']
-        obj._co = aux['co']
         return obj
 
 
@@ -2359,7 +2356,7 @@ class PyBirdPTCorrelation2Poles(Calculator):
         self._co = Common(Nl=3, kmin=1e-3, kmax=0.25, km=self.km, kr=self.kr, nd=1e-4,
                           eft_basis='eftoflss', halohalo=True, with_cf=True, with_time=True,
                           accboost=float(accboost), optiresum=(with_resum == 'opti'),
-                          with_uvmatch=False, exact_time=False, quintessence=False,
+                          exact_time=False, quintessence=False,
                           with_tidal_alignments=False, nonequaltime=False, keep_loop_pieces_independent=False)
         self._nonlinear = NonLinear(load_matrix=False, save_matrix=False, NFFT=256 * int(fftaccboost), fftbias=fftbias, co=self._co)
         if LambdaIR is None:
@@ -2386,11 +2383,8 @@ class PyBirdPTCorrelation2Poles(Calculator):
         self.qper = self.template.qper
 
     def tree_flatten(self):
-        # Expose both Cf and Ps loop arrays: setreduceCflb ends with a call to
-        # setreducePslb (NNLO bookkeeping), which needs the P-arrays even though
-        # the tracer only reads fullCf.
-        zero_correlation = jnp.zeros((self._co.Nl, 1, len(self.s)))
         C11l = jnp.asarray(self._pt.C11l)
+        zero_correlation = jnp.zeros((C11l.shape[0], 1, len(self.s)))
         Cloopl = jnp.asarray(self._pt.Cloopl)
         Cctl = jnp.asarray(self._pt.Cctl)
         Cstl = jnp.asarray(self._pt.Cstl) if self._with_stoch else zero_correlation
@@ -2398,14 +2392,15 @@ class PyBirdPTCorrelation2Poles(Calculator):
         P11l = jnp.asarray(self._pt.P11l)
         Ploopl = jnp.asarray(self._pt.Ploopl)
         Pctl = jnp.asarray(self._pt.Pctl)
-        zero_power = jnp.zeros((self._co.Nl, 1, P11l.shape[-1]))
+        zero_power = jnp.zeros((P11l.shape[0], 1, P11l.shape[-1]))
         Pstl = jnp.asarray(self._pt.Pstl) if self._with_stoch else zero_power
         Pnnlol = jnp.asarray(self._pt.Pnnlol) if self._with_nnlo else zero_power
-        return ([C11l, Cloopl, Cctl, Cstl, Cnnlol, P11l, Ploopl, Pctl, Pstl, Pnnlol,
+        f = jnp.asarray(self._pt.f)
+        return ([C11l, Cloopl, Cctl, Cstl, Cnnlol, P11l, Ploopl, Pctl, Pstl, Pnnlol, f,
                  self.sigma8, self.sigma8_fid, self.qpar, self.qper],
                 {'s': self.s, 'ells': self.ells, 'km': self.km, 'kr': self.kr,
-                 'f': float(self._pt.f), 'eft_basis': self._pt.eft_basis,
-                 'with_stoch': self._with_stoch, 'with_nnlo': self._with_nnlo, 'co': self._co})
+                 'eft_basis': self._pt.eft_basis,
+                 'with_stoch': self._with_stoch, 'with_nnlo': self._with_nnlo})
 
     @classmethod
     def tree_unflatten(cls, aux, children):
@@ -2413,15 +2408,12 @@ class PyBirdPTCorrelation2Poles(Calculator):
         obj = object.__new__(cls)
         pt = Bird.__new__(Bird)
         (pt.C11l, pt.Cloopl, pt.Cctl, pt.Cstl, pt.Cnnlol,
-         pt.P11l, pt.Ploopl, pt.Pctl, pt.Pstl, pt.Pnnlol,
+         pt.P11l, pt.Ploopl, pt.Pctl, pt.Pstl, pt.Pnnlol, pt.f,
          obj.sigma8, obj.sigma8_fid, obj.qpar, obj.qper) = children
-        pt.f = aux['f']
         pt.eft_basis = aux['eft_basis']
         pt.with_stoch = aux['with_stoch']
         pt.with_nnlo_counterterm = aux['with_nnlo']
         pt.with_bias = False
-        pt.co = aux['co']
-        pt.with_tidal_alignments = pt.co.with_tidal_alignments
         obj._pt = pt
         obj.s = aux['s']
         obj.ells = aux['ells']
@@ -2429,7 +2421,6 @@ class PyBirdPTCorrelation2Poles(Calculator):
         obj.kr = aux['kr']
         obj._with_stoch = aux['with_stoch']
         obj._with_nnlo = aux['with_nnlo']
-        obj._co = aux['co']
         return obj
 
 
